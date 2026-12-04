@@ -6,8 +6,11 @@ use super::*;
 // Spec G 3.7.2: a payload the writer pulls
 // ---------------------------------------------------------------------
 
-/// A reader payload is pulled exactly once, and its checksum is patched
-/// in when the caller did not state it.
+/// A reader payload is written with and without a stated checksum. With
+/// one it is pulled once and nothing is held; without one, on an output
+/// that cannot be patched, its data is never held (spec G 3.7.2: the
+/// writer "holds that member's HEADER, never its data"): the reader is
+/// spilled to a temporary file and read twice, checksum first.
 #[test]
 fn a_reader_payload_is_written_with_and_without_its_checksum() {
     let data: Vec<u8> = (0..70_000u32).map(|i| (i * 7) as u8).collect();
@@ -37,10 +40,16 @@ fn a_reader_payload_is_written_with_and_without_its_checksum() {
                 report.held_volume_bytes, 0,
                 "a stated CRC32 should need no hold"
             );
+            assert_eq!(report.spilled_bytes, 0, "nor any spill");
         } else {
             assert!(
-                report.held_volume_bytes > 0,
-                "an unstated CRC32 has to be patched in"
+                report.held_volume_bytes < data.len() as u64,
+                "an unstated CRC32 holds the header, never the data"
+            );
+            assert_eq!(
+                report.spilled_bytes,
+                data.len() as u64,
+                "the reader is spilled whole"
             );
         }
         let got = read_back_bytes(vec![out]);

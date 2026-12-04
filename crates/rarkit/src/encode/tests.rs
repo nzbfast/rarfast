@@ -29,6 +29,8 @@ mod levels;
 mod packed_ceiling;
 #[path = "unit_tests/paired_search.rs"]
 mod paired_search;
+#[path = "unit_tests/repeats_live.rs"]
+mod repeats_live;
 #[path = "unit_tests/walk.rs"]
 mod walk;
 

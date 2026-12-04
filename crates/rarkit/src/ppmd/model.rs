@@ -157,10 +157,15 @@ impl Model {
         self.arena.held_bytes() + (BIN_TABLE * 2) as u64 + (ESC_TABLE * 4) as u64
     }
 
+    /// Bytes of arena held, whatever size is signalled.
+    pub(super) fn arena_bytes(&self) -> u64 {
+        self.arena.held_bytes()
+    }
+
     /// Give the arena room for `size` bytes. Allocates only when the buffer
     /// held is too small.
-    pub(super) fn reserve(&mut self, size: u32) {
-        self.arena.reserve(size);
+    pub(super) fn reserve(&mut self, size: u32) -> Result<()> {
+        self.arena.reserve(size)
     }
 
     /// Start the model (spec I 3.5). In place: no allocation, no free, and

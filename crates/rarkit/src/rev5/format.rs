@@ -37,7 +37,7 @@ const VERSION: u8 = 1;
 /// over one of 1,048,577.
 const HEADER_AT_MOST: u32 = 1_048_576;
 /// Section 4's ceiling on a declared data volume size.
-const MAX_VOLUME: u64 = 1 << 56;
+pub(crate) const MAX_VOLUME: u64 = 1 << 56;
 
 /// `hsize` for `k` data volumes.
 pub(crate) fn header_size(k: u16) -> u32 {
@@ -45,8 +45,11 @@ pub(crate) fn header_size(k: u16) -> u32 {
 }
 
 /// The payload length for a set whose largest volume is `max_size`.
+///
+/// Saturating: every size a table may hold is at most [`MAX_VOLUME`],
+/// and a size at the top of a `u64` must not wrap to a short payload.
 pub(crate) fn payload_len(max_size: u64) -> u64 {
-    max_size + (max_size % 2)
+    max_size.saturating_add(max_size % 2)
 }
 
 fn damaged() -> Error {
@@ -121,7 +124,7 @@ pub(crate) fn parse(src: &dyn RangeSource) -> Result<RevInfo> {
     let payload_end = payload_at + payload_len(largest.unwrap_or(0));
     // Stricter than the reference, and kept: the payload is exactly the
     // length its own table gives.
-    if length(src) != payload_end {
+    if length(src)? != payload_end {
         return Err(damaged());
     }
     Ok(RevInfo {

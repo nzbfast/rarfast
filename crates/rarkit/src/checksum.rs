@@ -97,12 +97,18 @@ impl Crc32 {
     /// function - same register out for the same bytes in, at any length,
     /// from any starting register, across any split - which is a
     /// differential test's job to hold and not a caller's to think about.
+    ///
+    /// Inline: a header check is a call of a few dozen bytes, and the
+    /// register kept in the caller's registers rather than passed through
+    /// its stack is about 100 cycles a member on an M1 under t.
+    #[inline]
     pub fn update(&mut self, data: &[u8]) {
         self.state = wiring::crc32_update(self.state, data);
     }
 
     /// The register as it stands, which spec L 3.1 makes the CRC of
     /// everything fed so far.
+    #[inline]
     pub fn finish(&self) -> u32 {
         self.state
     }
@@ -374,16 +380,22 @@ pub fn probe_blake2sp_chunked(data: &[u8], workers: usize, chunk: usize) -> [u8;
 /// Drain `r` and report how many bytes came out and what they hash to.
 ///
 /// The reader is taken to its end, so this returns on end of stream or on
-/// the reader's own error and never part way.
+/// the reader's own error and never part way. An `Interrupted` read is
+/// asked again, as `Read` asks of its callers.
 pub fn crc32_reader(r: &mut dyn Read) -> std::io::Result<(u64, u32)> {
     let mut buf = vec![0u8; READ_BLOCK];
     let mut hasher = crc32fast::Hasher::new();
     let mut len = 0u64;
     loop {
-        let n = r.read(&mut buf)?;
+        let n = match r.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
         if n == 0 {
             return Ok((len, hasher.finalize()));
         }
+        // A reader that claims more than the buffer holds is held to it.
+        let n = n.min(buf.len());
         hasher.update(&buf[..n]);
         len += n as u64;
     }
@@ -404,10 +416,14 @@ pub fn crc32_file(path: &Path) -> std::io::Result<(u64, u32)> {
     let mut hasher = crc32fast::Hasher::new();
     let mut at = 0u64;
     loop {
-        let n = RangeSource::read_at(&file, at, &mut buf)?;
+        let n = match RangeSource::read_at(&file, at, &mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
         if n == 0 {
             return Ok((at, hasher.finalize()));
         }
+        let n = n.min(buf.len());
         hasher.update(&buf[..n]);
         at += n as u64;
     }

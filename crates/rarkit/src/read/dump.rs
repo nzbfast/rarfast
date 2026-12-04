@@ -300,9 +300,9 @@ fn print_rar5(out: &mut String, head: &[u8], block: &Block, at: u64) {
         Fields::File(file) => {
             let dict = match file.method {
                 crate::types::Method::Compressed { dictionary, .. } => dictionary,
-                crate::types::Method::Stored => {
-                    file.dictionary.unwrap_or((128 << 10) << file.dict_bits)
-                }
+                crate::types::Method::Stored => file.dictionary.unwrap_or(
+                    (128 << 10) << (file.dict_bits & !crate::read::block::VERSION_IN_NAME),
+                ),
             };
             let _ = writeln!(
                 out,
@@ -516,7 +516,7 @@ fn print_rar4(out: &mut String, head: &[u8], block: &Block, at: u64) -> bool {
                 file.unpack_version,
                 file.method_code,
                 file.attributes,
-                file.dict_bits,
+                file.dict_bits & !crate::read::block::VERSION_IN_NAME,
                 file.mtime
                     .map(|t| stamp(t.unix_seconds))
                     .unwrap_or_default(),

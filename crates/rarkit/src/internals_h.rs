@@ -117,7 +117,7 @@ impl Runner {
         keep: bool,
     ) -> Result<(Vec<MemberOut>, u64)> {
         match &mut self.stream {
-            Some(stream) => stream.begin_stream(dictionary),
+            Some(stream) => stream.begin_stream(dictionary)?,
             slot => *slot = Some(Rar3Stream::new(dictionary, &wide_policy())?),
         }
         let stream = self.stream.as_mut().expect("a stream");

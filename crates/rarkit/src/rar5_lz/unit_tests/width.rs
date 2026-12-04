@@ -45,16 +45,28 @@ fn spreadable(bytes: usize) -> Vec<u8> {
 /// genuinely spreads. The member is 24 MiB, which is blocks enough to
 /// spread at any width this fleet has.
 ///
-/// The two readings are taken the two robust ways round, because
-/// `peak_lanes` is a process-wide high-water mark: the CEILING is the
-/// MINIMUM over repeated runs, so another test's lanes leaking in cannot
-/// fail it, and the FLOOR is the maximum, so one unlucky run where the
-/// lanes never overlapped in time cannot fail it either.
+/// Each reading is `probe::lanes_of` around one decode: the lanes THAT
+/// decode had alive at once, and no other thread's. The process-wide
+/// `peak_lanes` it once read took in a neighbour test's lanes, so a
+/// loaded host failed the narrow ceiling now and then; see
+/// `a_neighbour_spreading_lanes_moves_no_reading_of_the_canary`. The
+/// CEILING is still the minimum over three runs and the FLOOR the
+/// maximum, so one unlucky run where the lanes never overlapped in time
+/// cannot fail the floor. The lock stays: the counting tests that hold it
+/// read the process-wide mark, which this test's own lanes would move.
 #[cfg(all(feature = "parallel", feature = "repo-tests"))]
 #[test]
 #[cfg_attr(not(feature = "h2-probes"), ignore = "needs h2-probes")]
 fn the_named_width_is_the_width_that_runs() {
     let _counter = LANE_COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let (narrow, wide) = named_width_readings();
+    judge_named_width(&narrow, &wide);
+}
+
+/// The canary's six decodes, three at a width of one and three at eight,
+/// each answering the most lanes it saw alive at once.
+#[cfg(all(feature = "parallel", feature = "repo-tests"))]
+fn named_width_readings() -> (Vec<usize>, Vec<usize>) {
     let body = spreadable(24 << 20);
     let dictionary = 4u32 << 20;
     let packed = crate::internals_h3::rar5_encode(&body, 3, dictionary);
@@ -62,35 +74,84 @@ fn the_named_width_is_the_width_that_runs() {
     let mut wide = Vec::new();
     for _ in 0..3 {
         for (width, seen) in [(1usize, &mut narrow), (8usize, &mut wide)] {
-            crate::probe::reset_peak_lanes();
-            let (out, failure) = crate::internals_h2::decode_member_probe_scheduled(
-                &packed,
-                body.len() as u64,
-                u64::from(dictionary),
-                0,
-                width,
-                None,
-                true,
-            );
+            let ((out, failure), lanes) = crate::probe::lanes_of(|| {
+                crate::internals_h2::decode_member_probe_scheduled(
+                    &packed,
+                    body.len() as u64,
+                    u64::from(dictionary),
+                    0,
+                    width,
+                    None,
+                    true,
+                )
+            });
             assert_eq!(failure, None, "at width {width}");
             assert_eq!(out, body, "at width {width}");
-            seen.push(crate::probe::peak_lanes());
+            seen.push(lanes);
         }
     }
+    (narrow, wide)
+}
+
+#[cfg(all(feature = "parallel", feature = "repo-tests"))]
+fn judge_named_width(narrow: &[usize], wide: &[usize]) {
     let ceiling = |seen: &[usize]| *seen.iter().min().expect("three runs");
     let floor = |seen: &[usize]| *seen.iter().max().expect("three runs");
     assert!(
-        ceiling(&narrow) <= 1,
+        ceiling(narrow) <= 1,
         "a width of one spread over {narrow:?} lanes: the seam is not setting the width"
     );
     assert!(
-        ceiling(&wide) <= 8,
+        ceiling(wide) <= 8,
         "a width of eight spread over {wide:?} lanes"
     );
     assert!(
-        floor(&wide) >= 2,
+        floor(wide) >= 2,
         "a width of eight never spread at all ({wide:?}): the canary would pass vacuously"
     );
+}
+
+/// THE CANARY READS ITS OWN DECODE AND NO OTHER. A test elsewhere in
+/// the binary that spreads a decode over lanes, and takes no lock, runs
+/// beside the canary here for the whole of its six decodes: the readings
+/// must not move. A lane counted process wide read this neighbour's lanes
+/// in every narrow window and failed the canary at a width of one, which
+/// a loaded host showed as a rare red.
+#[cfg(all(feature = "parallel", feature = "repo-tests"))]
+#[test]
+#[cfg_attr(not(feature = "h2-probes"), ignore = "needs h2-probes")]
+fn a_neighbour_spreading_lanes_moves_no_reading_of_the_canary() {
+    let _counter = LANE_COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let body = spreadable(4 << 20);
+    let dictionary = 1u32 << 20;
+    let packed = crate::internals_h3::rar5_encode(&body, 3, dictionary);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (narrow, wide) = std::thread::scope(|scope| {
+        let neighbour = scope.spawn(|| {
+            let mut decodes = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let (out, failure) = crate::internals_h2::decode_member_probe_scheduled(
+                    &packed,
+                    body.len() as u64,
+                    u64::from(dictionary),
+                    0,
+                    8,
+                    None,
+                    true,
+                );
+                assert_eq!(failure, None, "the neighbour's decode");
+                assert_eq!(out, body, "the neighbour's decode");
+                decodes += 1;
+            }
+            decodes
+        });
+        let readings = named_width_readings();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let decodes = neighbour.join().expect("the neighbour");
+        assert!(decodes >= 1, "the neighbour never ran beside the canary");
+        readings
+    });
+    judge_named_width(&narrow, &wide);
 }
 
 /// Run one chain of hand built blocks down BOTH arms and answer what each

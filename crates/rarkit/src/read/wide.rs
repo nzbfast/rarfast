@@ -580,9 +580,13 @@ struct Done {
 
 type Outcome = Result<Done, Error>;
 
-/// What a reader says of a piece: its index and its outcome, or `None` for
-/// the outcome where the reader fell (panicked) on it.
-type Said = (u64, Option<Outcome>);
+/// What a reader says of a piece: its index and its outcome, or where the
+/// reader fell (panicked) on it, the panic it caught, `None` where it
+/// unwound without one.
+type Said = (
+    u64,
+    std::result::Result<Outcome, Option<crate::read::team::Payload>>,
+);
 
 /// A piece to read: its index, and the buffer lent for it, if any.
 type Job = (u64, Option<Aligned>);
@@ -598,7 +602,7 @@ struct Says {
 impl Drop for Says {
     fn drop(&mut self) {
         if let Some(index) = self.on.take() {
-            let _ = self.to.send((index, None));
+            let _ = self.to.send((index, Err(None)));
         }
     }
 }
@@ -939,9 +943,12 @@ pub(crate) fn verify_range_held(
                 };
                 says.on = Some(index);
                 let own = scratch.buffer(reading.size, reading.page_head);
-                let result = reading.answer(own, index, lent);
+                // The caller's source is read inside: its panic is the
+                // range's to raise, unchanged.
+                let result = crate::read::team::caught(|| reading.answer(own, index, lent));
                 says.on = None;
-                if says.to.send((index, Some(result))).is_err() {
+                let fell = result.is_err();
+                if says.to.send((index, result.map_err(Some))).is_err() || fell {
                     break;
                 }
             }
@@ -1068,15 +1075,41 @@ pub(crate) fn verify_range_held(
             // reader gone with pieces unanswered, or one that says so. Its
             // thread has said why; this thread ends as a scope whose
             // thread panicked did.
-            let Ok((index, Some(result))) = said_rx.recv() else {
-                panic!("a reader of a wide range panicked");
+            let result = match said_rx.recv() {
+                Ok((index, Ok(result))) => (index, result),
+                Ok((_, Err(Some(fell)))) => std::panic::resume_unwind(fell),
+                _ => panic!("a reader of a wide range panicked"),
             };
+            let (index, result) = result;
             told(&mut hold, &gate, at_work, &result);
             window[(index - joined) as usize] = Some(result);
         }
         Ok(())
     })();
     drop(job_tx);
+    if outcome.is_err() && !inline {
+        // Stopped with pieces out: those no reader has taken are never
+        // read, and those being read are waited for, so a panic of the
+        // caller's source on one of them reaches the caller (API 2.1)
+        // rather than being left on a helper.
+        let mut out = window.iter().filter(|piece| piece.is_none()).count();
+        for (_, buf) in jobs.lock().unwrap_or_else(|e| e.into_inner()).try_iter() {
+            spare.extend(buf);
+            out = out.saturating_sub(1);
+        }
+        while out > 0 {
+            match said_rx.recv() {
+                Ok((_, Ok(result))) => {
+                    if let Ok(done) = result {
+                        spare.extend(done.buf);
+                    }
+                    out -= 1;
+                }
+                Ok((_, Err(Some(fell)))) => std::panic::resume_unwind(fell),
+                _ => break,
+            }
+        }
+    }
     if let Some(mut lent) = lent {
         // What came home: every buffer, unless the range stopped with
         // pieces still out.
@@ -1828,5 +1861,102 @@ mod tests {
         // to 4 start below it, piece 5 at 655,360 is refused.
         assert_eq!(total, 5 * 128 * 1024);
         assert_eq!(crc, crc32(&src.data[..5 * 128 * 1024]));
+    }
+
+    /// A source whose piece at `short` answers `Ok(0)` once the piece at
+    /// `falls` is being read (or after ten seconds), and whose piece at
+    /// `falls` panics with [`Boom`] after a pause.
+    struct Falls {
+        data: Vec<u8>,
+        short: Option<u64>,
+        falls: u64,
+        /// Set when a reader has the piece at `falls`.
+        taken: std::sync::atomic::AtomicBool,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Boom(u32);
+
+    impl RangeSource for Falls {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            use std::sync::atomic::Ordering;
+            if offset == self.falls {
+                self.taken.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::panic::panic_any(Boom(7));
+            }
+            if Some(offset) == self.short {
+                // A piece no reader has taken when the range stops is
+                // never read, so its source cannot panic: the short
+                // answer waits until a reader has the falling piece.
+                let since = std::time::Instant::now();
+                while !self.taken.load(Ordering::SeqCst)
+                    && since.elapsed() < std::time::Duration::from_secs(10)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                return Ok(0);
+            }
+            let start = (offset as usize).min(self.data.len());
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+        fn available(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn len(&self) -> Option<u64> {
+            Some(self.data.len() as u64)
+        }
+    }
+
+    /// The payload a range's read panicked with, if it did.
+    fn fell_with(src: Falls, lend: bool) -> Option<Boom> {
+        let shared: Arc<dyn RangeSource> = Arc::new(src);
+        let plan = Plan {
+            workers: 4,
+            piece: 128 * 1024,
+        };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::verify_range(&shared, 0, 2 << 20, plan, lend, None, &mut |_| Ok(()))
+        }));
+        caught.err().map(|payload| {
+            *payload
+                .downcast::<Boom>()
+                .expect("the source's own payload, not another")
+        })
+    }
+
+    /// A caller's panic on a reader reaches the range's caller with the
+    /// payload the source raised (API 2.1), lent buffers or not.
+    #[test]
+    fn a_readers_panic_keeps_its_payload() {
+        for lend in [true, false] {
+            let src = Falls {
+                data: vec![7; 2 << 20],
+                short: None,
+                falls: 3 * 128 * 1024,
+                taken: Default::default(),
+            };
+            assert_eq!(fell_with(src, lend), Some(Boom(7)), "lend {lend}");
+        }
+    }
+
+    /// A piece that comes back short ends the range, and a later piece
+    /// already out with a reader panics after that: the range waits for
+    /// it, and its panic reaches the caller rather than being left on the
+    /// reader's thread. The short piece answers only once the later one
+    /// is out with a reader, which takes two readers of the four.
+    #[test]
+    fn a_panic_behind_a_short_piece_is_not_lost() {
+        for lend in [true, false] {
+            let src = Falls {
+                data: vec![7; 2 << 20],
+                short: Some(128 * 1024),
+                falls: 2 * 128 * 1024,
+                taken: Default::default(),
+            };
+            assert_eq!(fell_with(src, lend), Some(Boom(7)), "lend {lend}");
+        }
     }
 }

@@ -861,6 +861,111 @@ fn window_copy_wraps_and_refuses_what_it_cannot_reach() {
     );
 }
 
+#[test]
+fn window_history_survives_many_laps_at_every_reach() {
+    // A small window driven through dozens of laps by a random mix of
+    // literal runs (through `free_run` and `commit`, as the burst writes
+    // them), single bytes and matches whose distance reaches from 1 to
+    // the WHOLE window, at lengths from 1 to the longest match. After
+    // every operation the copied bytes are checked against a byte at a
+    // time model, and every few operations the whole reachable history
+    // is. A copy that writes past its end into any byte a distance can
+    // still name, or a ring end that moves a distance, fails here.
+    for capacity in [256u32, 4096, 65_536] {
+        let mut seed = 0x5eed_0000u32 ^ capacity;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let mut window = Window::new(capacity);
+        let cap = capacity as usize;
+        let mut model: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+        let rounds = if cfg!(debug_assertions) {
+            6_000
+        } else {
+            60_000
+        };
+        for round in 0..rounds {
+            match random() % 8 {
+                0 => {
+                    let run = (random() % 300) as usize;
+                    let into = window.free_run();
+                    let run = run.min(into.len());
+                    for slot in into[..run].iter_mut() {
+                        *slot = random() as u8;
+                        model.push_back(*slot);
+                    }
+                    window.commit(run);
+                }
+                1 => {
+                    let byte = random() as u8;
+                    window.put(byte).unwrap();
+                    model.push_back(byte);
+                }
+                _ if model.is_empty() => {}
+                pick => {
+                    let reach = model.len().min(cap);
+                    let distance = match pick {
+                        2 => 1 + (random() as usize % 20).min(reach - 1),
+                        3 => reach,
+                        4 => reach - (random() as usize % 70).min(reach - 1),
+                        _ => 1 + random() as usize % reach,
+                    };
+                    let length = match random() % 4 {
+                        0 => 1 + random() % 3,
+                        1 => 1 + random() % 64,
+                        _ => 1 + random() % MAX_MATCH,
+                    } as usize;
+                    window.copy(distance as u32, length as u32).unwrap();
+                    for _ in 0..length {
+                        let byte = model[model.len() - distance];
+                        model.push_back(byte);
+                    }
+                    // A match longer than a small window keeps only its
+                    // last `cap` bytes.
+                    let kept = length.min(cap);
+                    let mut got = vec![0u8; kept];
+                    window
+                        .copy_out(window.produced() - kept as u64, &mut got)
+                        .unwrap();
+                    let want: Vec<u8> = model.iter().skip(model.len() - kept).copied().collect();
+                    assert_eq!(
+                        got, want,
+                        "capacity {capacity} distance {distance} length {length}"
+                    );
+                }
+            }
+            while model.len() > cap {
+                model.pop_front();
+            }
+            if round % 64 == 0 || round + 1 == rounds {
+                let from = window.produced() - model.len() as u64;
+                let mut whole = vec![0u8; model.len()];
+                window.copy_out(from, &mut whole).unwrap();
+                assert!(
+                    whole.iter().eq(model.iter()),
+                    "capacity {capacity} round {round}: the reachable history"
+                );
+            }
+        }
+        // The window's own size is the reach, no more and no less.
+        assert!(window.produced() > u64::from(capacity) * 4, "several laps");
+        assert!(window.copy(capacity, 1).is_ok());
+        assert!(matches!(
+            window.copy(capacity + 1, 1).unwrap_err().kind(),
+            ErrorKind::Corrupt(Corruption::Rar3(Rar3Fault::DistanceOutOfRange))
+        ));
+        let produced = window.produced();
+        assert!(window
+            .slices(produced - u64::from(capacity), produced)
+            .is_some());
+        assert!(window
+            .slices(produced - u64::from(capacity) - 1, produced)
+            .is_none());
+        assert_eq!(window.capacity(), capacity);
+    }
+}
+
 // ---- SPEC-H1 5.4: the hand vectors -----------------------------------------
 
 /// The main alphabet a hand vector uses: the literals it needs, the end of
@@ -1535,8 +1640,13 @@ fn working_memory_is_the_window_plus_under_128_kib() {
             over < 128 * 1024,
             "a {dictionary} byte dictionary holds {over} bytes beside the window"
         );
-        // The five tables are a constant, not a function of the data.
-        assert_eq!(over, 42_212, "the tables and the stored code lengths");
+        // The five tables are a constant, not a function of the data, and
+        // so is the window's spill margin.
+        assert_eq!(
+            over,
+            42_212 + super::window::SPILL as u64,
+            "the tables, the stored code lengths and the spill margin"
+        );
     }
 }
 
@@ -2300,6 +2410,81 @@ fn a_streamed_member_of_unknown_end_has_no_limit_until_the_stream_ends() {
     assert_eq!(input.available(), 0);
 }
 
+/// A streamed member whose packed data runs out in the middle of a run
+/// of literals fails as truncated (SPEC-H1 4.3, N2), on every literal
+/// loop, and hands on no byte the data does not hold.
+///
+/// The shape is a multi-volume member with a volume missing: the pull
+/// stream ends where the member's data is not ended, and the reader's
+/// limit, unknown until then, falls to the stream's end while the burst
+/// is inside a run it sized against no limit at all. The burst's cached
+/// bit count was then less than a code's width and the subtraction from
+/// it underflowed: a panic with overflow checks on.
+///
+/// One thread, no pool; under 1 MiB of memory.
+#[test]
+fn a_streamed_member_cut_inside_a_literal_run_is_truncated() {
+    let literals: Vec<u8> = (b'a'..=b'z').collect();
+    let main = main_alphabet(&literals, &[FIRST_FRESH + 4]);
+    let distances = slots_for(&[1, 4]);
+    let shapes = [
+        ("flat", tables_for(&main, &distances, &[0])),
+        ("varied", tables_for_varied(&main, &distances, &[0])),
+    ];
+    for (shape, tables) in shapes {
+        let mut out = BitWriter::default();
+        let block = BlockWriter::start(&mut out, &tables, &[0; TABLE_LENGTHS], false);
+        let mut want: Vec<u8> = Vec::new();
+        let mut seed = 0x2545_f491_u32;
+        for _ in 0..12_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let byte = literals[seed as usize % literals.len()];
+            block.main(&mut out, u16::from(byte));
+            want.push(byte);
+        }
+        block.end(&mut out, BlockEnd::NewMemberNewTables);
+        out.align();
+        let whole = out.bytes;
+        let cuts = (whole.len() - 160..whole.len() - 2).chain([whole.len() / 2, 100, 70]);
+        for cut in cuts {
+            for (forced, guess) in [
+                (None, None),
+                (Some(true), None),
+                (Some(false), None),
+                (Some(true), Some(0)),
+            ] {
+                let packed = &whole[..cut];
+                let mut stream = Rar3Stream::new(1 << 16, &policy()).unwrap();
+                stream.force_pair(forced);
+                stream.force_guess(guess);
+                let mut source = crate::rar5_lz::SliceSource::new(packed);
+                let mut input = Bits::streaming(&mut source);
+                let mut kept = Kept::default();
+                let outcome = stream.member(
+                    &mut input,
+                    &MemberSpan {
+                        packed: 0..usize::MAX,
+                        unpacked: want.len() as u64,
+                    },
+                    &mut kept,
+                );
+                let error = outcome.expect_err("a member cut short cannot complete");
+                assert!(
+                    matches!(error.kind(), ErrorKind::Truncated),
+                    "{shape}, cut at {cut}, pair {forced:?} guess {guess:?}: {error:?}"
+                );
+                assert!(
+                    want.starts_with(&kept.0) && kept.0.len() as u64 * 4 <= cut as u64 * 8,
+                    "{shape}, cut at {cut}: {} bytes handed on",
+                    kept.0.len()
+                );
+            }
+        }
+    }
+}
+
 // ---- the text model's literal runs ------------------------------------------
 
 /// Packed bytes for one text model block that this test makes up: a START
@@ -2431,5 +2616,257 @@ fn a_run_of_text_model_literals_is_the_tokens_one_at_a_time() {
             passed_thrice.contains(&dictionary),
             "no block passed the gather point of a {dictionary} byte window three times"
         );
+    }
+}
+
+// ---- the match fields held, and the symbol after a match looked up ahead ---------------------------
+
+/// Widths 2 to 15, and 15 again, for an alphabet's first fifteen symbols,
+/// which is half the code space and three codes wider than the direct
+/// table's twelve bits; `rest` for every other symbol.
+fn wide_widths(size: usize, rest: u8) -> Vec<u8> {
+    let mut widths = vec![rest; size];
+    for (at, width) in widths.iter_mut().enumerate().take(15) {
+        *width = (2 + at as u8).min(15);
+    }
+    widths
+}
+
+/// A stream of every kind of match a main symbol names - fresh at every
+/// distance slot the dictionary reaches, the low distance part new, kept
+/// and run (symbol 16), short, repeated at all four slots, and the pure
+/// repeat - among literals, under main, distance, low distance and length
+/// alphabets with codes wider than the direct table. Every match is valid. Answers the packed
+/// stream and how many bytes it decodes to.
+fn every_match_kind(seed: u32, dictionary: u32, target: u64) -> (Vec<u8>, u64) {
+    let literals: Vec<u16> = (u16::from(b'a')..=u16::from(b'p')).collect();
+    let mut main = vec![0u8; MAIN_SYMBOLS];
+    for &literal in &literals {
+        main[usize::from(literal)] = 5;
+    }
+    for symbol in [END_OF_BLOCK, REPEAT_LAST_MATCH]
+        .into_iter()
+        .chain(FIRST_REPEATED..=298)
+    {
+        main[usize::from(symbol)] = 7;
+    }
+    // The last eight fresh symbols wider than the direct table, so a main
+    // code is looked up ahead of a run and found too wide for it.
+    for (symbol, width) in (291..=298).zip([13, 14, 15, 15, 13, 14, 15, 15]) {
+        main[symbol] = width;
+    }
+    let tables = Alphabets {
+        main,
+        distance: wide_widths(DISTANCE_SYMBOLS, 7),
+        low: wide_widths(LOW_SYMBOLS, 3),
+        length: wide_widths(LENGTH_SYMBOLS, 5),
+    };
+    let mut out = BitWriter::default();
+    let block = BlockWriter::start(&mut out, &tables, &[0; TABLE_LENGTHS], false);
+    let mut state = seed | 1;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let (mut produced, mut pushed, mut last_length) = (0u64, 0u32, 0u64);
+    let (mut low_part, mut low_run) = (0u32, 0u32);
+    while produced < target {
+        let reach = produced.min(u64::from(dictionary)) as u32;
+        let pick = next() % 16;
+        if produced < 64 || pick < 4 {
+            block.main(&mut out, literals[next() as usize % literals.len()]);
+            produced += 1;
+        } else if pick < 10 {
+            // Fresh: a length slot, then a distance whose slot, extra
+            // bits and low part are drawn until the distance is valid.
+            let slot = next() as usize % LENGTH_SYMBOLS;
+            let extra = next() & ((1 << LENGTH_EXTRA[slot]) - 1);
+            let (dslot, high, low, run_symbol) = loop {
+                let dslot = next() as usize % DISTANCE_SYMBOLS;
+                let bits = DISTANCE_EXTRA[dslot];
+                let rest = next() & ((1u32 << bits) - 1);
+                if dslot <= 9 {
+                    if DISTANCE_BASE[dslot] + 1 + rest <= reach {
+                        break (dslot, rest, None, false);
+                    }
+                    continue;
+                }
+                let high = rest >> 4;
+                let (low, run_symbol) = if low_run > 0 {
+                    (low_part, false)
+                } else if next() % 5 == 0 {
+                    (low_part, true)
+                } else {
+                    (next() % 16, false)
+                };
+                if DISTANCE_BASE[dslot] + 1 + (high << 4) + low <= reach {
+                    break (dslot, high, Some(low), run_symbol);
+                }
+            };
+            block.main(&mut out, FIRST_FRESH + slot as u16);
+            if LENGTH_EXTRA[slot] > 0 {
+                out.put(extra, u32::from(LENGTH_EXTRA[slot]));
+            }
+            block.slot(&mut out, &block.distance, dslot as u16);
+            let bits = DISTANCE_EXTRA[dslot];
+            let distance = match low {
+                None => {
+                    if bits > 0 {
+                        out.put(high, u32::from(bits));
+                    }
+                    DISTANCE_BASE[dslot] + 1 + high
+                }
+                Some(low) => {
+                    if bits > 4 {
+                        out.put(high, u32::from(bits) - 4);
+                    }
+                    if low_run > 0 {
+                        low_run -= 1;
+                    } else if run_symbol {
+                        block.slot(&mut out, &block.low, LOW_REPEAT);
+                        low_run = LOW_REPEAT_RUN;
+                    } else {
+                        block.slot(&mut out, &block.low, low as u16);
+                        low_part = low;
+                    }
+                    DISTANCE_BASE[dslot] + 1 + (high << 4) + low
+                }
+            };
+            let length =
+                u32::from(LENGTH_BASE[slot]) + extra + FRESH_LENGTH_BONUS + gained_at(distance);
+            produced += u64::from(length);
+            last_length = u64::from(length);
+            pushed += 1;
+        } else if pick < 12 {
+            let slot = next() as usize % 8;
+            let extra = next() & ((1 << SHORT_EXTRA[slot]) - 1);
+            if SHORT_BASE[slot] + 1 + extra > reach {
+                continue;
+            }
+            block.main(&mut out, FIRST_SHORT + slot as u16);
+            out.put(extra, u32::from(SHORT_EXTRA[slot]));
+            produced += 2;
+            last_length = 2;
+            pushed += 1;
+        } else if pick < 15 && pushed >= 4 {
+            let which = next() as u16 % 4;
+            let slot = next() as usize % LENGTH_SYMBOLS;
+            let extra = next() & ((1 << LENGTH_EXTRA[slot]) - 1);
+            block.main(&mut out, FIRST_REPEATED + which);
+            block.slot(&mut out, &block.length, slot as u16);
+            if LENGTH_EXTRA[slot] > 0 {
+                out.put(extra, u32::from(LENGTH_EXTRA[slot]));
+            }
+            let length = u64::from(LENGTH_BASE[slot]) + u64::from(extra + REPEAT_LENGTH_BONUS);
+            produced += length;
+            last_length = length;
+        } else if pick == 15 {
+            block.main(&mut out, REPEAT_LAST_MATCH);
+            produced += last_length;
+        }
+    }
+    block.end(&mut out, BlockEnd::NewMemberNewTables);
+    out.align();
+    (out.bytes, produced)
+}
+
+/// One member over `packed`, in the shapes that ship or in the parent's
+/// (`Rar3Lz::force_parent_shapes`), from a whole buffer or a pull stream:
+/// the bytes handed on and the verdict, an error as its kind.
+fn decode_fields(
+    packed: &[u8],
+    dictionary: u32,
+    unpacked: u64,
+    parent: bool,
+    streamed: bool,
+) -> (Vec<u8>, std::result::Result<(), String>) {
+    let mut stream = Rar3Stream::new(dictionary, &policy()).unwrap();
+    stream.force_parent_shapes(parent);
+    let mut kept = Kept::default();
+    let outcome = if streamed {
+        let mut source = crate::rar5_lz::SliceSource::new(packed);
+        let mut input = Bits::streaming(&mut source);
+        let span = MemberSpan {
+            packed: 0..usize::MAX,
+            unpacked,
+        };
+        stream.member(&mut input, &span, &mut kept)
+    } else {
+        let mut input = Bits::new(packed);
+        let span = MemberSpan {
+            packed: 0..packed.len(),
+            unpacked,
+        };
+        stream.member(&mut input, &span, &mut kept)
+    };
+    (
+        kept.0,
+        outcome.map_err(|error| format!("{:?}", error.kind())),
+    )
+}
+
+#[test]
+fn match_fields_held_decode_what_the_parent_decodes() {
+    // Every match kind, every distance slot the dictionary reaches and
+    // codes wider than the direct table, decoded whole in the shapes that
+    // ship and in the parent's, from a buffer and from a pull stream: the
+    // same bytes, all of them, and success.
+    let (dictionary, target) = if cfg!(debug_assertions) {
+        (1u32 << 20, 1_300_000u64)
+    } else {
+        (1u32 << 22, 4_600_000u64)
+    };
+    let (packed, unpacked) = every_match_kind(0x1234_5678, dictionary, target);
+    let (want, verdict) = decode_fields(&packed, dictionary, unpacked, true, false);
+    assert_eq!(verdict, Ok(()));
+    assert_eq!(want.len() as u64, unpacked);
+    for (parent, streamed) in [(false, false), (false, true), (true, true)] {
+        let (got, verdict) = decode_fields(&packed, dictionary, unpacked, parent, streamed);
+        assert_eq!(
+            verdict,
+            Ok(()),
+            "parent shapes {parent} streamed {streamed}"
+        );
+        assert!(
+            got == want,
+            "parent shapes {parent} streamed {streamed}: the bytes"
+        );
+    }
+}
+
+#[test]
+fn match_fields_held_fail_where_the_parent_fails() {
+    // The same kind of stream cut short at every byte of its last 160 and
+    // at every seventh through the rest, and with one byte flipped: the
+    // shapes that ship hand on the same bytes and reach the same verdict
+    // as the parent's, from a buffer and from a pull stream.
+    let dictionary = 1u32 << 16;
+    let (packed, unpacked) = every_match_kind(0x0bad_cafe, dictionary, 60_000);
+    let mut cuts: Vec<usize> = (packed.len().saturating_sub(160)..packed.len()).collect();
+    cuts.extend((1..packed.len()).step_by(7));
+    for streamed in [false, true] {
+        for &cut in &cuts {
+            let short = &packed[..cut];
+            let reader = decode_fields(short, dictionary, unpacked, true, streamed);
+            let held = decode_fields(short, dictionary, unpacked, false, streamed);
+            assert_eq!(held.1, reader.1, "cut at {cut}, streamed {streamed}");
+            assert!(
+                held.0 == reader.0,
+                "cut at {cut}, streamed {streamed}: the bytes"
+            );
+        }
+        for flip in (40..packed.len()).step_by(13) {
+            let mut damaged = packed.clone();
+            damaged[flip] ^= 0x5a;
+            let reader = decode_fields(&damaged, dictionary, unpacked, true, streamed);
+            let held = decode_fields(&damaged, dictionary, unpacked, false, streamed);
+            assert_eq!(held.1, reader.1, "flip at {flip}, streamed {streamed}");
+            assert!(
+                held.0 == reader.0,
+                "flip at {flip}, streamed {streamed}: the bytes"
+            );
+        }
     }
 }

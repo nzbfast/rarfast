@@ -54,6 +54,15 @@ pub(crate) trait BitSource {
     }
     /// Bits of the member's packed data not yet consumed.
     fn available(&self) -> u64;
+    /// Bits of the member's packed data not yet consumed that are held
+    /// NOW, so that a run of symbols sized by it never consumes a bit
+    /// whose existence is not yet known. Where the member's end is known
+    /// this is [`BitSource::available`]; a streamed member's is not until
+    /// its pull stream ends.
+    #[inline(always)]
+    fn held_bits(&self) -> u64 {
+        self.available()
+    }
     /// Drop `count` bits.
     fn consume(&mut self, count: u8);
     /// [`BitSource::consume`] for a caller that has just had an answer of
@@ -423,6 +432,15 @@ impl BitSource for Bits<'_> {
     #[inline]
     fn available(&self) -> u64 {
         self.limit.saturating_sub(self.at)
+    }
+
+    /// `held_end` is the end of the bytes held while the stream has not
+    /// ended, and `u64::MAX` once it has (or `limit` then binds), so
+    /// every bit counted here is either held or inside the known end.
+    #[inline(always)]
+    fn held_bits(&self) -> u64 {
+        let held = self.held_end.saturating_mul(8).saturating_sub(self.at);
+        held.min(self.available())
     }
 
     #[inline]

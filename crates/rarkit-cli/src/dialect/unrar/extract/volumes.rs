@@ -50,8 +50,9 @@ pub(crate) fn volume_chain(first: &str, opened: &Opened, session: &mut rarkit::S
     }
     let mut current = first.to_owned();
     let mut continues = continues_past(opened);
+    let rar5 = opened.details.starts_with("RAR 5");
     while continues {
-        let Some(next) = next_volume_name(&current) else {
+        let Some(next) = next_volume_present(&current, rar5) else {
             break;
         };
         if !Path::new(&next).exists() {
@@ -160,8 +161,8 @@ fn part_at(path: &str) -> Option<usize> {
         .rposition(|window| window.eq_ignore_ascii_case(b".part"))
 }
 
-/// `arc.part3.rar` to `arc.part1.rar`, and `arc.r01` to `arc.rar`: the
-/// first volume of the set a volume's name belongs to.
+/// `arc.part3.rar` to `arc.part1.rar`, and `arc.r01` or `arc.s05` to
+/// `arc.rar`: the first volume of the set a volume's name belongs to.
 pub(super) fn first_volume_name(path: &str) -> Option<String> {
     if let Some(pos) = part_at(path) {
         let rest = &path[pos + 5..];
@@ -176,10 +177,23 @@ pub(super) fn first_volume_name(path: &str) -> Option<String> {
         }
     }
     let (stem, ext) = path.rsplit_once('.')?;
-    let lower = ext.to_lowercase();
-    let number = lower.strip_prefix('r')?;
-    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| format!("{stem}.rar"))
+    old_extension(ext).map(|_| format!("{stem}.rar"))
+}
+
+/// An extension of the old scheme past `.rar` (SPEC-F 3.5.2), in any
+/// ASCII case: a letter from `r` to `z` and its number, as the letter
+/// and the digits. `.r` takes a number of any width (`.r100`, a RAR 5 set
+/// named the old way); a later letter takes two digits, which is all the
+/// scheme ever gives it.
+fn old_extension(ext: &str) -> Option<(u8, &str)> {
+    let (&letter, digits) = ext.as_bytes().split_first()?;
+    let letter = letter.to_ascii_lowercase();
+    let width_fits = match letter {
+        b'r' => !digits.is_empty(),
+        b's'..=b'z' => digits.len() == 2,
+        _ => false,
+    };
+    (width_fits && digits.iter().all(u8::is_ascii_digit)).then(|| (letter, &ext[1..]))
 }
 
 /// Whether the set goes on past this volume.
@@ -197,7 +211,48 @@ pub(super) fn continues_past(opened: &Opened) -> bool {
     opened.next_follows == Some(true) || opened.members.iter().any(|m| m.split_after)
 }
 
-/// `arc.part1.rar` to `arc.part2.rar`, and `arc.rar` to `arc.r00`.
+/// The volume after `path` that is on the disk, or the name the reference
+/// would report missing when none is: the first of
+/// [`next_volume_names`]'s answers that exists, else its first.
+pub(crate) fn next_volume_present(path: &str, rar5: bool) -> Option<String> {
+    let names = next_volume_names(path, rar5);
+    names
+        .iter()
+        .find(|name| Path::new(name).exists())
+        .or(names.first())
+        .cloned()
+}
+
+/// The names the volume after `path` may have, in the order the
+/// reference looks for them (SPEC-F 3.5.2). Only the old scheme ever has
+/// two: after `.r99` a RAR 5 set is looked for at `.r100` first and at
+/// `.s00` only when no `.r100` is there, while a set of the older
+/// container goes to `.s00` and never to `.r100`. The reference's name
+/// after `.z99` is not settled, so none is given.
+pub(crate) fn next_volume_names(path: &str, rar5: bool) -> Vec<String> {
+    let Some(next) = next_volume_name(path) else {
+        return Vec::new();
+    };
+    let Some((stem, ext)) = path.rsplit_once('.') else {
+        return vec![next];
+    };
+    match old_extension(ext) {
+        // `.r99`, `.s99` and on: the letter moves on.
+        Some((letter, "99")) => {
+            let moved = (letter < b'z').then(|| format!("{stem}.{}00", char::from(letter + 1)));
+            match (letter, rar5) {
+                (b'r', true) => std::iter::once(next).chain(moved).collect(),
+                _ => moved.into_iter().collect(),
+            }
+        }
+        _ => vec![next],
+    }
+}
+
+/// `arc.part1.rar` to `arc.part2.rar`, `arc.rar` to `arc.r00`, `arc.r00`
+/// to `arc.r01` and `arc.s07` to `arc.s08`: the next name of the same
+/// form, the number one up in its own width. Where the old scheme moves
+/// its letter on instead (`.r99`), [`next_volume_names`] says so.
 pub(crate) fn next_volume_name(path: &str) -> Option<String> {
     if let Some(pos) = part_at(path) {
         let rest = &path[pos + 5..];
@@ -217,11 +272,11 @@ pub(crate) fn next_volume_name(path: &str) -> Option<String> {
     if ext.eq_ignore_ascii_case("rar") {
         return Some(format!("{stem}.r00"));
     }
-    let lower = ext.to_lowercase();
-    let digits = lower.strip_prefix('r')?;
+    let (letter, digits) = old_extension(ext)?;
     let number: u64 = digits.parse().ok()?;
     Some(format!(
-        "{stem}.r{:0width$}",
+        "{stem}.{}{:0width$}",
+        char::from(letter),
         number.checked_add(1)?,
         width = digits.len()
     ))

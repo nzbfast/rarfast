@@ -29,6 +29,8 @@ use std::cell::Cell;
 // The probe's parts, one module a seam.
 mod counters;
 #[cfg(feature = "parallel")]
+pub use counters::lanes_of;
+#[cfg(feature = "parallel")]
 pub use counters::tape_host_lanes;
 #[cfg(feature = "parallel")]
 #[allow(unused_imports)]
@@ -38,13 +40,20 @@ pub(crate) use counters::MemberGuard;
 pub(crate) use counters::WorkerGuard;
 pub use counters::{
     chunk_blocks, chunk_blocks_total, chunk_groups, chunk_plans_dropped, chunks_planned,
-    decoded_members, header_clones, least_chunk_blocks, peak_chunk_blocks, peak_lanes,
-    peak_members, peak_workers, pool_handoffs, reset, reset_chunk_plans, reset_header_clones,
-    reset_peak_lanes, reset_peak_members, reset_peak_workers, reset_pool_handoffs,
+    decoded_members, dropped_to_floor, drops_awaited, grew, growers_waiting, growths,
+    header_clones, least_chunk_blocks, parked_now, peak_chunk_blocks, peak_lanes, peak_members,
+    peak_workers, pool_handoffs, preempted_twice, preemptions, reset, reset_chunk_plans,
+    reset_growth, reset_header_clones, reset_peak_lanes, reset_peak_members, reset_peak_workers,
+    reset_pool_handoffs, returns, set_hold_silent, silent_now,
+};
+#[allow(unused_imports)]
+pub(crate) use counters::{
+    holding_silent, note_drop_awaited, note_floor, note_grower_waiting, note_growth, note_parked,
+    note_preempted, note_returned, note_silent,
 };
 #[cfg(all(feature = "parallel", feature = "h2-probes"))]
 #[allow(unused_imports)]
-pub(crate) use counters::{note_chunk_plan, note_pool_handoff, LaneGuard};
+pub(crate) use counters::{lane_scope, note_chunk_plan, note_pool_handoff, LaneGuard};
 #[allow(unused_imports)]
 pub(crate) use counters::{note_decoded, note_header_clone};
 mod breadth;
@@ -64,6 +73,11 @@ pub use breadth::{
     BREADTH_ARM_NARROW, BREADTH_ARM_SHRINKING, BREADTH_ARM_SPILL, BREADTH_ARM_WHOLE,
     NARROW_AFTER_DEFAULT, X86_ARM_ADAPTIVE, X86_ARM_SPLIT, X86_ARM_WALKING,
 };
+mod behind;
+#[cfg(feature = "parallel")]
+#[allow(unused_imports)]
+pub(crate) use behind::{behind_floor, note_behind};
+pub use behind::{behind_taken, set_behind_floor};
 mod solid;
 #[cfg(feature = "parallel")]
 pub use solid::wide_floor;

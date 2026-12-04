@@ -452,6 +452,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                 if *staged >= depth || (*staged > 0 && !encoder.may_stage(room)) {
                     let was = *staged;
                     let filtered = encoder.plans_filters();
+                    let longest = encoder.longest_filter_span();
                     let next = *pulled;
                     beside_with(
                         || flush_windows(encoder, pending, false, staged),
@@ -470,7 +471,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                             // The plans of the windows just read, while
                             // the pool still parses (`plan_ahead`).
                             if filtered {
-                                plan_ahead(scratch, ahead, next, want, window);
+                                plan_ahead(scratch, ahead, next, want, window, longest);
                             }
                         },
                     );
@@ -892,7 +893,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                 if budget < CIPHER_BLOCK as u64
                     && !self.rest_fits(index, want, window, &mut unpacked, budget)?
                 {
-                    self.next_volume()?;
+                    self.next_volume_in_member(packed_total)?;
                 }
             }
             let (mut room, mut header_len) = self.stream_room(index)?;
@@ -912,7 +913,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                 if self.out.position() <= self.head_bytes {
                     return Err(small());
                 }
-                self.next_volume()?;
+                self.next_volume_in_member(packed_total)?;
                 (room, header_len) = self.stream_room(index)?;
                 if room < CIPHER_BLOCK as u64 {
                     return Err(small());

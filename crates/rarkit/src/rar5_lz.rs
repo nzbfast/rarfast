@@ -596,6 +596,14 @@ pub(crate) struct Rar5Lz {
     /// not a change: nothing outside the probe feature can move it.
     #[cfg(all(feature = "parallel", feature = "h2-stage-probe"))]
     probe_channel_depth: usize,
+    /// Whether the member last decoded ended on a symbol CUT by its
+    /// block's end past its declared end (SPEC-H2 3.1), the one place a
+    /// solid successor's bytes depend on what the format does not define.
+    /// Set by [`Rar5Lz::surplus_tail`] and cleared as a member begins; read
+    /// by nothing on the read path, only by `internals::rar5::after_cut`,
+    /// so it exists only where that seam does.
+    #[cfg(feature = "bench-internals")]
+    cut_tail: std::cell::Cell<bool>,
 }
 
 /// What a member's WIDTH is priced against (SPEC-API 8.4.1, the account
@@ -746,8 +754,13 @@ impl Rar5Lz {
         // rather than refusing (8.2: running narrower is in contract).
         self.max_workers = width.max(1).min(self.budget_lanes).max(1);
         self.width_one = width <= 1;
+        // At a width of one no filter transform leaves the caller's
+        // thread either (SPEC-API 8.4.2; `Filters::offload_barred`).
         #[cfg(feature = "parallel")]
-        self.ahead.set_width(self.max_workers);
+        {
+            self.filters.offload_barred = self.width_one;
+            self.ahead.set_width(self.max_workers);
+        }
     }
 
     /// The member about to be decoded carries no checksum, neither a
@@ -840,7 +853,13 @@ impl Rar5Lz {
             current: None,
             spare: None,
             scratch: TableScratch::default(),
-            filters: Filters::for_dictionary(window),
+            // `W` is the DECLARED dictionary's (SPEC-H2 3.6, "Long
+            // records" rule 3), not the window's: a reach shorter than
+            // the dictionary moves no filter verdict. Taken from the
+            // window, a span shorter than `max(D, 256 KiB)` but as long as
+            // the member failed `FilterRange`. A span longer than the
+            // ring is the drain's hold path's, as it always was.
+            filters: Filters::for_dictionary(declared),
             state: MatchState::default(),
             algorithm: 0,
             // THE ENGINE'S OWN DEFAULT READ WIDTH, which is what a
@@ -868,6 +887,8 @@ impl Rar5Lz {
             width_stated: false,
             unchecked: false,
             width_one: false,
+            #[cfg(feature = "bench-internals")]
+            cut_tail: std::cell::Cell::new(false),
             #[cfg(feature = "parallel")]
             tape_grow: tape::default_width(),
             parallel: ParallelMode::Auto,
@@ -952,6 +973,79 @@ impl Rar5Lz {
         self.filters.clear();
         self.release_tables();
         self.chain_members = 0;
+    }
+
+    /// Go on with this decoder's stream under a member that declares a
+    /// `declared` byte dictionary, where its ring already holds that much.
+    ///
+    /// A solid chain's state survives a change in the declared dictionary
+    /// (spec F 3.6.2 D12, 3.6.3 item 2). The MEMBER's dictionary bounds
+    /// its distances and its filter spans (sections 3.6 and 3.7), so the
+    /// bound moves to it; the ring and every byte it holds stay, so a
+    /// member that declares less than the chain began with loses nothing
+    /// a later member may want. Answers false, changing nothing, where the
+    /// ring is too short for `declared` under `ceiling`; the chain then
+    /// moves to a larger ring through [`Rar5Lz::carry_chain`].
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn redeclare(&mut self, declared: u64, ceiling: u64) -> bool {
+        let Ok(size) = usize::try_from(declared) else {
+            return false;
+        };
+        if !ring_len(declared, ceiling).is_ok_and(|len| len <= self.window.ring.len()) {
+            return false;
+        }
+        self.window.limit = size.max(output::WINDOW_FLOOR);
+        self.filters.rebound(declared);
+        #[cfg(feature = "parallel")]
+        {
+            self.declared = size;
+            let far_off = self.window.far_off();
+            self.plan.far_off = far_off;
+            self.ahead.set_far_off(far_off);
+        }
+        true
+    }
+
+    /// Take over `old`'s solid chain: the last bytes of its stream, as
+    /// many as both rings hold, at the same distances behind the write
+    /// point, the table set in force, the repeated distances and the last
+    /// length (spec F 3.6.3 item 2, section 3.1). `self` is a decoder
+    /// just built for a member whose dictionary `old`'s ring cannot hold;
+    /// `old` is not used again.
+    ///
+    /// The bytes are read back from `old`'s ring short of its last
+    /// [`output::SPILL`] slots behind the write point, which a stride
+    /// copy may have overwritten past a match's end (`output`); no
+    /// distance `old` honoured reached them. A byte of the stream from
+    /// before what `old` held is not held here either: a distance to it
+    /// reads the fresh ring's zero, as a distance past the window does.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn carry_chain(&mut self, old: &mut Rar5Lz) {
+        let produced = old.window.stream_produced();
+        let held = old.window.ring.len().saturating_sub(output::SPILL);
+        let room = self.window.ring.len().saturating_sub(output::SPILL);
+        let keep = usize::try_from(produced)
+            .map_or(held, |p| p.min(held))
+            .min(room);
+        let from = &old.window.ring;
+        let at = old.window.at;
+        let into = &mut self.window.ring[..keep];
+        if keep <= at {
+            into.copy_from_slice(&from[at - keep..at]);
+        } else {
+            let wrapped = keep - at;
+            into[..wrapped].copy_from_slice(&from[from.len() - wrapped..]);
+            into[wrapped..].copy_from_slice(&from[..at]);
+        }
+        self.window.at = keep;
+        self.window.lap_base = produced - keep as u64;
+        self.state = old.state;
+        self.current = old.current.take();
+        self.spare = old.spare.take();
+        self.algorithm = old.algorithm;
+        self.chain_members = old.chain_members;
     }
 
     /// `[ignored, refused]`: records this decoder ignored for being longer
@@ -1083,13 +1177,29 @@ impl Rar5Lz {
     /// after it that leans on the carried set fails with `EmptyTable`
     /// rather than decoding under a set its writer did not mean. A SYMBOL
     /// that fails does not: it ends its block and the set is kept.
+    ///
+    /// Only the STREAM's own failures are answered that way, `Corrupt` and
+    /// `Truncated`. Anything else is not the member's bytes but the read
+    /// of them, and it fails the read as it would anywhere (SPEC-API 2.8):
+    /// a source that failed, a block buffer over a named budget, a caller
+    /// or a cancel met while the member's blocks were fetched, a sink. The
+    /// member owing no bytes does not make those its checksum's business.
     fn carry_empty_member_tables<P: PackedSource, S: LzSink>(
         &mut self,
         packed: &mut P,
         sink: &mut S,
-    ) {
-        if self.read_empty_member_tables(packed, sink).is_err() {
-            self.release_tables();
+    ) -> Result<()> {
+        match self.read_empty_member_tables(packed, sink) {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    crate::ErrorKind::Corrupt(_) | crate::ErrorKind::Truncated
+                ) =>
+            {
+                self.release_tables();
+                Ok(())
+            }
+            other => other,
         }
     }
 
@@ -1130,8 +1240,12 @@ impl Rar5Lz {
             // with its table bit clear and no set in force is the same
             // case, `EmptyTable` at a symbol read. A kept filter record is
             // not this: it fails the member `FilterRange` through the
-            // filter queue, as for any member, and decodes on. Only an
-            // error that is not the stream's own (the sink's) leaves here.
+            // filter queue, as for any member, and decodes on. A symbol
+            // read from an EMPTY MAIN table is not this either: those are
+            // tables that do not read, so the walk ends and the set is
+            // dropped (`member::main_read_empty`), as on every other arm.
+            // An error that is not the stream's own (the sink's) leaves
+            // here as it is.
             if !bits.at_end() {
                 if let Some(tables) = self.current.clone() {
                     let decoded = decode_block(
@@ -1143,6 +1257,9 @@ impl Rar5Lz {
                         0,
                         sink,
                     );
+                    if member::main_read_empty(&tables, &decoded) {
+                        return decoded;
+                    }
                     match decoded {
                         Err(err)
                             if !matches!(
@@ -1161,6 +1278,13 @@ impl Rar5Lz {
                 return Ok(());
             }
         }
+    }
+
+    /// Whether the member last decoded ended on a symbol cut by its
+    /// block's end past its declared end (SPEC-H2 3.1).
+    #[cfg(feature = "bench-internals")]
+    pub(crate) fn ended_on_cut(&self) -> bool {
+        self.cut_tail.get()
     }
 
     /// A block's decode, with ONE outcome past the member's declared end
@@ -1192,6 +1316,8 @@ impl Rar5Lz {
         match outcome {
             Err(err) if matches!(err.kind(), crate::ErrorKind::Truncated) => {
                 if self.window.produced() >= unpacked {
+                    #[cfg(feature = "bench-internals")]
+                    self.cut_tail.set(true);
                     Ok(())
                 } else {
                     // BEFORE the declared end the same cut leaves the

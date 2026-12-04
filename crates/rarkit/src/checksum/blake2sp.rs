@@ -973,6 +973,9 @@ struct Feeder {
     /// carried member, which hashes nothing in place, says what its
     /// gathered bytes would have held its feeder for.
     rate: (std::time::Duration, usize),
+    /// Bytes the members before this one through the same hasher hashed
+    /// in place, timed: the hash-bound arm's `before` ([`HashBound`]).
+    run: usize,
 }
 
 /// The most times one member turns to lending: TWICE.
@@ -1040,36 +1043,159 @@ thread_local! {
     static TEST_VERDICT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether a stream with these times turns to gathering and lending.
-/// `RARKIT_BLAKE_FEEDER_RULE`, read by a `test-support` build only, forces an
-/// arm whatever the times: `0` (or `off`) keeps every stream in place,
-/// the arrangement before 12 Oct 2026, and `1` (or `always`) turns every
-/// stream that has a team to lend to.
+/// What a stream has shown of its length, beside its feeder's times: the
+/// bytes it has hashed in place (or, for a carried member, gathered), the
+/// bytes the members before it through the same hasher hashed in place,
+/// and the size its header declares, where it declares one.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-fn worth_lending(busy: std::time::Duration, away: std::time::Duration) -> bool {
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    bytes: usize,
+    before: usize,
+    declared: Option<u64>,
+}
+
+/// The HASH-BOUND arm of the feeder rule: when a stream whose feeder is
+/// not busy is lent all the same.
+///
+/// **Why.** [`feeder_is_busy`] asks whether the decode is slow enough
+/// for the hash to hide behind it. A decoder that runs at about copy
+/// speed (long matches, runs of zeros, repeated binary) never is: counted
+/// on an M5 Max, 6 Nov 2026, a 128 MiB member of a 64 KiB block repeated
+/// with one byte changed held its feeder 30.6 ms in place against 3.3 ms
+/// away, and the busy-feeder rule never turned it. Such a stream is HASH-BOUND,
+/// and lent, its wall is about the hash alone rather than the hash plus
+/// the decode: on an Apple M3 Ultra Mac (timed, K=21, 7 Nov 2026) `t`
+/// of that member read 0.90 of that rule and `x` 0.83, zeros 0.92, a binary of
+/// repeated runs 0.94, a solid chain of 8 MiB such members 0.93; CPU
+/// 1.03x, peak RSS +5.2 MiB.
+///
+/// **Why not every stream.** A turn costs its stages and a hand-over, and
+/// a member that turns late has little left to repay it: turned after 4
+/// MiB in place, an 8 MiB such member read 1.014 and a 16 MiB one 1.013
+/// on the same box. So a member turns on this arm only where its header
+/// declares at least `floor` bytes and it has hashed `after` in place;
+/// or where the members before it through the same hasher hashed
+/// `before` in place between them, which is a solid chain whose verdict
+/// then carries member to member. A member of no declared size never
+/// turns on this arm.
+///
+/// **The figures: 24 MiB, 4 MiB, 8 MiB.** Timed on an Apple M3 Ultra Mac
+/// and an Apple M1 Ultra Mac, K=21, 7 Nov 2026, against the rule without
+/// this arm in one binary, with a byte copy of it as the null: every one
+/// of 23 shapes read at most 1.007 of the rule without it (text, mixed
+/// content, a tar of system files, 2 MiB members solid and not, sixteen
+/// members at once: 0.99 to 1.007), and the 8 and 16 MiB long-match
+/// members 0.993 to 1.001. Gains, M3 / M1: a 24 MiB long-match member
+/// 0.987 / 0.971, 32 MiB 0.969 / 0.950, 48 MiB 0.946 / 0.913, a binary of
+/// repeated runs 0.941 / 0.921, 128 MiB 0.898 / 0.858 (`x` 0.832 /
+/// 0.809), zeros 0.919 / 0.872, a solid chain of 8 MiB members 0.945 /
+/// 0.904. A floor of 32 MiB left the 24 MiB member in place; 48 MiB
+/// lost the 32 MiB member and the binary.
+///
+/// **aarch64 only.** On x86-64 a lent stage goes to a helper thread, and
+/// the busy-feeder rule already turns most of these streams there;
+/// lending the rest cost 6 to 10 percent wall on a run of zeros (a small
+/// x86-64 VPS, 6 Nov 2026).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HashBound {
+    floor: u64,
+    after: usize,
+    before: usize,
+}
+
+/// The hash-bound arm this system ships, or `None` where it has none.
+#[cfg(target_arch = "aarch64")]
+const HASH_BOUND: Option<HashBound> = Some(HashBound {
+    floor: 24 << 20,
+    after: 4 << 20,
+    before: 8 << 20,
+});
+#[cfg(target_arch = "x86_64")]
+const HASH_BOUND: Option<HashBound> = None;
+
+/// Whether `seen` turns a stream on the hash-bound arm `rule`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn hash_bound_pays(rule: Option<HashBound>, seen: Seen) -> bool {
+    rule.is_some_and(|rule| {
+        (seen.declared.is_some_and(|size| size >= rule.floor) && seen.bytes >= rule.after)
+            || seen.before >= rule.before
+    })
+}
+
+/// A `RARKIT_BLAKE_FEEDER_RULE` word: an arm forced whatever the times,
+/// or the hash-bound arm to judge by.
+#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RuleWord {
+    Forced(bool),
+    Rule(Option<HashBound>),
+}
+
+/// Read a rule word: `0` or `off`, `1` or `always`, `main` (the
+/// busy-feeder rule alone, with no hash-bound arm), or `hb<floor>,<after>,<before>` in MiB with
+/// `-` for an arm part that never fires. Anything else is `None`, the
+/// system's own rule.
+#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn rule_word(word: &str) -> Option<RuleWord> {
+    let word = word.trim().to_ascii_lowercase();
+    match word.as_str() {
+        "0" | "off" => Some(RuleWord::Forced(false)),
+        "1" | "always" => Some(RuleWord::Forced(true)),
+        "main" => Some(RuleWord::Rule(None)),
+        w => {
+            let mut parts = w.strip_prefix("hb")?.split(',');
+            let mut mib = || -> Option<u64> {
+                match parts.next()? {
+                    "-" => Some(u64::MAX),
+                    n => n.parse::<u64>().ok().map(|n| n.saturating_mul(1 << 20)),
+                }
+            };
+            let floor = mib()?;
+            let after = usize::try_from(mib()?).unwrap_or(usize::MAX);
+            let before = usize::try_from(mib()?).unwrap_or(usize::MAX);
+            Some(RuleWord::Rule(Some(HashBound {
+                floor,
+                after,
+                before,
+            })))
+        }
+    }
+}
+
+/// Whether a stream with these times, and this much shown of its length,
+/// turns to gathering and lending: its feeder is busy, or it is
+/// hash-bound and long enough ([`HashBound`]).
+/// `RARKIT_BLAKE_FEEDER_RULE`, read by a `test-support` build only, picks
+/// the arm instead ([`rule_word`]): `0` keeps every stream in place, the
+/// arrangement before 12 Oct 2026, `1` turns every stream that has a team
+/// to lend to, and `main` is the rule before the hash-bound arm.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn worth_lending(busy: std::time::Duration, away: std::time::Duration, seen: Seen) -> bool {
     #[cfg(test)]
     {
-        let _ = (busy, away);
+        let _ = (busy, away, seen);
         TEST_VERDICT.with(std::cell::Cell::get) == Some(true)
     }
     #[cfg(not(test))]
     {
+        #[allow(unused_mut)]
+        let mut rule = HASH_BOUND;
         #[cfg(feature = "test-support")]
         {
-            static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-            let forced = *FORCED.get_or_init(|| {
-                let word = std::env::var("RARKIT_BLAKE_FEEDER_RULE").ok()?;
-                match word.trim().to_ascii_lowercase().as_str() {
-                    "0" | "off" => Some(false),
-                    "1" | "always" => Some(true),
-                    _ => None,
-                }
-            });
-            if let Some(arm) = forced {
-                return arm;
+            static WORD: std::sync::OnceLock<Option<RuleWord>> = std::sync::OnceLock::new();
+            let word =
+                *WORD.get_or_init(|| rule_word(&std::env::var("RARKIT_BLAKE_FEEDER_RULE").ok()?));
+            match word {
+                Some(RuleWord::Forced(arm)) => return arm,
+                Some(RuleWord::Rule(chosen)) => rule = chosen,
+                None => {}
             }
         }
-        feeder_is_busy(busy, away)
+        feeder_is_busy(busy, away) || hash_bound_pays(rule, seen)
     }
 }
 
@@ -1526,6 +1652,11 @@ pub(crate) struct Blake2sp {
     /// member: see [`Blake2sp::forms_apply`].
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     stored: bool,
+    /// The size the member in hand declares, by the read path's word
+    /// ([`Blake2sp::declare`]); `None` where it declares none or nobody
+    /// said. The hash-bound arm of the feeder rule reads it ([`HashBound`]).
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    declared: Option<u64>,
     /// The stages a stored member's feeds are copied into and relayed from
     /// (see [`Blake2sp::relay_feed`]): none until the first relayed feed,
     /// then up to [`RELAY_STAGES`], kept for the hasher's life.
@@ -1618,6 +1749,8 @@ impl Clone for Blake2sp {
             workers: self.workers,
             width: self.width,
             stored: self.stored,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            declared: self.declared,
             stream: self.stream.clone(),
             // A clone takes no relay stages: it relays, if at all, on a
             // place and stages of its own.
@@ -1692,6 +1825,8 @@ impl Blake2sp {
             width: allowed,
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             stored: false,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            declared: None,
             stream: None,
             #[cfg(target_arch = "aarch64")]
             relay_stages: Vec::new(),
@@ -1767,6 +1902,7 @@ impl Blake2sp {
         {
             self.width = armed.width.max(1);
             self.stored = false;
+            self.declared = None;
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let _ = armed.width;
@@ -1787,6 +1923,21 @@ impl Blake2sp {
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let _ = stored;
+    }
+
+    /// The member just armed declares `size` decoded bytes (`None`: it
+    /// declares none). Only the feeder rule's hash-bound arm reads it
+    /// ([`HashBound`]); it never changes a digest. The next [`arm`]
+    /// forgets it.
+    ///
+    /// [`arm`]: Blake2sp::arm
+    pub(crate) fn declare(&mut self, size: Option<u64>) {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            self.declared = size;
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let _ = size;
     }
 
     /// Start again over no bytes, keeping the stage this hasher already
@@ -1871,10 +2022,22 @@ impl Blake2sp {
             if last.unproved && last.gathered == 0 {
                 return;
             }
-            self.feeder = Feeder::default();
+            self.feeder = Feeder {
+                run: last.run.saturating_add(last.placed),
+                ..Feeder::default()
+            };
             // A member that ended still unproved hands on only what its
             // own feeds showed.
-            let shown = !last.unproved || worth_lending(last.held_for(), last.away);
+            let shown = !last.unproved
+                || worth_lending(
+                    last.held_for(),
+                    last.away,
+                    Seen {
+                        bytes: last.gathered,
+                        before: last.run,
+                        declared: self.declared,
+                    },
+                );
             if last.gathers && last.lent_here > 0 && shown {
                 self.feeder.gathers = true;
                 self.feeder.carried = true;
@@ -2020,7 +2183,15 @@ impl Blake2sp {
         if feeder.placed >= PLACED_BEFORE_TURN
             && !feeder.refused
             && feeder.turns < TURNS_MOST
-            && worth_lending(feeder.busy, feeder.away)
+            && worth_lending(
+                feeder.busy,
+                feeder.away,
+                Seen {
+                    bytes: feeder.placed,
+                    before: feeder.run,
+                    declared: self.declared,
+                },
+            )
             && self
                 .leaves
                 .as_ref()
@@ -2141,7 +2312,10 @@ impl Blake2sp {
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             if self.feeder.unproved && (!self.forms_apply() || shared(self.workers) <= SHARED_TEAM)
             {
-                self.feeder = Feeder::default();
+                self.feeder = Feeder {
+                    run: self.feeder.run,
+                    ..Feeder::default()
+                };
                 self.limit = BUFFER;
                 self.lent = 0;
                 self.unpair();
@@ -2424,7 +2598,15 @@ impl Blake2sp {
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if lend && self.feeder.unproved {
             let feeder = &mut self.feeder;
-            if worth_lending(feeder.held_for(), feeder.away) {
+            if worth_lending(
+                feeder.held_for(),
+                feeder.away,
+                Seen {
+                    bytes: feeder.gathered,
+                    before: feeder.run,
+                    declared: self.declared,
+                },
+            ) {
                 feeder.unproved = false;
                 feeder.left_at = None;
             } else if feeder.gathered >= PROVE_BY {
@@ -2432,6 +2614,7 @@ impl Blake2sp {
                     carried: true,
                     rate: feeder.rate,
                     turns: feeder.turns,
+                    run: feeder.run,
                     ..Feeder::default()
                 };
                 self.limit = BUFFER;
@@ -3628,6 +3811,93 @@ mod tests {
             );
             SUSTAINED_HERE.with(|k| k.set(None));
         }
+    }
+
+    /// The hash-bound arm turns a member long enough to repay the turn
+    /// and no other: one that declares at least the floor and has hashed
+    /// `after` in place, or one whose hasher's earlier members hashed
+    /// `before` in place. A member of no declared size never turns on it.
+    /// It ships on aarch64 alone; on x86-64 there is no such arm.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn the_hash_bound_arm_turns_only_a_long_enough_stream() {
+        const MIB: usize = 1 << 20;
+        let seen = |bytes: usize, before: usize, declared: Option<u64>| Seen {
+            bytes,
+            before,
+            declared,
+        };
+        let rule = HashBound {
+            floor: 32 << 20,
+            after: 4 * MIB,
+            before: 8 * MIB,
+        };
+        let on = Some(rule);
+        assert!(hash_bound_pays(on, seen(4 * MIB, 0, Some(128 << 20))));
+        assert!(hash_bound_pays(on, seen(4 * MIB, 0, Some(32 << 20))));
+        assert!(!hash_bound_pays(on, seen(4 * MIB - 1, 0, Some(128 << 20))));
+        assert!(!hash_bound_pays(on, seen(16 * MIB, 0, Some(16 << 20))));
+        assert!(!hash_bound_pays(on, seen(64 * MIB, 0, None)));
+        assert!(hash_bound_pays(on, seen(MIB, 8 * MIB, Some(8 << 20))));
+        assert!(hash_bound_pays(on, seen(MIB, 8 * MIB, None)));
+        assert!(!hash_bound_pays(on, seen(MIB, 8 * MIB - 1, Some(8 << 20))));
+        assert!(!hash_bound_pays(
+            None,
+            seen(64 * MIB, 64 * MIB, Some(1 << 40))
+        ));
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(
+            HASH_BOUND,
+            Some(HashBound {
+                floor: 24 << 20,
+                ..rule
+            }),
+            "the shipped aarch64 arm"
+        );
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(HASH_BOUND, None, "x86-64 keeps the busy-feeder rule alone");
+    }
+
+    /// The research words read as documented, and a word that is none of
+    /// them leaves the system's own rule in force.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn the_feeder_rule_words_read_as_documented() {
+        assert_eq!(rule_word("0"), Some(RuleWord::Forced(false)));
+        assert_eq!(rule_word(" OFF "), Some(RuleWord::Forced(false)));
+        assert_eq!(rule_word("always"), Some(RuleWord::Forced(true)));
+        assert_eq!(rule_word("main"), Some(RuleWord::Rule(None)));
+        assert_eq!(
+            rule_word("hb24,4,8"),
+            Some(RuleWord::Rule(Some(HashBound {
+                floor: 24 << 20,
+                after: 4 << 20,
+                before: 8 << 20,
+            })))
+        );
+        assert_eq!(
+            rule_word("hb32,4,-"),
+            Some(RuleWord::Rule(Some(HashBound {
+                floor: 32 << 20,
+                after: 4 << 20,
+                before: usize::MAX,
+            })))
+        );
+        assert_eq!(rule_word("hb32,4"), None);
+        assert_eq!(rule_word("k8"), None);
+        assert_eq!(rule_word(""), None);
+    }
+
+    /// A declared size is the armed member's own: the next arm forgets it.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn a_declared_size_is_forgotten_at_the_next_arm() {
+        let mut hasher = Blake2sp::with_workers(4);
+        hasher.arm_member(Armed::from(4), false);
+        hasher.declare(Some(128 << 20));
+        assert_eq!(hasher.declared, Some(128 << 20));
+        hasher.arm_member(Armed::from(4), false);
+        assert_eq!(hasher.declared, None);
     }
 
     /// A stream whose feeder is busy between feeds stops hashing its

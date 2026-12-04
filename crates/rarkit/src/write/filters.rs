@@ -6,7 +6,9 @@
 //!
 //! - A region is the format's longest filter span, `0x3ffff` bytes
 //!   (SPEC-C 6.4, and H2 section 0's bound, which rarkit's reader
-//!   enforces). Regions start on the encoder's parse block boundaries,
+//!   enforces), or shorter at a declared dictionary of 256 KiB or less,
+//!   where it leaves the reference reader's window room
+//!   ([`longest_span`]). Regions start on the encoder's parse block boundaries,
 //!   which are `0x40000` apart from the start of what the encoder is
 //!   handed, so a region's record is written by the block it starts in
 //!   and a span never straddles a chunk. The last byte of each full
@@ -137,15 +139,55 @@ pub(crate) fn least_level() -> u8 {
 /// See [`least_level`].
 const LEAST_LEVEL: u8 = 2;
 
+/// What a span leaves free of the reference reader's window: 16 KiB.
+///
+/// SPEC-H2 3.6 says a kept record shorter than `W = max(D, 256 KiB)`
+/// runs, so 0x3ffff is in the format at `D` of 128 and 256 KiB. But a
+/// span of `W - 1` bytes with a match that runs on across its last byte
+/// fills the reference's whole window, and reference `unrar` 7.23 then
+/// fails the member with a checksum error: spec G 3.8.2 asks every span
+/// to keep `e - s <= W - 1`, which `n <= W - L` always does for matches of
+/// at most `L` bytes. Measured on 9 Nov 2026 (unrar 7.23, macOS arm64), spans of
+/// `W - margin` at levels 2, 3 and 5, `D` of 128 and 256 KiB, on 24
+/// ramp and zero inputs of one and two parse blocks: a margin of 1, 2,
+/// 16, 17 or 24 failed every cell, 32 to 2,048 failed some (how far the
+/// match crossing the end runs decides it), and 4,096, 4,119, 4,120,
+/// 8 KiB and up passed all 1,584 cells; then 288 more cells at levels 2
+/// to 5 built to put a run of zeros or of a 997 byte pattern across each
+/// span's end of four parse blocks passed at 4,096 and at 16 KiB, as did
+/// `-mt1` and solid cells. The format's longest match is 4,100 bytes
+/// (SPEC-H2 3.5), and 3.6 measured the reference's window giving way at
+/// a lead of `W - 0x1017`. 16 KiB is four times the longest match and
+/// above both, so every span here keeps 3.8.2's bound.
+pub(crate) const WINDOW_MARGIN: u64 = 16 << 10;
+
+/// The longest span a member whose header declares `dictionary` may be
+/// given: the format's [`MAX_SPAN`], and no more than the reference
+/// window less [`WINDOW_MARGIN`]. It bites only at a declared dictionary
+/// of 256 KiB or less (240 KiB there); from 512 KiB up it is `MAX_SPAN`,
+/// so a member at the default dictionary is planned as before. (The
+/// writer fits a dictionary to at least twice the longest payload, so a
+/// default write declares 256 KiB or less only for members of 128 KiB or
+/// less, whose spans are shorter than the bound anyway.)
+pub(crate) fn longest_span(dictionary: u64) -> usize {
+    let window = dictionary.max(256 << 10);
+    usize::try_from(window - WINDOW_MARGIN)
+        .unwrap_or(MAX_SPAN)
+        .min(MAX_SPAN)
+}
+
 /// The plan for `bytes`, whose first byte sits `base` bytes into its
 /// member: one span per region a filter pays in, ascending and disjoint,
 /// relative to `bytes`. Appended to `plan`, which is cleared first.
-pub(crate) fn detect(bytes: &[u8], base: u64, plan: &mut Vec<FilterSpan>) {
+/// No span is longer than `longest` ([`longest_span`] of the member's
+/// dictionary).
+pub(crate) fn detect(bytes: &[u8], base: u64, longest: usize, plan: &mut Vec<FilterSpan>) {
     plan.clear();
+    let longest = longest.clamp(1, MAX_SPAN);
     let regions = bytes.len().div_ceil(PARSE_BLOCK_BYTES);
     let judge = |index: usize| -> Option<FilterSpan> {
         let start = index * PARSE_BLOCK_BYTES;
-        let end = (start + MAX_SPAN).min(bytes.len());
+        let end = (start + longest).min(bytes.len());
         if end - start < LEAST_REGION_BYTES {
             return None;
         }
@@ -895,11 +937,25 @@ mod tests {
     }
 
     #[test]
+    fn a_span_leaves_the_reference_window_room_only_at_small_dictionaries() {
+        assert_eq!(longest_span(128 << 10), (256 << 10) - (16 << 10));
+        assert_eq!(longest_span(256 << 10), (256 << 10) - (16 << 10));
+        for dictionary in [512 << 10, 1 << 20, 32 << 20, 1 << 32] {
+            assert_eq!(longest_span(dictionary), MAX_SPAN, "{dictionary}");
+        }
+        let bytes = pcm(1 << 20, 2, 2);
+        let mut plan = Vec::new();
+        detect(&bytes, 0, longest_span(128 << 10), &mut plan);
+        assert!(!plan.is_empty());
+        assert!(plan.iter().all(|span| span.len <= longest_span(128 << 10)));
+    }
+
+    #[test]
     fn a_plan_is_ascending_disjoint_and_inside_its_bytes() {
         let mut bytes = pcm(3 << 20, 2, 2);
         bytes.extend(noise(1 << 20));
         let mut plan = Vec::new();
-        detect(&bytes, 0, &mut plan);
+        detect(&bytes, 0, MAX_SPAN, &mut plan);
         assert!(!plan.is_empty());
         let mut end = 0;
         for span in &plan {

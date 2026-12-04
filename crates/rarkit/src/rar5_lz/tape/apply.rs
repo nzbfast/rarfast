@@ -256,7 +256,7 @@ pub(crate) fn apply<S: LzSink>(
     unpacked: u64,
     sink: &mut S,
 ) -> Result<TapeApplied> {
-    filters.offload = filters::offload_wanted();
+    filters.offload = filters.offload_allowed();
     #[cfg(feature = "h2-apply-arms")]
     {
         use crate::probe::apply_arms as arms;
@@ -819,7 +819,7 @@ pub(super) fn listed_walk<const P: u8>(
     sink: &mut dyn LzSink,
 ) -> Result<TapeApplied> {
     let sink = &mut DynSink(sink);
-    filters.offload = filters::offload_wanted();
+    filters.offload = filters.offload_allowed();
     let mut literals = 0usize;
     let mut records = 0usize;
     let ops = &tape.steps[..];

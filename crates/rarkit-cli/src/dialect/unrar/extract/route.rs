@@ -504,6 +504,89 @@ pub(super) const LONE_WIDE_READ_AHEAD: u64 = 4 << 20;
 #[cfg(feature = "parallel")]
 pub(super) const LONE_WIDE_UNDER: u64 = lone_wide_under_on(ON_LINUX);
 
+/// THE LARGE RANGE of [`lone_wide_stored`] (18 Nov 2026): a lone stored
+/// member from a gibibyte ([`SEAM_TAKES_ANY_FROM`]) to under this size is
+/// read wide too, at [`LONE_WIDE_LARGE_READ_AHEAD`], where the system
+/// opens the range ([`lone_wide_large_on`]) and the run's
+/// [`LoneWideAsk::large`] says so.
+///
+/// **What it is for.** From a gibibyte such a member was the seam's: one
+/// reader asking the ring for whole slabs, one writer behind it. The wide
+/// read puts the read and the check on several threads and the writer
+/// never waits on one reader, as it does under the range below. Counted
+/// on two media files of about 1.1 GB, an H.264 episode (1,137,604,758
+/// bytes) and Sintel at 1080p (1,172,428,172), `x` of each alone, the seam
+/// against this range (paired medians, 18 Nov 2026; above 1 this range is
+/// faster):
+///
+/// | system | warm | cold |
+/// |---|---|---|
+/// | M1 Ultra, K=15 | 1.050 and 1.089, on 5 percent LESS CPU | not taken (the window) |
+/// | M3 Ultra, K=15 | 0.997 and 0.998, on 0.02 s more CPU | not taken (the window) |
+/// | EPYC VPS, Linux | not taken: level, more CPU | 1.236 and 1.141 (K=15), 1.121 (K=31) |
+///
+/// So macOS takes it warm, where the rule already asks the cache, and
+/// Linux cold only ([`lone_wide_large_on`]); on Linux it costs up to 0.3 s
+/// of CPU on the 1.1 GB member. Peak resident memory moves by under
+/// 1 MiB.
+///
+/// **Why a ceiling at 2 GiB.** No member above it was counted, and a
+/// shape without a row keeps the route it had.
+#[cfg(feature = "parallel")]
+pub(super) const LONE_WIDE_LARGE_UNDER: u64 = 2 << 30;
+
+/// The read-ahead a member of [`LONE_WIDE_LARGE_UNDER`]'s range is read
+/// at: 8 MiB, the extract's own, so the wide read has eight readers of
+/// 1 MiB, where the range below takes four ([`LONE_WIDE_READ_AHEAD`]).
+#[cfg(feature = "parallel")]
+pub(super) const LONE_WIDE_LARGE_READ_AHEAD: u64 = 8 << 20;
+
+/// Whether a system opens the large range, and on what term
+/// ([`LoneWideLarge`]): macOS where the archive is in memory, which the
+/// rule already asks there ([`LoneWideAsk::in_memory`]: a cold archive is
+/// read through the window and the rule refuses it); Linux where the
+/// archive is COLD, sampled for this range alone (`residency::of`), a
+/// warm one having given no wall and cost CPU; and nowhere else (Windows
+/// has its own lane and no row of this range).
+#[cfg(feature = "parallel")]
+pub(super) const fn lone_wide_large_on(macos: bool, linux: bool) -> LoneWideLarge {
+    if macos {
+        LoneWideLarge::Open
+    } else if linux {
+        LoneWideLarge::Cold
+    } else {
+        LoneWideLarge::Shut
+    }
+}
+
+/// [`lone_wide_large_on`] of this build's system.
+#[cfg(feature = "parallel")]
+pub(super) const LONE_WIDE_LARGE: LoneWideLarge = lone_wide_large_on(ON_MACOS, ON_LINUX);
+
+/// The term on which a system opens [`LONE_WIDE_LARGE_UNDER`]'s range.
+#[cfg(feature = "parallel")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LoneWideLarge {
+    /// Never.
+    Shut,
+    /// On the rule's own terms.
+    Open,
+    /// Where a sample of the archive finds it out of memory.
+    Cold,
+}
+
+/// The read-ahead a member [`lone_wide_stored`] took is read at: the
+/// large range's ([`LONE_WIDE_LARGE_READ_AHEAD`]) from a gibibyte, else
+/// [`LONE_WIDE_READ_AHEAD`].
+#[cfg(feature = "parallel")]
+pub(super) fn lone_wide_read_ahead(size: u64) -> u64 {
+    if size >= SEAM_TAKES_ANY_FROM {
+        LONE_WIDE_LARGE_READ_AHEAD
+    } else {
+        LONE_WIDE_READ_AHEAD
+    }
+}
+
 /// What `RARFAST_LONE_WIDE` asks of [`lone_wide_stored`].
 #[cfg(feature = "parallel")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -527,6 +610,33 @@ pub(super) enum LoneWide {
 pub(super) fn lone_wide_knob() -> LoneWide {
     static WORD: std::sync::OnceLock<LoneWide> = std::sync::OnceLock::new();
     *WORD.get_or_init(|| lone_wide_of(crate::knob::reader_var("RARFAST_LONE_WIDE").ok().as_deref()))
+}
+
+/// `RARFAST_LONE_WIDE_LARGE`: `on` (or `1`) opens the large range on the
+/// rule's own terms, `cold` where a sample finds the archive out of
+/// memory, `off` (or `0`) never; anything else, or nothing, is
+/// [`LONE_WIDE_LARGE`]. A RUNTIME knob, so one binary counts every arm.
+#[cfg(feature = "parallel")]
+pub(super) fn lone_wide_large_knob() -> LoneWideLarge {
+    static WORD: std::sync::OnceLock<LoneWideLarge> = std::sync::OnceLock::new();
+    *WORD.get_or_init(|| {
+        lone_wide_large_of(
+            crate::knob::reader_var("RARFAST_LONE_WIDE_LARGE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// [`lone_wide_large_knob`]'s reading of the variable's value.
+#[cfg(feature = "parallel")]
+pub(super) fn lone_wide_large_of(value: Option<&str>) -> LoneWideLarge {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on") => LoneWideLarge::Open,
+        Some("cold") => LoneWideLarge::Cold,
+        Some("0" | "off") => LoneWideLarge::Shut,
+        _ => LONE_WIDE_LARGE,
+    }
 }
 
 /// [`lone_wide_knob`]'s reading of the variable's value, in any case and
@@ -558,6 +668,9 @@ pub(super) struct LoneWideAsk {
     /// A width is stated as one thread (`-mt1`), or a memory budget is
     /// stated (`-mm`), which keeps SPEC-API 8.1's own read-ahead.
     pub(super) stated: bool,
+    /// The large range is open to this run ([`LONE_WIDE_LARGE`] and, on
+    /// its `Cold` term, the archive's sample).
+    pub(super) large: bool,
 }
 
 /// Whether `x` or `e` of these selected members is of ONE STORED MEMBER
@@ -584,7 +697,8 @@ pub(super) fn lone_wide_stored(
                 && !encrypted
                 && crc32
                 && !split
-                && (LONE_WIDE_FROM..LONE_WIDE_UNDER).contains(&size)
+                && ((LONE_WIDE_FROM..LONE_WIDE_UNDER).contains(&size)
+                    || (ask.large && (SEAM_TAKES_ANY_FROM..LONE_WIDE_LARGE_UNDER).contains(&size)))
         }
         _ => false,
     }
@@ -1005,6 +1119,7 @@ impl Run<'_> {
                         _ => !LONE_WIDE_ASKS_CACHE || (STORED_WRITTEN_WALKS && !walks),
                     },
                 stated: threads == Some(1) || self.opts.memory_cap.is_some(),
+                large: self.lone_wide_large(),
             },
             self.selected.iter().map(|index| {
                 let planned = &self.plan[*index];
@@ -1032,6 +1147,41 @@ impl Run<'_> {
             );
         }
         taken
+    }
+
+    /// The size of the one file this run selects (directories aside), or
+    /// `None` where it selects none or more than one.
+    #[cfg(feature = "parallel")]
+    pub(super) fn lone_selected_size(&self) -> Option<u64> {
+        let mut files = self
+            .selected
+            .iter()
+            .map(|index| &self.plan[*index].member)
+            .filter(|member| !member.is_dir);
+        match (files.next(), files.next()) {
+            (Some(member), None) => Some(member.size),
+            _ => None,
+        }
+    }
+
+    /// Whether [`LONE_WIDE_LARGE_UNDER`]'s range is open to this run
+    /// ([`LONE_WIDE_LARGE`]). On the `Cold` term the archive is sampled,
+    /// and only where its one selected file is of the range's size, so no
+    /// other command pays for the look.
+    #[cfg(feature = "parallel")]
+    fn lone_wide_large(&self) -> bool {
+        let term = lone_wide_large_knob();
+        if term == LoneWideLarge::Shut {
+            return false;
+        }
+        let sized = self
+            .lone_selected_size()
+            .is_some_and(|size| (SEAM_TAKES_ANY_FROM..LONE_WIDE_LARGE_UNDER).contains(&size));
+        sized
+            && (term == LoneWideLarge::Open
+                || self.volume_names.first().is_some_and(|first| {
+                    crate::residency::of(Path::new(first)).1 == crate::residency::Residency::Cold
+                }))
     }
 
     /// Whether this run extracts one large compressed member beside small
@@ -1521,6 +1671,7 @@ impl Run<'_> {
                 one_plain_volume: self.volumes.len() == 1 && !self.volumes[0].solid,
                 in_memory: !window,
                 stated: threads == Some(1) || self.opts.memory_cap.is_some(),
+                large: false,
             },
             self.selected.iter().map(|index| {
                 let planned = &self.plan[*index];

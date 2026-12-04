@@ -52,15 +52,41 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         if self.options.volume_file_size.is_none() {
             return Ok(());
         }
-        let least = u64::from(wants_payload);
+        // **Measured as the member will be written: enciphered.** This
+        // runs before the member's cipher is drawn, and measured without
+        // it the header lacked the RAR 5 encryption record or the RAR 4
+        // salt, so a volume took a header it had no room for: an empty
+        // encrypted member ran a volume 34 bytes past an 80 byte cap, and
+        // a member COMPRESSED as the solid continuation of the volume
+        // before was then moved whole to the next volume, a boundary the
+        // encode had not seen, where a reader starting at that volume
+        // failed its checksum (spec G 3.9, 3.10.1; the sweep of 19 Nov
+        // 2026, WRITE-3). A directory is given no cipher.
+        let cipher = self.key.encrypting() && !self.members[index].is_directory;
         for attempt in 0..2 {
             self.refresh_budget();
-            let mut scratch = std::mem::take(&mut self.header_scratch);
-            let digest = self.stored(self.placeholder_digest(index));
-            self.member_header(index, Fragment::Whole, 0, digest, &mut scratch);
-            let need = self.on_disk(scratch.bytes.len()) + least;
-            self.header_scratch = scratch;
-            if need <= self.budget {
+            let fits = if wants_payload {
+                // The room the fragment walk will find for a FIRST
+                // fragment, however long the member turns out to be: at
+                // least one byte, and under a cipher one whole block,
+                // since a fragment that is not the last holds whole
+                // blocks. A member that ends in this volume needs no
+                // more (`fit_header_as`).
+                let room = self.fit_header_as(index, 0, u64::MAX, true, self.budget, cipher);
+                if cipher {
+                    room >= CIPHER_BLOCK as u64
+                } else {
+                    room >= 1
+                }
+            } else {
+                let mut scratch = std::mem::take(&mut self.header_scratch);
+                let digest = self.stored(self.placeholder_digest(index));
+                self.member_header_with(index, Fragment::Whole, 0, digest, cipher, &mut scratch);
+                let need = self.on_disk(scratch.bytes.len());
+                self.header_scratch = scratch;
+                need <= self.budget
+            };
+            if fits {
                 return Ok(());
             }
             // A volume that has already taken something can be closed and
@@ -151,10 +177,36 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         written: u64,
         stream: u64,
         first: bool,
+        room: u64,
+    ) -> u64 {
+        self.fit_header_as(index, written, stream, first, room, false)
+    }
+
+    /// [`Run::fit_header`], for a member whose cipher is not drawn yet
+    /// when `planned_cipher` says it will have one: its header is measured
+    /// with placeholders of the record's and the salt's lengths
+    /// (`Run::member_header_with`) and its last fragment padded, as the
+    /// header and the fragment written later will be.
+    ///
+    /// **A last fragment that does not fit is not cut by its overshoot.**
+    /// Its overshoot counts the padding to a whole cipher block, which a
+    /// fragment that is not the last does not carry, so taking it off
+    /// left up to 15 bytes of room unused, and the walk, rounding what
+    /// was left down to whole blocks, could find none: a member of 17
+    /// bytes beside room for 16 opened a fresh volume where its first 16
+    /// bytes fitted. The room for a fragment that is not the last is what
+    /// is left once the header is paid for, short of the whole stream.
+    pub(super) fn fit_header_as(
+        &mut self,
+        index: usize,
+        written: u64,
+        stream: u64,
+        first: bool,
         mut room: u64,
+        planned_cipher: bool,
     ) -> u64 {
         let available = self.budget;
-        let encrypting = self.crypt.is_some();
+        let encrypting = self.crypt.is_some() || planned_cipher;
         // The digest a measured header carries is a PLACEHOLDER of the
         // right kind, which is what the header laid down carries too when
         // the real one is not known yet, so the two are the same length
@@ -177,12 +229,17 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             } else {
                 room
             };
-            self.member_header(index, fragment, packed, laid, &mut scratch);
-            let need = self.on_disk(scratch.bytes.len()) + packed;
+            self.member_header_with(index, fragment, packed, laid, planned_cipher, &mut scratch);
+            let header = self.on_disk(scratch.bytes.len());
+            let need = header + packed;
             if need <= available {
                 break;
             }
-            room = room.saturating_sub(need - available);
+            room = if encrypting && last {
+                available.saturating_sub(header).min(room - 1)
+            } else {
+                room.saturating_sub(need - available)
+            };
         }
         self.header_scratch = scratch;
         room
@@ -264,6 +321,20 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
 
     /// Opens the next volume: the open one is sealed with its end header,
     /// and the new one opens with its own signature and main header.
+    /// [`Run::next_volume`] from inside a member's fragment walk, once
+    /// `written` of its stream are down. A member compressed as a solid
+    /// continuation was encoded against the history of the volume now
+    /// open, and a volume boundary ends a solid run (spec G 3.9), so
+    /// such a member must have put its first bytes here:
+    /// `Run::fit_member_header` makes sure of the room before the encode.
+    pub(super) fn next_volume_in_member(&mut self, written: u64) -> Result<()> {
+        debug_assert!(
+            written > 0 || !self.member_solid,
+            "a solid member moved to a fresh volume after it was encoded"
+        );
+        self.next_volume()
+    }
+
     pub(super) fn next_volume(&mut self) -> Result<()> {
         self.write_quick_open()?;
         self.write_recovery()?;
@@ -284,6 +355,8 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         // would continue is in a file the reader may not hold, so the
         // encoder's history goes with the run.
         self.solid_run = false;
+        // The next run is planned again from the member it starts at.
+        self.run_from = None;
         // **A member whose encode is IN FLIGHT keeps its history across
         // the boundary.** What ends at a volume boundary is the SOLID
         // run BETWEEN members (spec G 3.9); this member's own compressed

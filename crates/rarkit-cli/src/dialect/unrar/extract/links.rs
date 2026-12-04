@@ -237,6 +237,31 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// A file copy's output (3.8.5): a NEW file at `out`, made as any member's
+/// file is (`safepath::make_member_file`: one exclusive create, created
+/// with the copy's own `mode`, never through a link), and `from`'s bytes
+/// written through that handle, which is returned for the copy's own mode
+/// and time. Until 11 Nov 2026 this was `fs::copy`, which gave the copy
+/// its target's permissions, and a second open by name to set the copy's
+/// own: refused where the target was read-only, so a `0444` target left
+/// the copy `0444` with the time of the run, and passed over where the
+/// copy's mode was the plain create mode, so a `0755` target left a `0644`
+/// copy executable (measured against unrar 7.23 on macOS that day: it
+/// gives each copy its own mode and time).
+fn copy_to_new(from: &Path, out: &Path, mode: u32) -> std::io::Result<fs::File> {
+    let made = crate::safepath::make_member_file(out, crate::safepath::IfOutputExists::Keep, mode)?;
+    let Some(crate::safepath::Created { mut file, .. }) = made else {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    };
+    let copied = fs::File::open(from).and_then(|mut source| std::io::copy(&mut source, &mut file));
+    if let Err(err) = copied {
+        drop(file);
+        let _ = fs::remove_file(out);
+        return Err(err);
+    }
+    Ok(file)
+}
+
 /// Removes a link at `path`: the link, never what it points at.
 pub(super) fn unlink(path: &Path) {
     if fs::remove_file(path).is_err() {
@@ -714,10 +739,11 @@ impl Run<'_> {
         }
         match fs::symlink_metadata(out) {
             // A later member made this path a directory already (the
-            // concurrent walk opens members ahead of this close), which is
-            // what the reference ends with too: the link replaced by a real
-            // directory (3.8.3).
-            Ok(meta) if meta.is_dir() && self.dirs.made(out) => return true,
+            // concurrent walk opens members ahead of this close), or an
+            // earlier one did under another spelling the system takes for
+            // it, which is what the reference ends with too: the link
+            // replaced by a real directory (3.8.3).
+            Ok(meta) if meta.is_dir() && self.dirs.made_here(out) => return true,
             Ok(meta) if meta.is_dir() => {}
             // Allowed to go at `open`, which checked the overwrite policy.
             Ok(_) => unlink(out),
@@ -775,7 +801,8 @@ impl Run<'_> {
                 walked = false;
                 break;
             }
-            if is_real_dir(&dir) && self.dirs.make(dir.clone()) {
+            let real = super::target::real_dir_id(&dir);
+            if real.is_some() && self.dirs.make_as(dir.clone(), real.flatten()) {
                 let shown = match dir.strip_prefix(&base) {
                     Ok(relative) if !base.as_os_str().is_empty() => {
                         format!("{}{}", self.dest, relative.to_string_lossy())
@@ -814,6 +841,17 @@ impl Run<'_> {
             self.done.insert(index);
             return false;
         };
+        // The link's output IS the file this run wrote for its target (`e`
+        // flattening `dir2/data.bin` onto `dir1/data.bin`'s `data.bin`, or
+        // two names of one file on a case-insensitive volume): the link is
+        // already there, so the bytes stay and the link is OK. Judged by
+        // the file's identity, never the name (the rule since 9 Nov
+        // 2026); until then the name was unlinked first, which removed the
+        // one file the run had just reported OK. A symbolic link standing
+        // at the name is not the file, whatever it points at.
+        if !is_link(out) && same_file(&source, out) {
+            return true;
+        }
         if fs::symlink_metadata(out).is_ok_and(|m| !m.is_dir()) {
             unlink(out);
         }
@@ -885,38 +923,37 @@ impl Run<'_> {
         if is_link(out) {
             unlink(out);
         }
+        // The copy's OWN mode and time, from its own header (3.8.5).
+        let owner = &self.plan[index].member;
+        let decided = self.file_mode(owner);
+        self.note_high_bits(owner);
+        let mtime = self.mtime_to_set(owner);
         // The copy lands on its own source (`e` flattening `d/big1` onto
         // `big1`, or two names of one file on a case-insensitive volume):
         // the bytes there ARE the target's, so nothing is copied, and a
-        // copy reading and writing one file would leave it empty.
-        let copied = if same_file(&from, out) {
-            Ok(())
+        // copy reading and writing one file would leave it empty. Its own
+        // mode and time are set on that file, through a handle that
+        // refuses a link at the name.
+        let made = if same_file(&from, out) {
+            crate::safepath::reopen_output_file(out).map(|file| (file, false))
         } else {
             // Whatever else stands at the name goes first, as for a hard
-            // link member: `fs::copy` writes INTO a file it finds there, and
-            // until 27 Oct 2026 a file with another name (a hard link) took
-            // the copy's bytes and mode under that name too, outside the
-            // destination as well. The overwrite policy was settled at the
-            // member's open.
+            // link member: the copy is a new file, and until 27 Oct 2026 a
+            // file with another name (a hard link) took the copy's bytes
+            // and mode under that name too, outside the destination as
+            // well. The overwrite policy was settled at the member's open.
             if fs::symlink_metadata(out).is_ok_and(|m| !m.is_dir()) {
                 unlink(out);
             }
-            fs::copy(&from, out).map(drop)
+            copy_to_new(&from, out, mode::file_create(decided)).map(|file| (file, true))
         };
-        match copied {
-            Ok(()) => {
-                // The copy's OWN mode and time, from its own header (3.8.5):
-                // `fs::copy` gave it the target's permissions.
-                let owner = &self.plan[index].member;
-                let decided = self.file_mode(owner);
-                self.note_high_bits(owner);
-                if let Ok(file) = fs::OpenOptions::new().write(true).open(out) {
-                    if let Some(mode) = mode::file_finish(decided, true) {
-                        mode::set_on(&file, mode);
-                    }
-                    if let Some(mtime) = self.mtime_to_set(owner) {
-                        let _ = file.set_modified(mtime);
-                    }
+        match made {
+            Ok((file, fresh)) => {
+                if let Some(mode) = mode::file_finish(decided, fresh) {
+                    mode::set_on(&file, mode);
+                }
+                if let Some(mtime) = mtime {
+                    let _ = file.set_modified(mtime);
                 }
                 true
             }

@@ -85,12 +85,12 @@ fn finish_seek_writes_the_same_archive_as_finish_into() {
     }
 }
 
-/// A reader payload with no stated CRC32 holds bytes through
-/// `finish_into` and holds none through `finish_seek`.
-///
-/// This is the figure spec G 3.7.2 names and `WriteReport` reports, and
-/// it is the reason the entry exists: the same archive, with the
-/// member's bytes never sitting in memory waiting for a correction.
+/// A reader payload with no stated CRC32 holds none of its data through
+/// `finish_into` (spec G 3.7.2: "On an output that cannot be patched the
+/// writer holds that member's HEADER, never its data": a reader that
+/// cannot seek is spilled to a temporary file and read twice, which the
+/// report counts) and none at all through `finish_seek`, which writes the
+/// same archive.
 #[test]
 fn a_reader_with_no_checksum_holds_nothing_through_finish_seek() {
     let body = pseudo(3, 300_000);
@@ -118,10 +118,15 @@ fn a_reader_with_no_checksum_holds_nothing_through_finish_seek() {
     let mut plain = Vec::new();
     let held = writer.finish_into(&mut plain).expect("finish_into");
     assert!(
-        held.held_volume_bytes >= body.len() as u64,
+        held.held_volume_bytes < body.len() as u64,
         "finish_into held {} bytes of a {} byte member",
         held.held_volume_bytes,
         body.len()
+    );
+    assert_eq!(
+        held.spilled_bytes,
+        body.len() as u64,
+        "the reader is spilled whole"
     );
 
     let mut source = std::io::Cursor::new(body.clone());
@@ -147,6 +152,7 @@ fn a_reader_with_no_checksum_holds_nothing_through_finish_seek() {
     let mut seekable = std::io::Cursor::new(Vec::new());
     let patched = writer.finish_seek(&mut seekable).expect("finish_seek");
     assert_eq!(patched.held_volume_bytes, 0);
+    assert_eq!(patched.spilled_bytes, 0);
     assert_eq!(seekable.into_inner(), plain);
 }
 

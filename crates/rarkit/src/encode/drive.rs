@@ -320,10 +320,10 @@ pub(crate) struct Plan {
 /// [`LEVEL5_LINKS`] links, taken by a member whose head reads UNDER
 /// [`LEVEL5_CHAINS_UNDER`] and by a member too short to be read. A SOLID
 /// run has one plan, since its finder carries its index from member to
-/// member, and it is its FIRST member's class, with the chains at
-/// [`LEVEL5_SOLID_LINKS`] ([`Plan::solid_run`]): the members after the
-/// first are not read. A LONE member keeps its lone effort whichever
-/// class it is.
+/// member, and it is the class most of its planned bytes take, with the
+/// chains at [`LEVEL5_SOLID_LINKS`] ([`Plan::solid_run`]; the writer
+/// weighs it and starts the run with [`Engine::start_run`]). A LONE member
+/// keeps its lone effort whichever class it is.
 ///
 /// **Level 4 has no other effort.** The tree at level 4 for a member
 /// reading high was counted and timed for it (the remedy for generated
@@ -694,6 +694,16 @@ impl Engine {
         self
     }
 
+    /// Whether any chunk is staged and not yet flushed.
+    pub(crate) fn has_staged(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
+    /// The dictionary this engine was built for.
+    pub(crate) fn dictionary(&self) -> usize {
+        self.dictionary
+    }
+
     /// An engine that has allocated nothing yet: the first member pays.
     pub(crate) fn new(plan: Plan, dictionary: usize, workers: usize) -> Engine {
         Engine {
@@ -1002,10 +1012,9 @@ impl Engine {
     /// The entries that are handed a whole member in one call
     /// ([`Engine::encode_region`], [`Engine::encode_whole_run`]) do this
     /// themselves. A writer that feeds a member a window at a time calls it
-    /// where it would have called [`Engine::reset_history`]. In a SOLID run
-    /// it is the run's first member that is started this way, and the plan
-    /// it takes is the run's ([`Plan::solid_run`]): the members after it
-    /// are never started, and follow it.
+    /// where it would have called [`Engine::reset_history`]. A SOLID run
+    /// whose class is weighed is started by [`Engine::start_run`] instead;
+    /// the members after its start are never started, and follow it.
     pub(crate) fn start_member(&mut self, head: &[u8], size: u64) {
         self.reset_history();
         // The reading stands in front of the member's whole encode, so it
@@ -1028,6 +1037,33 @@ impl Engine {
     /// `size` bytes.
     pub(crate) fn reads_head(&self, size: u64) -> bool {
         self.own.reads_head(size)
+    }
+
+    /// Whether a solid run this engine starts has its class WEIGHED
+    /// ([`Plan::weighs_run`]): the caller reads candidate heads and starts
+    /// the run with [`Engine::start_run`].
+    pub(crate) fn weighs_run(&self) -> bool {
+        self.own.weighs_run()
+    }
+
+    /// The head class of one candidate member of a weighed run: whether
+    /// `head`, the member's first bytes as they are, gives the tree
+    /// ([`Plan::head_takes_tree`]). Read on the pool the encode runs on.
+    pub(crate) fn head_takes_tree(&self, head: &[u8]) -> bool {
+        let workers = threads().min(self.workers);
+        self.own.head_takes_tree(head, workers)
+    }
+
+    /// Start a SOLID run from no history by the class its weighing gave
+    /// (SPEC-H3 8.1): the one-slot tree where `tree`, the chains at
+    /// [`LEVEL5_SOLID_LINKS`] otherwise ([`Plan::run_plan`]). Nothing is
+    /// read here. A run's walk is never widened by a class
+    /// ([`Engine::start_member`]'s `tree_by_class` is a non-solid
+    /// member's).
+    pub(crate) fn start_run(&mut self, tree: bool) {
+        self.reset_history();
+        self.plan = self.own.run_plan(tree);
+        self.tree_by_class = false;
     }
 
     /// Say whether other engines flush on this engine's pool while it does

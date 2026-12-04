@@ -2,7 +2,13 @@
 //! and its levers, the control decoders and the tape's room. The loop and
 //! every helper it inlines are in this one module.
 
+use super::super::tables::{NO_PAIRS, PAIR_BITS, PAIR_FLAG};
 use super::*;
+use crate::carry::c_lz::codec::rar50::HUFF_LUT_MISS;
+use std::mem::MaybeUninit;
+
+/// The shift from the region's 15 bit lookahead to a pair lookup's index.
+pub(super) const PAIR_SHIFT: u32 = super::super::tables::LOOKAHEAD_BITS - PAIR_BITS;
 
 /// Decode one block into a tape, touching no window state.
 pub(crate) fn decode_block_tape(
@@ -265,14 +271,21 @@ pub(super) fn fast_region_knobbed(
     tape: &mut BlockTape,
     literal_run: &mut usize,
 ) -> Region {
+    // The pair lookup, asked once a block: each region in two instances,
+    // with it and without, so neither carries the other's test.
+    let main = tables.main.control_mass() < LEVER_MASS_FLOOR;
     #[cfg(feature = "h2-fresh-match-knob")]
-    if main_region::use_main() {
-        return main_region::fast_region_main(tables, bits, tape, literal_run);
+    let main = main || main_region::use_main();
+    match (main, tables.pairs()) {
+        (true, Some(pairs)) => {
+            main_region::fast_region_main::<true>(tables, bits, tape, literal_run, pairs)
+        }
+        (true, None) => {
+            main_region::fast_region_main::<false>(tables, bits, tape, literal_run, &NO_PAIRS)
+        }
+        (false, Some(pairs)) => fast_region::<true>(tables, bits, tape, literal_run, pairs),
+        (false, None) => fast_region::<false>(tables, bits, tape, literal_run, &NO_PAIRS),
     }
-    if tables.main.control_mass() < LEVER_MASS_FLOOR {
-        return main_region::fast_region_main(tables, bits, tape, literal_run);
-    }
-    fast_region(tables, bits, tape, literal_run)
 }
 
 /// The control mass ([`super::tables::DecodeTable::control_mass`], units of
@@ -306,8 +319,8 @@ pub(in crate::rar5_lz) enum Region {
 /// answer to anything read here. The caps cannot be reached in an
 /// admitted block ([`cap_free`]). And a literal consumes at least the main
 /// table's shortest literal code, so the literals a block can still push
-/// are bounded by its bits left over that length: the literal buffer is
-/// grown ONCE to that bound, and a literal is one store and a count, not a
+/// are bounded by its bits left over that length: room for that bound is
+/// reserved ONCE, unwritten ([`open_room`]), and a literal is one store and a count, not a
 /// `Vec::push` with its length, capacity and pointer read back from the
 /// tape on every symbol. What is left per literal is the lookup, the
 /// advance, the literal test and the store.
@@ -317,8 +330,9 @@ pub(in crate::rar5_lz) enum Region {
 /// the checked loop's exactly, so the tape is the same tape: the tests
 /// that decode every block by both loops (`the_batch_agrees`) say so. The
 /// literal run stays open across the boundary into the checked loop for
-/// that reason. The buffer is truncated back to the literals pushed
-/// before the region hands over, so nothing after it sees the bound.
+/// that reason. The buffer's length is set to the literals pushed before
+/// the region hands over ([`close_room`]), so nothing after it sees the
+/// bound or an unwritten slot.
 ///
 /// **The bound is an invariant, not a test.** `get_mut` on the buffer is
 /// the one bounds check per literal; by the bound it cannot fail, and if
@@ -326,11 +340,12 @@ pub(in crate::rar5_lz) enum Region {
 /// tape is still right. A main table with no literal at all has no bound
 /// and takes the checked loop whole.
 #[inline(always)]
-pub(super) fn fast_region(
+pub(super) fn fast_region<const PAIRS: bool>(
     tables: &Tables,
     bits: &mut BitReader<'_>,
     tape: &mut BlockTape,
     literal_run: &mut usize,
+    pairs: &[u32; 1 << PAIR_BITS],
 ) -> Region {
     let shortest = tables.main.shortest_literal() as usize;
     let fast_end = bits.fast_end();
@@ -350,34 +365,67 @@ pub(super) fn fast_region(
     } = tape;
     let base = literals.len();
     let room = bits.remaining() / shortest + 1;
-    literals.resize(base + room, 0);
     // THE BUFFER AS A SLICE CURSOR: a fat pointer held in registers for
     // the loop, where a `&mut Vec` is memory the compiler re-read at every
     // literal (counted 29 Sep 2026: two loads a literal); and a literal
     // takes its head, so the loop carries the cursor's pointer and length
     // and nothing else per literal. Where it stands is `end - lits.len()`,
     // asked only at a control symbol.
+    //
+    // THE ROOM IS UNWRITTEN ([`open_room`]): the cursor writes each slot
+    // before it moves past it, so where it stands is also how far the
+    // buffer is written, and every way out below closes the buffer there
+    // ([`close_room`]). Its SAFETY at each close is that rule, and only
+    // the rule is restated there.
     let end = base + room;
-    let mut lits: &mut [u8] = &mut literals[base..end];
+    let mut lits: &mut [MaybeUninit<u8>] = open_room(literals, room);
     let mut run_start = base - *literal_run;
     // THE OPERATION LIST AS A SLICE CURSOR too ([`open_ops`]): a control
     // symbol writes its operation, and the literal run before it, through
     // `out` and not through `Vec::push`.
-    let (ops_start, mut ops_end) = open_ops(ops, bits.remaining());
-    let mut out: &mut [TapeOp] = &mut ops[ops_start..ops_end];
+    let (mut out, mut ops_end) = open_ops(ops, bits.remaining());
     let side = SideLookups::of(tables);
     let fold = fold();
     let region = loop {
         if bits.next_byte() >= fast_end {
             break Region::Tail;
         }
-        let entry = match tables.main.lookup_filled_in_region(bits) {
+        // THE PAIR LOOKUP (`PAIRS`, [`super::super::tables::Pairs`]): two
+        // literals at once where the next twelve bits hold two literal
+        // codes and the room has two slots; one code of twelve bits or
+        // fewer by its entry; anything else, and a pair with one slot left,
+        // by the table's own lookup, as the region without it reads.
+        let entry = if PAIRS {
+            let pair = pairs[(bits.peek_code_in_region() >> PAIR_SHIFT) as usize];
+            if pair & PAIR_FLAG != 0 && lits.len() >= 2 {
+                let cursor = std::mem::take(&mut lits);
+                cursor[0].write((pair >> 8) as u8);
+                cursor[1].write((pair >> 16) as u8);
+                lits = &mut cursor[2..];
+                bits.advance_in_region(pair & 0xff);
+                continue;
+            }
+            if pair != HUFF_LUT_MISS && pair & PAIR_FLAG == 0 {
+                bits.advance_in_region(pair & 0xff);
+                Ok(pair)
+            } else {
+                tables.main.lookup_filled_in_region(bits)
+            }
+        } else {
+            tables.main.lookup_filled_in_region(bits)
+        };
+        let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
                 let at = end - lits.len();
-                literals.truncate(at);
                 let written = ops_end - out.len();
-                ops.truncate(written);
+                // SAFETY: both cursors stand at `at` and `written`, past
+                // written slots only (the room's rule above).
+                #[allow(unsafe_code)]
+                unsafe {
+                    close_room(literals, at);
+                    close_room(ops, written);
+                }
                 flush_run(ops, at - run_start);
                 *literal_run = 0;
                 *failure = Some(err);
@@ -388,7 +436,7 @@ pub(super) fn fast_region(
             let byte = lut_symbol(entry) as u8;
             match std::mem::take(&mut lits).split_first_mut() {
                 Some((slot, rest)) => {
-                    *slot = byte;
+                    slot.write(byte);
                     lits = rest;
                 }
                 None => {
@@ -397,7 +445,14 @@ pub(super) fn fast_region(
                     // way, and the checked loop takes the rest.
                     debug_assert!(false, "a literal past the region's bound");
                     let written = ops_end - out.len();
-                    ops.truncate(written);
+                    // SAFETY: the literal cursor is used up, so it wrote
+                    // every slot to `end`; the operation cursor stands at
+                    // `written` (the room's rule above).
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        close_room(literals, end);
+                        close_room(ops, written);
+                    }
                     literals.push(byte);
                     *literal_run = end + 1 - run_start;
                     bits.leave_fast_region();
@@ -410,9 +465,14 @@ pub(super) fn fast_region(
         let op = match control_in_region(tables, side, bits, entry, records) {
             Ok(op) => op,
             Err(stop) => {
-                literals.truncate(at);
                 let written = ops_end - out.len();
-                ops.truncate(written);
+                // SAFETY: both cursors stand at `at` and `written` (the
+                // room's rule above).
+                #[allow(unsafe_code)]
+                unsafe {
+                    close_room(literals, at);
+                    close_room(ops, written);
+                }
                 flush_run(ops, at - run_start);
                 *literal_run = 0;
                 match stop {
@@ -428,15 +488,25 @@ pub(super) fn fast_region(
         // long for a prefix is the same call.
         if cursor.len() < 2 || run > PREFIX_MAX {
             let written = ops_end - cursor.len();
-            (cursor, run) = make_room(ops, written, &mut ops_end, run);
+            // SAFETY: the operation cursor stands at `written` (the room's
+            // rule above).
+            #[allow(unsafe_code)]
+            {
+                (cursor, run) = unsafe { make_room(ops, written, &mut ops_end, run) };
+            }
         }
         out = put_op(cursor, fold, run, op);
         run_start = at;
     };
     let written = ops_end - out.len();
-    ops.truncate(written);
     let at = end - lits.len();
-    literals.truncate(at);
+    // SAFETY: both cursors stand at `at` and `written` (the room's rule
+    // above).
+    #[allow(unsafe_code)]
+    unsafe {
+        close_room(literals, at);
+        close_room(ops, written);
+    }
     *literal_run = at - run_start;
     bits.leave_fast_region();
     region
@@ -488,33 +558,41 @@ pub(in crate::rar5_lz) fn push_after(
 /// chunk of room ([`OP_CHUNK`]). Answers the cursor and the run left for
 /// the operation's prefix. Out of line: a region reaches it once a chunk
 /// of operations, or at a run of more than eight thousand literals.
+///
+/// # Safety
+///
+/// [`close_room`]'s, for `written`: every slot of `ops` from its length up
+/// to `written` was written through the room the caller holds.
 #[cold]
 #[inline(never)]
-pub(in crate::rar5_lz) fn make_room<'v>(
+#[allow(unsafe_code)]
+pub(in crate::rar5_lz) unsafe fn make_room<'v>(
     ops: &'v mut Vec<TapeOp>,
     written: usize,
     end: &mut usize,
     mut run: usize,
-) -> (&'v mut [TapeOp], usize) {
-    ops.truncate(written);
+) -> (&'v mut [MaybeUninit<TapeOp>], usize) {
+    // SAFETY: this function's own contract, the slots to `written` are
+    // written.
+    unsafe {
+        close_room(ops, written);
+    }
     while run > PREFIX_MAX {
         ops.push(TapeOp::lits(PREFIX_MAX));
         run -= PREFIX_MAX;
     }
-    let from = ops.len();
-    *end = from + OP_CHUNK;
-    ops.resize(*end, TapeOp::EMPTY);
-    (&mut ops[from..], run)
+    *end = ops.len() + OP_CHUNK;
+    (open_room(ops, OP_CHUNK), run)
 }
 
 /// THE OPERATION CURSOR'S ROOM COMES IN CHUNKS of this many operations
 /// (32 KiB): the first room is a chunk, or one operation for every eight
 /// symbol bits the block has left where that is less, and a region that
-/// fills it grows it by a chunk more ([`make_room`]). The room has to be
-/// ZEROED before a safe slice can hold it, and zeroing is a write pass the
-/// `Vec::push` it replaces never made, so the room tracks the operations
-/// actually written: at most a chunk of zeroes past them a block, written
-/// just before the region writes over them. A first form sized the room
+/// fills it grows it by a chunk more ([`make_room`]). The room is
+/// UNWRITTEN ([`open_room`]), so opening it costs no pass over it; it was
+/// zeroed once, a write pass the `Vec::push` it replaces never made, and
+/// the chunks kept that pass to at most a chunk of zeroes past the
+/// operations written a block. A first form of the zeroed room sized it
 /// at one operation per 16 bits up front, about 2.3 times incompressible
 /// data's operations (one in 36 bits), and cost `incompressible_64m` 2
 /// percent of wall on the M5 (230 MB of zeroes against 101 MB of
@@ -528,17 +606,83 @@ pub(super) fn op_room(bits_left: usize) -> usize {
     (bits_left / 8 + 2).min(OP_CHUNK)
 }
 
-/// OPEN THE OPERATION CURSOR of a region: grow the list by its first room,
-/// zeroed (a safe slice has to hold something), and answer where the room
-/// starts and ends. The region writes through a slice of it and, at every
-/// way out, cuts the list back to what it wrote, so nothing after the
-/// region sees the room.
+/// OPEN THE OPERATION CURSOR of a region: its first room, unwritten
+/// ([`open_room`]), and where the room ends, counted as the list's index:
+/// the region writes through the room and, at every way out, sets the
+/// list's length to what it wrote ([`close_room`]), so nothing after the
+/// region sees the rest.
 #[inline(always)]
-pub(in crate::rar5_lz) fn open_ops(ops: &mut Vec<TapeOp>, bits_left: usize) -> (usize, usize) {
-    let start = ops.len();
-    let end = start + op_room(bits_left);
-    ops.resize(end, TapeOp::EMPTY);
-    (start, end)
+pub(in crate::rar5_lz) fn open_ops(
+    ops: &mut Vec<TapeOp>,
+    bits_left: usize,
+) -> (&mut [MaybeUninit<TapeOp>], usize) {
+    let room = op_room(bits_left);
+    let end = ops.len() + room;
+    (open_room(ops, room), end)
+}
+
+/// THE ROOM A REGION WRITES THROUGH: `room` slots past the end of `list`,
+/// reserved and NOT WRITTEN, as a cursor of [`MaybeUninit`] slots. A
+/// region used to grow the list with zeroes or empty operations first,
+/// because a safe slice must hold values, and that was a write pass over
+/// every slot before the region's own (the literal room of a block is its
+/// bits over the shortest literal code, hundreds of KiB on media). A
+/// `MaybeUninit` slot is written through `write`, which is safe; the one
+/// `unsafe` step is [`close_room`], at every way out of the region.
+///
+/// **Debug builds poison the room** with `poison`, so a slot the region's
+/// close took in without writing it is a value no tape holds there, and
+/// the tests that compare the region's tape with the checked loop's (and
+/// the fuzz targets, which build with debug assertions) see it.
+#[inline(always)]
+pub(in crate::rar5_lz) fn open_room<T: Copy + Poison>(
+    list: &mut Vec<T>,
+    room: usize,
+) -> &mut [MaybeUninit<T>] {
+    list.reserve(room);
+    let slots = &mut list.spare_capacity_mut()[..room];
+    #[cfg(debug_assertions)]
+    for slot in slots.iter_mut() {
+        slot.write(T::POISON);
+    }
+    slots
+}
+
+/// What [`open_room`] fills a debug build's room with: a value the region
+/// never writes in its place. Read in debug builds only, so a release
+/// build names it and never reads it.
+pub(in crate::rar5_lz) trait Poison {
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    const POISON: Self;
+}
+
+impl Poison for u8 {
+    // Any byte is a literal; 0xa5 is one the tests' tapes rarely hold at
+    // the place of an unwritten slot, and never at all of them.
+    const POISON: u8 = 0xa5;
+}
+
+impl Poison for TapeOp {
+    const POISON: TapeOp = TapeOp::POISON;
+}
+
+/// CLOSE A REGION'S ROOM: the list's length becomes `at`, taking in the
+/// slots from its old length up to `at`.
+///
+/// # Safety
+///
+/// Every slot from `list.len()` up to `at` was written since the room was
+/// opened ([`open_room`]): a region's cursor moves past a slot only once it
+/// has written it, so `at` is where the cursor stands (the room's end less
+/// what is left of it) and every exit closes at that. `at` is at most the
+/// room's end, which is inside the list's capacity.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(in crate::rar5_lz) unsafe fn close_room<T>(list: &mut Vec<T>, at: usize) {
+    debug_assert!(list.len() <= at && at <= list.capacity());
+    // SAFETY: `at <= capacity`, and the slots up to it are written: this
+    // function's own contract, which each caller states where it calls.
+    unsafe { list.set_len(at) }
 }
 
 /// ONE CONTROL SYMBOL'S OPERATIONS, through the region's cursor, a run of
@@ -551,20 +695,23 @@ pub(in crate::rar5_lz) fn open_ops(ops: &mut Vec<TapeOp>, bits_left: usize) -> (
 /// for two by the caller's test.
 #[inline(always)]
 pub(in crate::rar5_lz) fn put_op(
-    cursor: &mut [TapeOp],
+    cursor: &mut [MaybeUninit<TapeOp>],
     fold: bool,
     run: usize,
     op: TapeOp,
-) -> &mut [TapeOp] {
+) -> &mut [MaybeUninit<TapeOp>] {
     debug_assert!(run <= PREFIX_MAX);
+    // The cursor moves past the slots written here and no others: one with
+    // the fold, one or two of the two written without it ([`close_room`]'s
+    // contract).
     if fold {
-        cursor[0] = op.after(run);
+        cursor[0].write(op.after(run));
         return &mut cursor[1..];
     }
     let lits = usize::from(run != 0);
     let (pair, _) = cursor.split_at_mut(2);
-    pair[0] = if lits != 0 { TapeOp::lits(run) } else { op };
-    pair[1] = op;
+    pair[0].write(if lits != 0 { TapeOp::lits(run) } else { op });
+    pair[1].write(op);
     &mut cursor[1 + lits..]
 }
 

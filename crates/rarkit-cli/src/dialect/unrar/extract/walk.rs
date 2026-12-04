@@ -156,7 +156,7 @@ impl Run<'_> {
         }
         // After the walk, on both paths: the sequential and the concurrent
         // driver both return from `walk` only when every member is closed.
-        finish_directories(std::mem::take(&mut self.dir_finish));
+        finish_directories(std::mem::take(&mut self.dir_finish), self.opts.threads);
         match self.tail {
             None => {}
             Some(Tail::Truncated) => self.report_truncation(),
@@ -374,7 +374,8 @@ impl Run<'_> {
             // not this dialect's to add.
             if self.lone_wide(walks, window.is_some(), threads) {
                 options.sink_is_file = Some(false);
-                options.memory.read_ahead = LONE_WIDE_READ_AHEAD;
+                options.memory.read_ahead =
+                    lone_wide_read_ahead(self.lone_selected_size().unwrap_or(0));
             }
         }
         // A SOLID set extracted to disk: each member's writer is a real

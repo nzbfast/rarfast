@@ -12,7 +12,7 @@
 //! own measurements alone.
 
 use super::{Slot, Symbols, AT_SPLIT, MAX_GATHER, MIN_GATHER};
-use crate::rar5_lz::output::{Window, STRIDE, STRIDE_MAX};
+use crate::rar5_lz::output::{Window, STRIDE};
 use crate::rar5_lz::tape::{tape_kind, BlockTape};
 
 /// Which lane build runs when no harness has said otherwise: the LEAN form
@@ -116,7 +116,17 @@ impl Symbols {
     ///   symbols rather than a stride of sixteen;
     /// - the copy is inlined (the first form's inliner did so; this body's
     ///   budget did not, and a call a copy cost more than the copy).
+    // The lanes build within their budget (`build_within`); the unbounded
+    // forms are the tests' and the probes'.
+    #[cfg_attr(not(any(test, feature = "h2-stage-probe")), allow(dead_code))]
     pub(crate) fn build_lean(&mut self, tape: &BlockTape, declared: usize) {
+        self.build_lean_most(tape, declared, MAX_GATHER);
+    }
+
+    /// [`Symbols::build_lean`] with a suffix of at most `most` symbols, as
+    /// [`Symbols::build_most`] bounds the first form.
+    pub(crate) fn build_lean_most(&mut self, tape: &BlockTape, declared: usize, most: usize) {
+        let most = most.min(MAX_GATHER);
         self.ready = false;
         self.len = 0;
         let ops = &tape.steps[..];
@@ -131,7 +141,10 @@ impl Symbols {
         // kept every live value on the stack). A repeat of the last length
         // before the block sets one restarts and adds nothing to a suffix;
         // restarts only ever shrink what the suffix holds.
-        let mut bound = 0usize;
+        // Summed in 64 bits: on a 32 bit target the operations of one tape
+        // (up to `TAPE_OPS_CAP`, each as long as a repeat may be) can sum
+        // past `usize`, where a wrapped bound would size the buffer short.
+        let mut bound = 0u64;
         let mut last = 0usize;
         // Selects, not a match: the kind is unpredictable, and a branch on
         // it here would mispredict as often as the walk's own dispatch. A
@@ -140,29 +153,34 @@ impl Symbols {
         for op in ops {
             let length = op.length();
             let kind = op.kind();
-            bound += op.prefix();
+            bound += op.prefix() as u64;
             bound += if kind == tape_kind::REP_LAST {
                 last
             } else {
                 length
-            };
+            } as u64;
             last = if kind == tape_kind::MATCH || kind == tape_kind::REP {
                 length
             } else {
                 last
             };
         }
-        if bound > MAX_GATHER {
+        if bound > most as u64 {
             // The first form refuses such a block or not operation by
             // operation; it answers exactly, and it is rare.
-            self.build(tape, declared);
+            self.build_most(tape, declared, most);
             return;
         }
-        // Grown only: the fill is the difference from the last block's size.
+        let bound = bound as usize;
+        // Grown only: the fill is the difference from the last block's
+        // size, reserved exactly so a lane counts what it holds.
         if self.ends.len() < n {
+            self.ends.reserve_exact(n - self.ends.len());
             self.ends.resize(n, 0);
         }
         if self.symbols.len() < bound + STRIDE {
+            self.symbols
+                .reserve_exact(bound + STRIDE - self.symbols.len());
             self.symbols.resize(bound + STRIDE, 0);
         }
         let ends = &mut self.ends[..n];
@@ -350,18 +368,7 @@ impl Symbols {
                 _ => {}
             }
         }
-        let prefix = &mut self.prefix;
-        prefix.steps.clear();
-        prefix.steps.extend_from_slice(&ops[..split]);
-        prefix.verbatim.clear();
-        prefix
-            .verbatim
-            .extend_from_slice(&tape.verbatim[..prefix_literals]);
-        prefix.verbatim.resize(prefix_literals + STRIDE_MAX, 0);
-        prefix.records.clear();
-        prefix.records.extend_from_slice(&tape.records);
-        prefix.parked_at = None;
-        prefix.failure = None;
+        self.prefix.copy_prefix(tape, split, prefix_literals);
         self.prefix_known = prefix_known;
         self.prefix_carried = prefix_carried;
         self.len = p;

@@ -21,37 +21,356 @@
 //! reference gets there by recompressing the whole archive, which this
 //! rewrite will not do. The engine says so and this prints what it says.
 
-use super::super::unrar::extract::mask::{self, has_wildcard, Screen};
+use super::super::unrar::extract::mask::{self, has_wildcard};
+use super::super::unrar::extract::Selection;
 use super::super::unrar::{self, Exit, Out};
 
-/// The `-n` and `-x` masks beside `d` or `rn`, read as the read commands
-/// read them ([`Screen`]): a member is acted on only where every `-n`
-/// list that was given covers it and no `-x` mask does.
+/// Which members `d` and `rn` may act on, beside their masks: every
+/// switch that selects members for a read command, judged as the read
+/// commands judge it ([`Selection::keeps`]): `-n` and `-x`, `-sl` and
+/// `-sm`, the modification-time filters `-ta`, `-tb`, `-tn` and `-to`,
+/// `-ed`, and `-e[+]<attr>`. A member is acted on only where all of them
+/// keep it. `-ver` is not one of them: these two commands act on an older
+/// version of a file as on any member, as the reference's do.
 ///
-/// Measured against rar 7.23, 27 Oct 2026
-/// (`tests/edit_honours_x_and_n.rs`): `d -x'*.txt' arc.rar '*'` keeps the
-/// text files and deletes the rest, the directories holding them
-/// included; `rn -xs arc.rar s Z` renames nothing. Until then both
-/// switches were read and never reached either command.
+/// Measured against rar 7.23 on macOS, 17 Nov 2026
+/// (`tests/edit_selection_switches.rs`): over `a.txt` (2 bytes), `b.txt`
+/// (3), `c.bin` (5000) and `s/d.txt` (10) beside the directory `s`,
+/// `d -sl3 arc.rar '*'` deletes `a.txt` and the directory `s` and keeps
+/// the rest, `d -sm3` deletes the three larger members and `s`,
+/// `d -tb20220101` deletes what is older than that day, `d -ed` keeps
+/// `s`, and `d -e+A` over these Unix members deletes nothing, exit 10;
+/// `rn -sm3 arc.rar a.txt z.txt` renames nothing and `rn -sl3 arc.rar s
+/// q` renames the directory alone. A directory is never size filtered.
+/// Until then only `-n` and `-x` (27 Oct 2026,
+/// `tests/edit_honours_x_and_n.rs`) reached either command, and
+/// `d -sl1 arc.rar '*'` deleted every member and the archive file with
+/// it, exit 0.
+///
+/// A filter on the creation or the access time is refused by name before
+/// the archive is opened, as the read commands refuse it
+/// ([`unrar::unjudged_time_filter`]).
 pub(crate) struct Screens {
-    include: Vec<Screen>,
-    exclude: Vec<Screen>,
+    selection: Selection,
 }
 
 impl Screens {
-    pub(crate) fn new(include: &[String], exclude: &[String]) -> Self {
+    pub(crate) fn new(opts: &unrar::args::Options) -> Self {
         Self {
-            include: include.iter().map(|m| Screen::new(m)).collect(),
-            exclude: exclude.iter().map(|m| Screen::new(m)).collect(),
+            selection: Selection::new(&[], opts).with_versions(),
         }
     }
 
-    /// Whether the member survives `-n` and `-x`.
-    fn pass(&self, member: &rarkit::MemberInfo<'_>) -> bool {
-        let name = String::from_utf8_lossy(member.name);
-        let covers = |screen: &Screen| screen.covers(&name, member.is_directory);
-        (self.include.is_empty() || self.include.iter().any(covers))
-            && !self.exclude.iter().any(covers)
+    /// Whether the member survives every selecting switch.
+    fn pass(&self, member: &unrar::Member) -> bool {
+        self.selection.keeps(member)
+    }
+}
+
+/// The number of an older version of a file that `member`'s header holds
+/// and its stored name does not (`name;n`), if any.
+fn numbered_version(member: &rarkit::MemberInfo<'_>) -> Option<u32> {
+    match member.file_version {
+        Some(rarkit::FileVersion::Numbered(number)) => Some(number),
+        _ => None,
+    }
+}
+
+/// The stored name a rename gives a member whose header holds the version
+/// `number`, from the name `built` for it out of its name WITH the number
+/// (`sub/f.txt;1`); `None` where the rename would give it another version.
+///
+/// Measured against rar 7.23 on macOS, 19 Nov 2026, over an archive
+/// holding `sub/f.txt;1` and `other.txt`: the reference builds the new
+/// name from the name with its number, and what follows the new name's
+/// last `;` becomes the member's version. `rn 'sub/*' 'q/*'` and `rn sub
+/// top` keep version 1 (`q/f.txt;1`, `top/f.txt;1`: stored `q/f.txt`,
+/// the record left as it was); `rn 'sub/f.txt;1' sub/g.txt` leaves it
+/// version 0, a current file `sub/g.txt`; `sub/g.txt;5` gives version 5.
+/// rarkit's rewrite renames a stored name and cannot change a version
+/// record, so only the first kind is done; the others are refused by name
+/// ([`refuse_version_change`]). A current file's new name is stored as
+/// built, `;` and all, as the reference stores it (`rn other.txt
+/// 'g.txt;3'` stores `g.txt;3` and adds no record).
+fn keeping_the_version(built: &[u8], number: u32) -> Option<Vec<u8>> {
+    let tail = format!(";{number}");
+    built
+        .strip_suffix(tail.as_bytes())
+        .filter(|stem| !stem.is_empty())
+        .map(<[u8]>::to_vec)
+}
+
+/// The refusal of a rename that would change an older version's number
+/// (or make it a current file), which rarkit's rewrite cannot do
+/// ([`keeping_the_version`]). Nothing is changed.
+fn refuse_version_change(out: &Out, said: &str, built: &[u8]) -> Exit {
+    out.complain(&format!(
+        "Cannot rename {said} to {}\nthe new name gives an older version of a file another \
+         version number, which this rewrite cannot change; refused, and nothing was changed",
+        unrar::text_from_archive(built)
+    ));
+    out.say("Done\n");
+    Exit::Aborted
+}
+
+/// The refusal of an edit that would reach a member the selection did not
+/// take: rarkit's edit names a member by the name it stores, so a stored
+/// name held by two members is removed or renamed in both or in neither.
+/// Measured against rar 7.23, 17 Nov 2026: in an archive holding `f.txt`
+/// and its older version `f.txt;1`, `d arc.rar f.txt` deletes `f.txt`
+/// alone and `d arc.rar 'f.txt;1'` the version alone, and `rn` likewise;
+/// here both were removed, or both renamed. Nothing is changed and the
+/// member left out is named.
+fn refuse_shared_name(out: &Out, left: &[u8]) -> Exit {
+    out.complain(&format!(
+        "Cannot change {left}\nit stores the same name as a member this command selects, \
+         and the two cannot be changed apart; refused, and nothing was changed",
+        left = unrar::text_from_archive(left)
+    ));
+    Exit::Aborted
+}
+
+/// The switches that may stand beside every command that rewrites an
+/// archive, `d`, `rn`, `k`, `ch`, `c` and `rr`, and that change it again
+/// once the command's own change is made: `-z<file>` sets the archive
+/// comment, `-rr[N]` adds a recovery record, `-k` locks it, and `-tk` and
+/// `-tl` date the archive file (by its time before the run, and by its
+/// newest member).
+///
+/// Measured against rar 7.23 on macOS, 19 Nov 2026, over a two member
+/// archive: every one of the five is honoured by each of the six
+/// commands, and in one order whatever the order on the line. The comment
+/// is read first, with its two lines (`Reading comment from <file>`,
+/// `Adding a comment to <archive>`), before the command's own lines; the
+/// command's change follows; then the record (`Adding the data recovery
+/// record` and its counter), then the lock (`Locking archive`), then the
+/// archive file's time. A comment file that cannot be opened is said
+/// (`Cannot open <file>`), the rest is done, and the run exits 6. `-z`
+/// with no name reads standard input; a comment of no bytes removes the
+/// archive's (`Deleting a comment from <archive>`). A `d` that names
+/// nothing (exit 10) or that empties the archive changes nothing else; an
+/// `rn` that renames nothing still does the rest.
+///
+/// Until 19 Nov 2026 every one of these was read and dropped by `d`,
+/// `rn`, `k`, `c` and `rr`, and `-z` and `-tl` by `ch`, exit 0 (the
+/// 18 Nov sweep's item 4).
+pub(crate) struct Alongside {
+    /// `-z<file>`: where the comment is read from, `""` for standard
+    /// input.
+    comment: Option<String>,
+    /// `-rr[N]`.
+    recovery: Option<u64>,
+    /// `-k`.
+    lock: bool,
+    /// `-tk` or `-tl`.
+    time: ArchiveTime,
+}
+
+/// How the archive file is dated once the run is over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveTime {
+    /// As the system dates a file just written.
+    Now,
+    /// `-tk`: the time it had before the run.
+    Kept,
+    /// `-tl`: the modification time of its newest member.
+    Newest,
+}
+
+/// What [`Alongside::before`] found, for [`Alongside::after`].
+struct Pending {
+    /// The comment to set (`Some(None)` removes it), where `-z` gave one
+    /// that could be read.
+    comment: Option<Option<Vec<u8>>>,
+    /// The answer of a comment file that could not be read.
+    exit: Exit,
+    /// The archive file's time before the run, for `-tk`.
+    dated: Option<std::time::SystemTime>,
+}
+
+impl Alongside {
+    pub(crate) fn new(opts: &super::args::Options) -> Self {
+        Self {
+            comment: opts.comment_file.clone(),
+            recovery: opts.recovery_percent,
+            lock: opts.lock_after,
+            time: if opts.archive_time_latest {
+                ArchiveTime::Newest
+            } else if opts.keep_archive_time {
+                ArchiveTime::Kept
+            } else {
+                ArchiveTime::Now
+            },
+        }
+    }
+
+    /// The archive file's time before the run, where `-tk` asks for it.
+    fn before_time(&self, archive: &str) -> Option<std::time::SystemTime> {
+        (self.time == ArchiveTime::Kept)
+            .then(|| {
+                std::fs::metadata(archive)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+            })
+            .flatten()
+    }
+
+    /// Before the command's own change: the archive file's time is taken
+    /// for `-tk`, and the comment `-z` names is read, with its lines.
+    fn before(&self, out: &Out, archive: &str) -> Pending {
+        let dated = self.before_time(archive);
+        let mut exit = Exit::Clean;
+        let comment = match self.comment.as_deref() {
+            None => None,
+            Some(from) => match read_comment(out, archive, from) {
+                Ok(text) => Some(text),
+                Err(failed) => {
+                    exit = failed;
+                    None
+                }
+            },
+        };
+        Pending {
+            comment,
+            exit,
+            dated,
+        }
+    }
+
+    /// After the command's own change: the comment, a record of `recovery`
+    /// percent, the lock where `lock`, and the archive file's time, in
+    /// that order, and the run's answer. The first rewrite that fails ends
+    /// it, and its answer is the `Err`: no `Done` follows it, as none
+    /// follows a command's own failed rewrite.
+    fn after(
+        &self,
+        out: &Out,
+        archive: &str,
+        pending: Pending,
+        recovery: Option<u64>,
+        lock: bool,
+    ) -> Result<Exit, Exit> {
+        let failed = |done: Exit| match done {
+            Exit::Clean => Ok(()),
+            failed => Err(pending.exit.worse_of(failed)),
+        };
+        if let Some(text) = &pending.comment {
+            failed(rewrite(out, archive, |source, target| {
+                edit_options().set_comment(source, text.as_deref(), target)
+            }))?;
+        }
+        if let Some(percent) = recovery {
+            let has_record = opened(out, archive)
+                .map(|opened| opened.has_recovery_record())
+                .or_else(|exit| failed(exit).map(|()| false))?;
+            failed(set_recovery_record(out, archive, percent, has_record))?;
+        }
+        if lock {
+            out.say("Locking archive\n");
+            failed(lock_archive(out, archive))?;
+        }
+        let time = match self.time {
+            ArchiveTime::Now => None,
+            ArchiveTime::Kept => pending.dated,
+            ArchiveTime::Newest => newest_member_time(out, archive),
+        };
+        Ok(match time {
+            Some(time) => pending.exit.worse_of(date_archive(out, archive, time)),
+            None => pending.exit,
+        })
+    }
+
+    /// [`Alongside::after`] behind a command's own rewrite that answered
+    /// `own`, and the command's `Done` where nothing failed.
+    fn finish(
+        &self,
+        out: &Out,
+        archive: &str,
+        own: Exit,
+        pending: Pending,
+        recovery: Option<u64>,
+        lock: bool,
+    ) -> Exit {
+        if own != Exit::Clean {
+            return own;
+        }
+        match self.after(out, archive, pending, recovery, lock) {
+            Ok(exit) => {
+                out.say("Done\n");
+                exit
+            }
+            Err(exit) => exit,
+        }
+    }
+}
+
+/// The comment `-z<from>` gives, with the reference's lines: `Reading
+/// comment from <from>` (`stdin` for no name), then `Adding a comment to
+/// <archive>`, or `Deleting a comment from <archive>` where it has no
+/// bytes (`None`). A file that cannot be opened is said, exit 6.
+fn read_comment(out: &Out, archive: &str, from: &str) -> Result<Option<Vec<u8>>, Exit> {
+    let read = if from.is_empty() {
+        out.say("Reading comment from stdin\n");
+        let mut buffer = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buffer).map(|_| buffer)
+    } else {
+        out.say(&format!("Reading comment from {from}\n"));
+        std::fs::read(from)
+    };
+    match read {
+        Ok(text) if text.is_empty() => {
+            out.say(&format!("Deleting a comment from {archive}\n"));
+            Ok(None)
+        }
+        Ok(text) => {
+            out.say(&format!("Adding a comment to {archive}\n"));
+            Ok(Some(text))
+        }
+        Err(err) => {
+            let named = if from.is_empty() { "stdin" } else { from };
+            out.complain(&format!("Cannot open {named}\n{}", unrar::io_reason(&err)));
+            Err(Exit::CannotOpen)
+        }
+    }
+}
+
+/// The modification time of the archive's newest member, for `-tl`;
+/// `None` where no member carries one or the archive does not open.
+fn newest_member_time(out: &Out, archive: &str) -> Option<std::time::SystemTime> {
+    let opened = opened(out, archive).ok()?;
+    let newest = opened
+        .members()
+        .filter_map(|member| member.mtime)
+        .max_by_key(|time| (time.unix_seconds, time.nanos))?;
+    let since = std::time::Duration::from_secs(newest.unix_seconds.unsigned_abs())
+        + std::time::Duration::from_nanos(u64::from(newest.nanos));
+    if newest.unix_seconds >= 0 {
+        std::time::UNIX_EPOCH.checked_add(since)
+    } else {
+        std::time::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(
+                newest.unix_seconds.unsigned_abs(),
+            ))?
+            .checked_add(std::time::Duration::from_nanos(u64::from(newest.nanos)))
+    }
+}
+
+/// Gives the archive file the modification time `time`. A file that
+/// cannot be dated is said, and the run is [`Exit::Cautioned`].
+fn date_archive(out: &Out, archive: &str, time: std::time::SystemTime) -> Exit {
+    let dated = std::fs::OpenOptions::new()
+        .write(true)
+        .open(archive)
+        .and_then(|file| file.set_modified(time));
+    match dated {
+        Ok(()) => Exit::Clean,
+        Err(err) => {
+            out.complain(&format!(
+                "Cannot set time for {archive}\n{}",
+                unrar::io_reason(&err)
+            ));
+            Exit::Cautioned
+        }
     }
 }
 
@@ -66,24 +385,42 @@ impl Screens {
 /// and a `d` that leaves no member removes the archive file, after its
 /// own line (measured, 8 Oct 2026: `Erasing empty archive <archive>`
 /// before `Done`, exit 0, and no file after).
-pub(crate) fn delete(out: &Out, archive: &str, masks: &[String], screens: &Screens) -> Exit {
-    let (chosen, every) = {
+pub(crate) fn delete(
+    out: &Out,
+    archive: &str,
+    masks: &[String],
+    screens: &Screens,
+    along: &Alongside,
+) -> Exit {
+    let (chosen, every, pending) = {
         // An archive that does not open ends `d` with `Program aborted`
         // and exit 6, where `rn`, `k`, `c`, `ch` and `rr` say `Done` and
         // exit 10 (measured against rar 7.23, 30 Sep 2026).
-        let Ok(opened) = opened(out, archive) else {
-            out.abort();
-            return Exit::CannotOpen;
+        let opened = match opened(out, archive) {
+            Ok(opened) => opened,
+            Err(exit) => {
+                out.abort();
+                return if exit == Exit::WrongPassword {
+                    exit
+                } else {
+                    Exit::CannotOpen
+                };
+            }
         };
         if let Some(exit) = refuse_if_locked(out, &opened) {
             return exit;
         }
+        // The comment's lines come before the command's own ([`Alongside`]).
+        let pending = along.before(out, archive);
         out.say(&format!("\nDeleting from {archive}\n"));
-        let chosen = chosen_members(&opened, masks, screens);
+        let chosen = match chosen_members(&opened, masks, screens) {
+            Ok(chosen) => chosen,
+            Err(left) => return refuse_shared_name(out, &left),
+        };
         // One volume of a set is never erased here: the rewrite refuses
         // a member-level edit of it by name, and that refusal stands.
         let every = !opened.volume().is_volume && chosen.len() == opened.members().count();
-        (chosen, every)
+        (chosen, every, pending)
     };
     if chosen.is_empty() {
         out.say("No files to delete\n");
@@ -96,7 +433,7 @@ pub(crate) fn delete(out: &Out, archive: &str, masks: &[String], screens: &Scree
         // Nothing is rewritten: an archive of no member is not left
         // behind (it was, 24 bytes of it).
         out.say(&format!("Erasing empty archive {archive}\n"));
-        if let Err(err) = std::fs::remove_file(archive) {
+        if let Err(err) = remove_archive(archive) {
             out.complain(&format!(
                 "Cannot delete {archive}\n{}",
                 unrar::io_reason(&err)
@@ -104,16 +441,13 @@ pub(crate) fn delete(out: &Out, archive: &str, masks: &[String], screens: &Scree
             return Exit::WriteFailed;
         }
         out.say("Done\n");
-        return Exit::Clean;
+        return pending.exit;
     }
-    let exit = rewrite(out, archive, |source, target| {
+    let own = rewrite(out, archive, |source, target| {
         let borrowed: Vec<&[u8]> = chosen.iter().map(Vec::as_slice).collect();
-        rarkit::edit::remove(source, &borrowed, target).map(|_| ())
+        edit_options().remove(source, &borrowed, target).map(|_| ())
     });
-    if exit == Exit::Clean {
-        out.say("Done\n");
-    }
-    exit
+    along.finish(out, archive, own, pending, along.recovery, along.lock)
 }
 
 /// The members of `opened` that `masks` name, in archive order.
@@ -133,20 +467,47 @@ pub(crate) fn delete(out: &Out, archive: &str, masks: &[String], screens: &Scree
 /// deletes every member, name nothing here, as a mask that ends in a
 /// separator names nothing. A delete that empties an archive is asked
 /// for with a wildcard.
-fn chosen_members(opened: &rarkit::Archive, masks: &[String], screens: &Screens) -> Vec<Vec<u8>> {
+///
+/// A member is matched by the name a read command matches it by, an older
+/// version's `;n` included (`d arc.rar f.txt` leaves `f.txt;1`, as the
+/// reference does), and kept by every selecting switch ([`Screens`]).
+/// The error is the name of a member that is NOT chosen and stores the
+/// name of one that is ([`refuse_shared_name`]).
+fn chosen_members(
+    opened: &rarkit::Archive,
+    masks: &[String],
+    screens: &Screens,
+) -> Result<Vec<Vec<u8>>, Vec<u8>> {
     let masks: Vec<&str> = masks
         .iter()
         .map(String::as_str)
         .filter(|mask| !matches!(*mask, "." | ".."))
         .collect();
-    opened
+    let viewed = crate::engine::dialect_members(opened);
+    let taken: Vec<bool> = opened
         .members()
-        .filter(|member| {
-            let name = String::from_utf8_lossy(member.name);
-            masks.iter().any(|mask| mask::selects(mask, &name)) && screens.pass(member)
+        .zip(&viewed)
+        .map(|(member, view)| {
+            let name = member.versioned_name();
+            let name = String::from_utf8_lossy(&name);
+            masks.iter().any(|mask| mask::selects(mask, &name)) && screens.pass(view)
         })
-        .map(|member| member.name.to_vec())
-        .collect()
+        .collect();
+    let chosen: Vec<Vec<u8>> = opened
+        .members()
+        .zip(&taken)
+        .filter(|(_, taken)| **taken)
+        .map(|(member, _)| member.name.to_vec())
+        .collect();
+    let names: std::collections::HashSet<&[u8]> = chosen.iter().map(Vec::as_slice).collect();
+    if let Some((left, _)) = opened
+        .members()
+        .zip(&taken)
+        .find(|(member, taken)| !**taken && names.contains(member.name))
+    {
+        return Err(left.versioned_name().into_owned());
+    }
+    Ok(chosen)
 }
 
 /// What follows `directory` in `name` when `name` lies beneath it: the
@@ -361,6 +722,18 @@ fn naming_pair(pairs: &[[String; 2]], name: &[u8]) -> Option<(String, Vec<u8>)> 
     beneath
 }
 
+/// One member as `rn` sees it.
+struct Named {
+    /// The name its header stores.
+    stored: Vec<u8>,
+    /// The stored name with an older version's `;n`, which masks match.
+    versioned: Vec<u8>,
+    /// Whether every selecting switch keeps it.
+    kept: bool,
+    /// The version number its header holds, if any.
+    version: Option<u32>,
+}
+
 /// `rn <archive> <old> <new> [<old> <new> ...]`: rename members.
 ///
 /// The masks are taken in PAIRS, which is what the reference does, and
@@ -368,17 +741,35 @@ fn naming_pair(pairs: &[[String; 2]], name: &[u8]) -> Option<(String, Vec<u8>)> 
 /// before the one rewrite that applies them all. The lines come in the
 /// archive's order, and a member takes ONE pair ([`naming_pair`] says
 /// which; [`renamed`] says which members a pair names).
-pub(crate) fn rename(out: &Out, archive: &str, masks: &[String], screens: &Screens) -> Exit {
-    let (locked, stored) = match opened(out, archive) {
-        Ok(opened) => (
-            opened.is_locked(),
-            // A member `-n` or `-x` screens out is no pair's to rename.
-            opened
-                .members()
-                .filter(|member| screens.pass(member))
-                .map(|member| member.name.to_vec())
-                .collect::<Vec<_>>(),
-        ),
+pub(crate) fn rename(
+    out: &Out,
+    archive: &str,
+    masks: &[String],
+    screens: &Screens,
+    along: &Alongside,
+) -> Exit {
+    let (locked, every) = match opened(out, archive) {
+        Ok(opened) => {
+            let viewed = crate::engine::dialect_members(&opened);
+            (
+                opened.is_locked(),
+                // Each member's stored name, its name with an older
+                // version's number, which the pairs match (SPEC-F 3.2.6.4
+                // V6, as `d` matches it), whether the selecting switches
+                // keep it ([`Screens`]), and its version number. A member
+                // they leave out is no pair's to rename.
+                opened
+                    .members()
+                    .zip(&viewed)
+                    .map(|(member, view)| Named {
+                        stored: member.name.to_vec(),
+                        versioned: member.versioned_name().into_owned(),
+                        kept: screens.pass(view),
+                        version: numbered_version(&member),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
         Err(exit) => {
             out.say("Done\n");
             return exit;
@@ -404,14 +795,34 @@ pub(crate) fn rename(out: &Out, archive: &str, masks: &[String], screens: &Scree
             return Exit::Aborted;
         }
     }
+    // So is an argument of that kind ANYWHERE on the line, a pair's mask
+    // or an odd last one (SPEC-CLI 11.4 point 5: the reference takes it
+    // out of the list and pairs up the rest, so a pair as typed would
+    // silently become another).
+    if let Some(odd) = masks.iter().find(|mask| new_name_is_a_path(mask)) {
+        out.complain(&format!(
+            "Cannot rename with {odd}\nit ends in a separator or a dot directory, which \
+             names a path and no member"
+        ));
+        out.say("Done\n");
+        return Exit::Aborted;
+    }
     // One line for each MEMBER a pair renames, which is none for a name
     // the archive does not hold and two for a name two members store
     // (measured 4 Oct 2026; the engine renames every one of them).
     let mut renames: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut taken = vec![false; every.len()];
     let mut lines = String::new();
-    for name in &stored {
-        let Some((said, new)) = naming_pair(pairs, name) else {
+    for (at, member) in every.iter().enumerate().filter(|(_, member)| member.kept) {
+        let Some((said, built)) = naming_pair(pairs, &member.versioned) else {
             continue;
+        };
+        let new = match member.version {
+            None => built.clone(),
+            Some(number) => match keeping_the_version(&built, number) {
+                Some(new) => new,
+                None => return refuse_version_change(out, &said, &built),
+            },
         };
         // A new name that would leave the archive's own tree is refused
         // by name before a line is printed or a byte written
@@ -427,35 +838,61 @@ pub(crate) fn rename(out: &Out, archive: &str, masks: &[String], screens: &Scree
         }
         lines.push_str(&format!(
             "Renaming {said} to {}\n",
-            unrar::text_from_archive(&new)
+            unrar::text_from_archive(&built)
         ));
-        if !renames.iter().any(|(old, _)| old == name) {
-            renames.push((name.clone(), new));
+        taken[at] = true;
+        match renames.iter().find(|(old, _)| *old == member.stored) {
+            None => renames.push((member.stored.clone(), new)),
+            // Two members storing one name, each given its own new name:
+            // the rewrite names a member by its stored name and cannot
+            // give them two.
+            Some((_, first)) if *first != new => {
+                return refuse_shared_name(out, &member.versioned);
+            }
+            Some(_) => {}
         }
     }
+    // A renamed stored name that a member NOT renamed also stores (one the
+    // switches left out, or an older version of a file beside the file)
+    // would rename that member too ([`refuse_shared_name`]): refused
+    // before a line is printed. So `rn arc.rar f.txt h.txt` is refused
+    // where the reference renames `f.txt` and leaves `f.txt;1`, and `rn
+    // arc.rar 'f.txt;1' h.txt` likewise; over `f.txt;1` alone the first
+    // renames nothing, exit 0, as the reference's does. Until 19 Nov 2026
+    // the pairs matched the stored name: `rn 'f.txt;1' h.txt` renamed
+    // nothing, exit 0, and `rn f.txt h.txt` over `f.txt;1` alone was
+    // refused (sweep item CLI-6).
+    if let Some(left) = every.iter().zip(&taken).find_map(|(member, taken)| {
+        (!taken && renames.iter().any(|(old, _)| *old == member.stored))
+            .then_some(&member.versioned)
+    }) {
+        return refuse_shared_name(out, left);
+    }
+    // The comment's lines come before the command's own ([`Alongside`]).
+    let pending = along.before(out, archive);
     out.say(&lines);
-    // Nothing named: nothing to rewrite, and the archive is left as it
-    // lies.
-    if renames.is_empty() {
-        out.say("Done\n");
-        return Exit::Clean;
-    }
-    let pairs = renames;
-    let exit = rewrite(out, archive, |source, target| {
-        let borrowed: Vec<(&[u8], &[u8])> = pairs
-            .iter()
-            .map(|(from, to)| (from.as_slice(), to.as_slice()))
-            .collect();
-        rarkit::edit::rename_many(source, &borrowed, target).map(|_| ())
-    });
-    if exit == Exit::Clean {
-        out.say("Done\n");
-    }
-    exit
+    // Nothing named: nothing to rename, and the rest is done all the same
+    // (an `rn` that renames nothing with `-z` and `-k` sets the comment and
+    // locks: rar 7.23, 19 Nov 2026).
+    let own = if renames.is_empty() {
+        Exit::Clean
+    } else {
+        let pairs = renames;
+        rewrite(out, archive, |source, target| {
+            let borrowed: Vec<(&[u8], &[u8])> = pairs
+                .iter()
+                .map(|(from, to)| (from.as_slice(), to.as_slice()))
+                .collect();
+            edit_options()
+                .rename_many(source, &borrowed, target)
+                .map(|_| ())
+        })
+    };
+    along.finish(out, archive, own, pending, along.recovery, along.lock)
 }
 
 /// `k <archive>`: set the archive's lock flag.
-pub(crate) fn lock(out: &Out, archive: &str) -> Exit {
+pub(crate) fn lock(out: &Out, archive: &str, along: &Alongside) -> Exit {
     // The OPEN comes first, and the `Processing archive` line only
     // after it: measured, `rar k nosuch.rar` prints `Done` and nothing
     // else on stdout, with `Cannot open nosuch.rar` on stderr and exit
@@ -474,18 +911,16 @@ pub(crate) fn lock(out: &Out, archive: &str) -> Exit {
     if locked {
         return locked_and_done(out);
     }
-    out.say("Locking archive\n");
-    let exit = lock_archive(out, archive);
-    if exit == Exit::Clean {
-        out.say("Done\n");
-    }
-    exit
+    // The lock is the command's own change, made after the comment and the
+    // record ([`Alongside`]).
+    let pending = along.before(out, archive);
+    along.finish(out, archive, Exit::Clean, pending, along.recovery, true)
 }
 
 /// The lock itself, which `-k` beside a creating command also asks for.
 pub(crate) fn lock_archive(out: &Out, archive: &str) -> Exit {
     rewrite(out, archive, |source, target| {
-        rarkit::edit::lock(source, target)
+        edit_options().lock(source, target)
     })
 }
 
@@ -500,48 +935,11 @@ pub(crate) fn lock_archive(out: &Out, archive: &str) -> Exit {
 /// `-rr[N]` here is the `rr[N]` command (measured, 8 Oct 2026: the same
 /// lines and the same record, on an archive with no record and on one
 /// with another), and with `-k` as well the record is made first and
-/// `Locking archive` follows its line.
-pub(crate) fn change_parameters(
-    out: &Out,
-    archive: &str,
-    lock_after: bool,
-    recovery_percent: Option<u64>,
-) -> Exit {
-    let (locked, has_record) = match opened(out, archive) {
-        Ok(opened) => (opened.is_locked(), opened.has_recovery_record()),
-        Err(exit) => {
-            out.say("Done\n");
-            return exit;
-        }
-    };
-    out.say(&format!("\nProcessing archive {archive}\n"));
-    if locked {
-        return locked_and_done(out);
-    }
-    let mut exit = match recovery_percent {
-        Some(percent) => set_recovery_record(out, archive, percent, has_record),
-        None => Exit::Clean,
-    };
-    if exit == Exit::Clean && lock_after {
-        if recovery_percent.is_some_and(|percent| percent > 0) {
-            out.say("Locking archive\n");
-        }
-        exit = lock_archive(out, archive);
-    }
-    if exit == Exit::Clean {
-        out.say("Done\n");
-    }
-    exit
-}
-
-/// `c <archive>`: set the archive comment from `-z<file>`.
-///
-/// A LOCKED archive is refused before the comment is read, and in this
-/// command's own words, which are not `d`'s: measured, `rar c -z<file>` on
-/// a locked archive prints `Processing archive <name>` and `Done` on
-/// stdout, `ERROR: Locked archive` on stderr and exits 4, whether or not
-/// the comment file is there.
-pub(crate) fn comment(out: &Out, archive: &str, comment_file: Option<&str>) -> Exit {
+/// `Locking archive` follows its line. `-z<file>` sets the comment and
+/// `-tk` and `-tl` date the archive, as beside every command that rewrites
+/// one ([`Alongside`]); `ch -k` alone says `Locking archive` too (rar 7.23,
+/// 19 Nov 2026).
+pub(crate) fn change_parameters(out: &Out, archive: &str, along: &Alongside) -> Exit {
     let locked = match opened(out, archive) {
         Ok(opened) => opened.is_locked(),
         Err(exit) => {
@@ -553,6 +951,46 @@ pub(crate) fn comment(out: &Out, archive: &str, comment_file: Option<&str>) -> E
     if locked {
         return locked_and_done(out);
     }
+    let pending = along.before(out, archive);
+    // `ch -qo-` changes one parameter of its own: the archive loses its
+    // quick-open index (measured against rar 7.23, 1 Dec 2026: the
+    // archive `a -qo-` would have written, `unrar lta` lists no `QO`).
+    // A rewrite that removes no member is the edit that only does that.
+    let own = if QUICK_OPEN_OFF.get().copied().unwrap_or(false) {
+        rewrite(out, archive, |source, target| {
+            edit_options().remove(source, &[], target).map(|_| ())
+        })
+    } else {
+        Exit::Clean
+    };
+    along.finish(out, archive, own, pending, along.recovery, along.lock)
+}
+
+/// `c <archive>`: set the archive comment from `-z<file>`.
+///
+/// A LOCKED archive is refused before the comment is read, and in this
+/// command's own words, which are not `d`'s: measured, `rar c -z<file>` on
+/// a locked archive prints `Processing archive <name>` and `Done` on
+/// stdout, `ERROR: Locked archive` on stderr and exits 4, whether or not
+/// the comment file is there.
+pub(crate) fn comment(
+    out: &Out,
+    archive: &str,
+    comment_file: Option<&str>,
+    along: &Alongside,
+) -> Exit {
+    let locked = match opened(out, archive) {
+        Ok(opened) => opened.is_locked(),
+        Err(exit) => {
+            out.say("Done\n");
+            return exit;
+        }
+    };
+    out.say(&format!("\nProcessing archive {archive}\n"));
+    if locked {
+        return locked_and_done(out);
+    }
+    let dated = along.before_time(archive);
     let text = match comment_file {
         // A `c` with no `-z` reads the comment from standard input, which
         // is what the reference does when it is not on a terminal.
@@ -586,13 +1024,17 @@ pub(crate) fn comment(out: &Out, archive: &str, comment_file: Option<&str>) -> E
             }
         }
     };
-    let exit = rewrite(out, archive, |source, target| {
-        rarkit::edit::set_comment(source, Some(&text), target)
+    // The comment is this command's own; the record, the lock and the
+    // time follow it ([`Alongside`]).
+    let own = rewrite(out, archive, |source, target| {
+        edit_options().set_comment(source, Some(&text), target)
     });
-    if exit == Exit::Clean {
-        out.say("Done\n");
-    }
-    exit
+    let pending = Pending {
+        comment: None,
+        exit: Exit::Clean,
+        dated,
+    };
+    along.finish(out, archive, own, pending, along.recovery, along.lock)
 }
 
 /// `rr[N] <archive>`: add an inline recovery record.
@@ -605,9 +1047,14 @@ pub(crate) fn comment(out: &Out, archive: &str, comment_file: Option<&str>) -> E
 /// it knows the protected length the geometry follows from, and the ticks
 /// go out once the record is built: they are the same bytes on the same
 /// line either way.
-pub(crate) fn add_recovery_record(out: &Out, archive: &str, percent: u64) -> Exit {
-    let (locked, has_record) = match opened(out, archive) {
-        Ok(opened) => (opened.is_locked(), opened.has_recovery_record()),
+pub(crate) fn add_recovery_record(
+    out: &Out,
+    archive: &str,
+    percent: u64,
+    along: &Alongside,
+) -> Exit {
+    let locked = match opened(out, archive) {
+        Ok(opened) => opened.is_locked(),
         Err(exit) => {
             out.say("Done\n");
             return exit;
@@ -617,11 +1064,17 @@ pub(crate) fn add_recovery_record(out: &Out, archive: &str, percent: u64) -> Exi
     if locked {
         return locked_and_done(out);
     }
-    let exit = set_recovery_record(out, archive, percent, has_record);
-    if exit == Exit::Clean {
-        out.say("Done\n");
-    }
-    exit
+    // The record is this command's own, made after the comment and before
+    // the lock ([`Alongside`]).
+    let pending = along.before(out, archive);
+    along.finish(
+        out,
+        archive,
+        Exit::Clean,
+        pending,
+        Some(percent),
+        along.lock,
+    )
 }
 
 /// The record itself, for `rr[N]` and for `ch -rr[N]`: everything between
@@ -638,7 +1091,9 @@ fn set_recovery_record(out: &Out, archive: &str, percent: u64, has_record: bool)
             return Exit::Clean;
         }
         return rewrite(out, archive, |source, target| {
-            rarkit::edit::set_recovery(source, None, target).map(|_| ())
+            edit_options()
+                .set_recovery(source, None, target)
+                .map(|_| ())
         });
     }
     // The label, then the four column counter field the counter walks
@@ -655,11 +1110,11 @@ fn set_recovery_record(out: &Out, archive: &str, percent: u64, has_record: bool)
         } else {
             100
         };
-        rarkit::edit::set_recovery(source, Some(percent.clamp(1, most) as u32), target).map(
-            |report| {
+        edit_options()
+            .set_recovery(source, Some(percent.clamp(1, most) as u32), target)
+            .map(|report| {
                 shards = report.recovery_shards;
-            },
-        )
+            })
     });
     if exit == Exit::Clean {
         for tick in 1..=shards {
@@ -713,19 +1168,80 @@ fn locked_and_done(out: &Out) -> Exit {
 /// library's reason on STDERR, exit 10, and each command's own stdout -
 /// which for `k`, `c`, `ch` and `rr` is `Done` and nothing else, the
 /// `Processing archive` line never being reached.
+///
+/// The archive is opened with the run's password ([`given_password`]), so
+/// that an archive whose headers are encrypted can be edited at all
+/// (SPEC-CLI 11.2 H10: with the right password `d` and `rn` work; with a
+/// wrong one or none, exit 11 and nothing is made or changed). Until
+/// 11 Nov 2026 no password reached this open, so every edit of such an
+/// archive, and the lock `-k` asks for after a create, answered `Cannot
+/// open`.
 fn opened(out: &Out, archive: &str) -> Result<rarkit::Archive, Exit> {
-    let mut session = rarkit::Session::new(rarkit::ReadOptions::default());
+    let mut session = rarkit::Session::new(read_options());
     match session.open_path(std::path::Path::new(archive)) {
         Ok(opened) => Ok(opened),
         Err(err) => {
+            if matches!(err.kind(), rarkit::ErrorKind::WrongPassword) {
+                out.complain(&format!("Incorrect password for {archive}"));
+                return Err(Exit::WrongPassword);
+            }
             let reason = match err.kind() {
                 rarkit::ErrorKind::Source(io) => unrar::io_reason(io),
                 _ => format!("{err}"),
             };
             out.complain(&format!("Cannot open {archive}\n{reason}"));
+            if matches!(err.kind(), rarkit::ErrorKind::PasswordRequired) {
+                return Err(Exit::WrongPassword);
+            }
             Err(Exit::NothingMatched)
         }
     }
+}
+
+/// The password `-p<pwd>` or `-hp<pwd>` gave the run, which every archive
+/// an editing command (or `s-`, or the lock `-k` asks for after a create)
+/// opens is opened with. Set once, by the dispatch, before any command
+/// runs: one process runs one command.
+static PASSWORD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Records the run's password for [`read_options`]. A second call changes
+/// nothing.
+pub(crate) fn given_password(password: Option<&str>) {
+    let _ = PASSWORD.set(password.map(str::to_owned));
+}
+
+/// Whether the run gave `-qo-`. Set once, by the dispatch, as
+/// [`PASSWORD`] is.
+static QUICK_OPEN_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Records whether the run gave `-qo-`, for [`edit_options`]. A second
+/// call changes nothing.
+pub(crate) fn given_quick_open(quick_open: super::args::QuickOpen) {
+    let _ = QUICK_OPEN_OFF.set(quick_open == super::args::QuickOpen::Off);
+}
+
+/// The options every rewrite of an editing command runs under: `-qo-`
+/// drops the quick-open index and its locator claim, as rar 7.23 does
+/// for `k`, `rn`, `ch`, `d`, `c` and `rr` (measured 1 Dec 2026; until
+/// then the index was kept). What `-qo` and `-qo+` ask of an edit (rar
+/// rebuilds the index under its own switch, an archive that had none
+/// included) is not stated by SPEC-G 3.15 and is not done here: an index
+/// the source carried is rebuilt over large members, as before.
+fn edit_options() -> rarkit::edit::EditOptions {
+    rarkit::edit::EditOptions {
+        drop_quick_open: QUICK_OPEN_OFF.get().copied().unwrap_or(false),
+        ..rarkit::edit::EditOptions::default()
+    }
+}
+
+/// The read options an archive is opened with to be changed: the run's
+/// password where it gave one.
+pub(crate) fn read_options() -> rarkit::ReadOptions {
+    let password = PASSWORD
+        .get()
+        .and_then(Option::as_deref)
+        .map(|text| rarkit::Password::from(text.as_bytes()));
+    rarkit::ReadOptions::default().with_password(password)
 }
 
 /// One rewrite: open the archive, write the new one beside it, and replace
@@ -788,7 +1304,7 @@ where
     // step, on the archive's own volume: the old one stands until then
     // (rarkit's choice where E9 differs), and a link at the name is replaced, not followed
     // (E7).
-    if let Err(err) = std::fs::rename(&temporary, archive) {
+    if let Err(err) = take_the_name(&temporary, archive) {
         let _ = std::fs::remove_file(&temporary);
         out.complain(&format!(
             "Cannot create {archive}\n{}",
@@ -797,6 +1313,69 @@ where
         return Exit::CannotCreate;
     }
     Exit::Clean
+}
+
+/// The whole new archive at `temporary` takes the archive's name, in one
+/// rename.
+///
+/// On Windows a file that carries the read-only attribute cannot be
+/// renamed over (SPEC-CLI 11.3 E5: an edit of a read-only archive in a
+/// directory that may be written succeeds), so the old archive's attribute
+/// is taken off first and put back if the rename fails, and the new
+/// archive is given it once it has the name. Elsewhere the rename alone.
+fn take_the_name(temporary: &str, archive: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let read_only = std::fs::metadata(archive).is_ok_and(|meta| meta.permissions().readonly());
+        if read_only {
+            set_read_only(archive, false)?;
+        }
+        if let Err(err) = std::fs::rename(temporary, archive) {
+            if read_only {
+                let _ = set_read_only(archive, true);
+            }
+            return Err(err);
+        }
+        if read_only {
+            set_read_only(archive, true)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(temporary, archive)
+    }
+}
+
+/// Removes the archive file itself, as `d` does when it leaves no member.
+/// On Windows a read-only file cannot be removed, so the attribute is taken
+/// off first, and put back if the removal fails.
+fn remove_archive(archive: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let read_only = std::fs::metadata(archive).is_ok_and(|meta| meta.permissions().readonly());
+        if read_only {
+            set_read_only(archive, false)?;
+        }
+        let removed = std::fs::remove_file(archive);
+        if removed.is_err() && read_only {
+            let _ = set_read_only(archive, true);
+        }
+        removed
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_file(archive)
+    }
+}
+
+/// Windows: sets or clears the read-only attribute of the file at `path`.
+#[cfg(windows)]
+fn set_read_only(path: &str, read_only: bool) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(path, permissions)
 }
 
 /// A new, empty file beside `archive` for a rewrite to fill, and its name.
@@ -833,8 +1412,23 @@ fn beside(archive: &str) -> std::io::Result<(String, std::fs::File)> {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         };
-        let allowed =
-            std::fs::metadata(archive).and_then(|meta| file.set_permissions(meta.permissions()));
+        let allowed = std::fs::metadata(archive).and_then(|meta| {
+            // On Windows the read-only attribute is not copied here: a file
+            // that carries it cannot be renamed over, removed when the
+            // rewrite fails, or replace one that carries it. The archive's
+            // attribute goes onto the new file once it has the name
+            // ([`take_the_name`]).
+            #[cfg(windows)]
+            let meta = {
+                let mut writable = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                writable.set_readonly(false);
+                writable
+            };
+            #[cfg(not(windows))]
+            let meta = meta.permissions();
+            file.set_permissions(meta)
+        });
         return match allowed {
             Ok(()) => Ok((name, file)),
             Err(err) => {

@@ -36,7 +36,7 @@ pub(super) fn write_options(
             // Measured on `rar a -m0 arc.rar text.txt rand.bin`: the
             // archive carries a `QO` service block, so the quick-open
             // index is ON unless `-qo-` turned it off.
-            quick_open: opts.quick_open.unwrap_or(true),
+            quick_open: opts.quick_open != QuickOpen::Off,
         }
     } else {
         Layout::Default
@@ -80,8 +80,14 @@ pub(super) fn write_options(
             HashType::Blake2sp => ChecksumKind::Blake2sp,
         },
         comment,
-        lock: false,
+        // `-k` is written with the archive, every volume's main header
+        // locked from its first byte. Until 11 Nov 2026 it was a rewrite
+        // after the write, which opened the archive with no password:
+        // `a -hpsecret -k` wrote the archive, could not open it to lock
+        // it, exited 10 and left it unlocked.
+        lock: opts.lock_after,
         layout,
+        quick_open_every_member: opts.quick_open == QuickOpen::Every,
         memory: memory_policy(opts, files),
         // A named `-mm` is kept or refused, never passed in silence: a
         // create whose encoder cannot fit inside it is refused before a

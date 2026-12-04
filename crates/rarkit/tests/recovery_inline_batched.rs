@@ -93,13 +93,18 @@ impl RangeSource for Counted {
 }
 
 const MIB: usize = 1 << 20;
+/// The two groups' tables of 200 CRC-64 registers, held for the whole
+/// repair and charged to its limit since 1 Dec 2026 (API 5.6: the limit
+/// bounds the whole call).
+const TABLES: u64 = 2 * 200 * 8;
 /// Forty whole slices of group 0 and the smallest stripe beside them, 82
-/// rows of 8 KiB: what the repair of forty damaged shards holds in one
-/// batch.
-const WHOLE: u64 = 40 * 65_536 + 82 * 8_192;
+/// rows of 8 KiB, and the tables: what the repair of forty damaged shards
+/// holds in one batch.
+const WHOLE: u64 = 40 * 65_536 + 82 * 8_192 + TABLES;
 /// One slice and the smallest stripe of a group with TWO damaged shards,
-/// six rows of 8 KiB: the least a batch of that repair can be.
-const FLOOR: u64 = 65_536 + 6 * 8_192;
+/// six rows of 8 KiB, and the tables: the least a batch of that repair
+/// can be.
+const FLOOR: u64 = 65_536 + 6 * 8_192 + TABLES;
 /// What is not the repair's working memory: the scan's window and one
 /// record, the slice being hashed, the copy block and the tables.
 const FIXED: usize = 3 * MIB;
@@ -248,22 +253,31 @@ fn a_repair_within_its_limit_reads_and_writes_what_it_always_did() {
     // read once with the bytes around it; and the scan asks whose the
     // records are (spec L 3.5.5 O1 and O6), which is two reads of 8
     // bytes, the header at `P` and the block behind the signature.
+    //
+    // And two on 1 Dec 2026 (release review): the tables are charged, so
+    // each limit and peak is `TABLES` higher; and the scan's window is a
+    // quarter of the limit, so under `WHOLE` it is 824,096 bytes, not
+    // 1 MiB. Narrower windows cost four more reads and save 75,264 bytes,
+    // the parts of records a wider window had read once in the window
+    // and again as the record's body. The volume is still read end to
+    // end; under 256 MiB the window is 1 MiB and only the peak moved.
     const HEADER: u64 = 26;
     const WHOSE: (u64, u64) = (2, 16);
+    const NARROWER: (u64, u64) = (4, 75_264);
     let pins: [(u64, u64, u64, u64, u64); 2] = [
         (
             WHOLE,
-            2_394 + WHOSE.0,
-            61_859_840 + HEADER + WHOSE.1,
+            2_394 + WHOSE.0 + NARROWER.0,
+            61_859_840 + HEADER + WHOSE.1 - NARROWER.1,
             94,
-            3_293_184,
+            3_293_184 + TABLES,
         ),
         (
             256 << 20,
             994 + WHOSE.0,
             61_859_840 + HEADER + WHOSE.1,
             94,
-            7_995_392,
+            7_995_392 + TABLES,
         ),
     ];
     for (limit, read_calls, read_bytes, write_calls, peak) in pins {

@@ -32,6 +32,10 @@ pub(crate) struct Job<W> {
     /// walk sends as it crosses to them ([`Split`]). `None` for a member
     /// whose whole packed range is `data`.
     pub(crate) split: Option<Split>,
+    /// The member's line in the operation's ledger of SPEC-API 8.4.1
+    /// item 8 (g), which the pool sets when it dispatches the member
+    /// under one; `None` everywhere else.
+    pub(crate) ticket: Option<crate::ppmd::growth::Ticket>,
 }
 
 /// The rest of a split member, for a worker that reads it whole.
@@ -210,6 +214,15 @@ pub(crate) trait Driver {
         false
     }
 
+    /// Whether every independent RAR 3 member goes to this driver's
+    /// workers whatever its size: the concurrent pool under its ledger of
+    /// SPEC-API 8.4.1 item 8 (g), where a member the walk decoded itself
+    /// would start a text model no account holds.
+    #[cfg(feature = "parallel")]
+    fn dispatches_text_models(&self) -> bool {
+        false
+    }
+
     /// x86-64 only: whether the small batches also take a
     /// member that is WRITTEN (`x`). The concurrent pool answers yes only
     /// when `RARKIT_SMALL_BATCH` was set by name.
@@ -282,6 +295,14 @@ pub(crate) trait Driver {
     /// even for a member the sink skipped (`Driver::skipped`). A driver
     /// that closes members later needs to know it; nothing else does.
     fn note_refused(&mut self) {}
+
+    /// The member about to be opened has a data area that runs past the
+    /// end of its volume (`Walk::runs_past_source`): the walk will break
+    /// inside it, which ends the operation with that member opened and
+    /// not closed (SPEC-API 4.4). A driver that would decode it out of
+    /// the walk's sight must keep it on the walk instead, where it breaks
+    /// exactly so. Nothing else needs it.
+    fn note_past_source(&mut self) {}
 
     /// Decoded bytes this driver has handed the caller that the walk never
     /// counted, so far: what the caller's `Progress::output` adds to the

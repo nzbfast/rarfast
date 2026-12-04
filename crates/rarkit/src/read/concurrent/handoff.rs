@@ -122,6 +122,26 @@ impl Handoff {
     }
 }
 
+/// A member the walk left on an error that ends the operation (its source
+/// ended inside it, say) is dropped without the flush its success path
+/// makes: the bytes in the buffer being filled were decoded and counted,
+/// and go to the worker as every byte before them did (spec F 3.7.7 B2: a
+/// source that ends inside a clear member delivers every byte it gave,
+/// whatever the means). Not to a writer that refused, and with no wait
+/// for a buffer back.
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        if self.refusal.refused() {
+            return;
+        }
+        if let (Some(buf), Some(tx)) = (self.current.take(), &self.tx) {
+            if !buf.is_empty() {
+                let _ = tx.send(buf);
+            }
+        }
+    }
+}
+
 impl Write for Handoff {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         // Asked BEFORE the bytes are taken, so a decode that is already
@@ -262,6 +282,11 @@ pub(crate) struct Done<W> {
     /// A split member's leading fragments whose CRC32 field disagreed
     /// (spec F 3.5.6), by volume, told to the sink before its `close`.
     pub(crate) mismatches: Vec<u32>,
+    /// A split member's LAST fragment header and that fragment's packed
+    /// range, which its `close` is given as the walking thread gives them
+    /// (spec F 3.5.6: the member is judged and described by its last
+    /// header). `None` for a member of one fragment.
+    pub(crate) last: Option<(Box<FileHdr>, std::ops::Range<u64>)>,
     /// Buffers a pipe task still held, back for the pool.
     pub(crate) spare: Vec<Vec<u8>>,
     /// What this worker's decoders and scratch buffers hold now.
@@ -269,16 +294,43 @@ pub(crate) struct Done<W> {
 }
 
 /// Write one member's decoded bytes as the walking thread produces them.
+///
+/// The worker decodes no member while it writes one, so under the ledger
+/// of SPEC-API 8.4.1 item 8 (g) it is an IDLE worker all the while, and
+/// what it keeps for a later member is still "dropped first, on demand"
+/// (step 2). `bench` is its bench where it has a line in a ledger: while
+/// it waits for the walk's next chunk it looks, as an idle worker waiting
+/// for a task does, for a grower that wants what it keeps dropped. A
+/// grower may be what the walk is waiting on before it sends that chunk
+/// or ends the pipe, so a worker that only waited here would wait for
+/// ever (19 Nov 2026, DEC-1). Its answer reports what it holds at the end,
+/// after any drop.
 pub(super) fn pipe<W: Write>(
     mut out: W,
     chunks: Receiver<Vec<u8>>,
     ret: SyncSender<Vec<u8>>,
-    working: u64,
+    bench: &mut Bench,
     refusal: &Refusal,
 ) -> Done<W> {
     let mut failed = false;
     let mut spare = Vec::new();
-    while let Ok(mut buf) = chunks.recv() {
+    let watch = bench.line.is_some();
+    loop {
+        let mut buf = if watch {
+            match chunks.recv_timeout(IDLE_POLL) {
+                Ok(buf) => buf,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    bench.drop_if_wanted();
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match chunks.recv() {
+                Ok(buf) => buf,
+                Err(_) => break,
+            }
+        };
         if !failed {
             if let Err(e) = out.write_all(&buf) {
                 failed = true;
@@ -315,8 +367,9 @@ pub(super) fn pipe<W: Write>(
         yielded: false,
         name: Vec::new(),
         mismatches: Vec::new(),
+        last: None,
         spare,
-        working,
+        working: bench.working(),
     }
 }
 
@@ -332,6 +385,10 @@ pub(super) struct Notes {
     /// [`WAIT_ANY_ENV`]; `None` with the knob off.
     pub(super) walker: Option<std::thread::Thread>,
 }
+
+/// How often an idle worker under the ledger of SPEC-API 8.4.1 item 8 (g)
+/// looks for a grower that wants what it keeps dropped.
+const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// One worker thread's whole life.
 pub(super) struct Hand<'scope, W> {
@@ -404,6 +461,8 @@ where
     // into the worker: the bench seam behind it is a thread-local of the
     // caller's, and a worker cannot see one.
     let spin = task_spin_us();
+    // So is the floor of the writes behind ([`behind_floor`]).
+    let behind = behind_floor();
     // The operation's meter follows its threads (API 8.4.1, `memory::Meter`).
     let op = crate::memory::op_slot();
     let handle = crate::threads::scoped(scope, move || {
@@ -430,6 +489,8 @@ where
             policy,
             cancel,
             charge: crate::memory::Held::default(),
+            line: None,
+            behind,
         };
         // An answer told to the walk beyond its channel ([`Notes`]).
         let tell = |done: &Done<W>| {
@@ -442,7 +503,25 @@ where
                 walker.unpark();
             }
         };
-        while let Some(task) = next_task(&task_rx, spin) {
+        loop {
+            let task = if bench.line.is_some() {
+                // Under the ledger of SPEC-API 8.4.1 item 8 (g) an idle
+                // worker looks, while it waits, for a grower that wants
+                // what it keeps dropped.
+                match task_rx.recv_timeout(IDLE_POLL) {
+                    Ok(task) => Some(task),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        bench.drop_if_wanted();
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            } else {
+                next_task(&task_rx, spin)
+            };
+            let Some(task) = task else {
+                break;
+            };
             let done = match task {
                 Task::Decode { job, width, exact } => {
                     bench.set_exact(exact);
@@ -451,7 +530,14 @@ where
                 Task::Batch { jobs, width, exact } => {
                     bench.set_exact(exact);
                     let mut gone = false;
-                    for job in jobs {
+                    let last = jobs.len().saturating_sub(1);
+                    for (at, mut job) in jobs.into_iter().enumerate() {
+                        // Under the ledger of SPEC-API 8.4.1 item 8 (g) the
+                        // batch's one price is the worker's until its last
+                        // member ends.
+                        if let Some(ticket) = job.ticket.as_mut() {
+                            ticket.more = at < last;
+                        }
                         if gone {
                             // The walk has gone; the rest are dropped
                             // undecoded, as a closed channel drops a task.
@@ -472,7 +558,7 @@ where
                     chunks,
                     ret,
                     refusal,
-                } => pipe(out, chunks, ret, bench.working(), &refusal),
+                } => pipe(out, chunks, ret, &mut bench, &refusal),
             };
             tell(&done);
             if answer_tx.send(done).is_err() {

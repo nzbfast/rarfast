@@ -205,7 +205,9 @@ fn a_switch_the_reference_does_not_know_is_an_unknown_option() {
 }
 
 /// `-tl`: measured, the archive, and each volume of a set, carries the
-/// time of its newest member.
+/// time of its newest member. Of `-tk` and `-tl` the later stands (rar
+/// 7.23, 19 Nov 2026: `a -tk -tl` over a new archive dates it by its
+/// newest member, `a -tl -tk` as just written).
 #[test]
 fn tl_dates_the_archive_by_its_newest_member() {
     let dir = work("tl");
@@ -214,6 +216,10 @@ fn tl_dates_the_archive_by_its_newest_member() {
     assert_ne!(modified(&dir.join("plain.rar")), newest);
     create(&dir, &["-tl"], "one.rar");
     assert_eq!(modified(&dir.join("one.rar")), newest);
+    create(&dir, &["-tk", "-tl"], "kl.rar");
+    assert_eq!(modified(&dir.join("kl.rar")), newest);
+    create(&dir, &["-tl", "-tk"], "lk.rar");
+    assert_ne!(modified(&dir.join("lk.rar")), newest);
     create(&dir, &["-tl", "-v100k"], "set.rar");
     let volumes: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()

@@ -130,6 +130,12 @@ committed.
   (SPEC-L 3.7): the same archive behind 100 to 5,000 made bytes, the
   record made for each origin, 33 arms, on two systems.
 
+- `rar4-rr-whose-probe.py`, `rar4-rr-whose/`: whose RAR 4 family record
+  the reference's repair applies when a file stores another archive
+  that carries one (SPEC-L 3.7, "Whose record it is", 9 Nov 2026): three
+  outer files around rar 4.20's `r420_rr.rar`, 21 arms, macOS (arm64)
+  only. Neither the probe nor its table is pinned in `SHA256SUMS`.
+
 `rc-restore-probe.py` is the measurement behind SPEC-CLI section 13
 (12 Oct 2026): what the genuine `rar rc` takes, looks at, prints,
 exits with and leaves, over a RAR 5 set it has `rar` write (with and
@@ -150,3 +156,11 @@ made by renaming, under three namings of its recovery volumes.
 `rc-old-names/` holds its table, 62 rows on macOS (arm64).
 
 None of these is listed in `SHA256SUMS`, which pins the archives of section 5.
+
+`hp-sector0-probe.py`, `hp-sector0/` (19 Nov 2026): how far an `-hp`
+archive's own recovery data stands behind its `P`, and what `rar r`
+does when the archive encryption header or the file's first 64 bytes
+are destroyed (SPEC-L 3.5.5 O1c and O6, bug sweep item REC-2): nine
+bases of 6,000 bytes to 40 MiB, 14 arms each, macOS (arm64) only. Three
+small bases are kept; neither they nor the tables are pinned in
+`SHA256SUMS`.

@@ -29,6 +29,105 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Pool<'scope, 'env, S> {
             }
         }
     }
+
+    /// The operation's ledger of item 8 (g) (SPEC-API 8.4.1), made at the
+    /// first member offered (of `format`), when nothing is in flight yet,
+    /// and only where a member could be priced below the floor of item 8
+    /// (a): outside a solid archive and a RAR 5 one, under a limit that the
+    /// floor of the largest RAR 3 dictionary times the pool's breadth
+    /// passes. Elsewhere the floor
+    /// already lets the whole breadth run, the pool prices every member at
+    /// it, and nothing here costs a member anything.
+    fn ledger(&mut self, format: crate::read::Format) -> Option<Arc<crate::ppmd::growth::Ledger>> {
+        if !self.ledger_decided {
+            self.ledger_decided = true;
+            // A RAR 5 archive holds no RAR 3 member, so no member of one
+            // is ever priced below the floor.
+            if !matches!(format, crate::read::Format::Rar5) && self.wants_a_ledger() {
+                self.ledger = Some(Arc::new(crate::ppmd::growth::Ledger::new(
+                    self.hands.len(),
+                    self.room.unwrap_or(self.limit),
+                    self.limit,
+                )));
+            }
+        }
+        self.ledger.clone()
+    }
+
+    /// Whether this operation takes a ledger ([`Self::ledger`]).
+    fn wants_a_ledger(&self) -> bool {
+        let floor = crate::ppmd::growth::MOST_DICTIONARY.saturating_add(crate::ppmd::MOST_HELD);
+        !self.solid_archive && floor.saturating_mul(self.breadth() as u64) > self.limit
+    }
+
+    /// How a member is priced under the ledger (item 8 (g) step 1): a
+    /// non-solid, unencrypted RAR 3 member whose range is all in this
+    /// volume at its window, its first START's `S` (the peek of item 8
+    /// (b) where its data opens with a whole START header, else 0) and 84
+    /// KiB; every other member, and every member once the pool has dropped
+    /// to the floor, at `floor`. Answers the price, whether it is below
+    /// the floor, whether the member may be preempted, and the arena its
+    /// price covers.
+    fn priced(
+        &self,
+        job: &Job<PoolOut<S::Out>>,
+        floor: u64,
+        at_floor: bool,
+    ) -> (u64, bool, bool, Option<u64>) {
+        let plain = !self.solid_archive
+            && !job.file.solid
+            && !job.file.encrypted
+            && job.decryptor.is_none()
+            && job.split.is_none();
+        let legacy = matches!(
+            job.codec,
+            extract::Codec::Rar3 { .. } | extract::Codec::Rar20 { .. } | extract::Codec::Rar15
+        );
+        let victim = plain && legacy && !at_floor;
+        match job.codec {
+            extract::Codec::Rar3 { dictionary } if plain && !at_floor => {
+                let s0 = self.peek_first_start(job).unwrap_or(0);
+                // The terms every member carries beside its window and
+                // model: its tables and its filter staging (item 1's fixed
+                // part), which the floor's slack hid and this price does
+                // not have.
+                (
+                    u64::from(dictionary)
+                        .saturating_add(crate::ppmd::growth::price_at(s0))
+                        .saturating_add(crate::read::archive::ONE_MEMBER_FIXED),
+                    true,
+                    victim,
+                    Some(crate::ppmd::growth::arena_at(s0)),
+                )
+            }
+            _ => (floor, false, victim, None),
+        }
+    }
+
+    /// A RAR 3 member's FIRST START block's `S`, where its packed data in
+    /// this volume opens, at its first byte, with a whole PPM START header
+    /// (item 8 (b)). The peek reads those bytes and nothing else; the
+    /// decode reads them again. `None` for a member that opens with an LZ
+    /// block, a CONTINUE, or a header the volume cuts.
+    fn peek_first_start(&self, job: &Job<PoolOut<S::Out>>) -> Option<u64> {
+        let mut head = [0u8; crate::ppmd::growth::PEEK_LEN];
+        let len = job
+            .data
+            .end
+            .saturating_sub(job.data.start)
+            .min(head.len() as u64) as usize;
+        let mut got = 0;
+        while got < len {
+            match job
+                .src
+                .read_at(job.data.start + got as u64, &mut head[got..len])
+            {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+        }
+        crate::ppmd::growth::first_start(&head[..got])
+    }
 }
 
 impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
@@ -158,22 +257,35 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
             self.queue(member, out, outcome, err, false);
             return Ok(());
         }
+        // A member whose writes were piped has had every byte the walk
+        // will give it: its pipe is ENDED first, before the members ahead
+        // of it are settled, though its answer is taken after them. A
+        // member ahead may be a grower waiting on the pipe's worker to drop
+        // what it keeps (SPEC-API 8.4.1 item 8 (g) step 2), and a walk
+        // that settled it with the pipe still open waited on a worker
+        // that waited on the walk (19 Nov 2026, DEC-1).
+        let (out, piped) = match out {
+            Some(PoolOut::Piped(mut handoff)) => {
+                let worker = handoff.worker;
+                let _ = handoff.flush();
+                // Dropping the sender is what tells the worker the member
+                // has ended.
+                handoff.tx = None;
+                drop(handoff);
+                (None, Some(worker))
+            }
+            Some(PoolOut::Carried(w)) => (Some(w), None),
+            None => (None, None),
+        };
         #[cfg(feature = "wait-census")]
         crate::probe::census::because(crate::probe::census::WALK_OWN_CLOSE);
         let settled = self.settle();
         #[cfg(feature = "wait-census")]
         crate::probe::census::because(crate::probe::census::WALK_END);
         settled?;
-        let (out, write_error) = match out {
-            Some(PoolOut::Carried(w)) => (Some(w), None),
-            Some(PoolOut::Piped(mut handoff)) => {
-                let worker = handoff.worker;
+        let (out, write_error) = match piped {
+            Some(worker) => {
                 self.piped = None;
-                let _ = handoff.flush();
-                // Dropping the sender is what tells the worker the member
-                // has ended.
-                handoff.tx = None;
-                drop(handoff);
                 let done = self.hand(worker).answers.recv().map_err(|_| {
                     Error::new(ErrorKind::Corrupt(crate::error::Corruption::Stream))
                         .with_member(member.name)
@@ -186,7 +298,7 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
                 }
                 (done.out, done.error)
             }
-            None => (None, None),
+            None => (out, None),
         };
         // A write the caller's writer refused AFTER the walk's last write
         // into the pipe is known only now, from the worker's answer. It
@@ -260,6 +372,10 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
         self.batch.is_some()
     }
 
+    fn dispatches_text_models(&self) -> bool {
+        self.ledger.is_some() || (!self.ledger_decided && self.wants_a_ledger())
+    }
+
     #[cfg(target_arch = "x86_64")]
     fn batches_written(&self) -> bool {
         self.batch_named
@@ -277,12 +393,21 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
         self.spare_names.pop().unwrap_or_default()
     }
 
-    fn offer(&mut self, job: Job<PoolOut<S::Out>>) -> Result<Option<Job<PoolOut<S::Out>>>> {
+    fn offer(&mut self, mut job: Job<PoolOut<S::Out>>) -> Result<Option<Job<PoolOut<S::Out>>>> {
         let window = extract::window_of(
             &job.codec,
             job.data.end - job.data.start,
             self.policy.max_window,
         );
+        // Under the ledger of item 8 (g), a RAR 3 member is priced at its
+        // first START and holds no room idle beside it; its growth is
+        // asked of the ledger as it meets a larger START (SPEC-API 8.4.1).
+        let ledger = self.ledger(job.format);
+        let at_floor = ledger.as_ref().is_some_and(|l| l.account().at_floor());
+        let (window, cheap, victim, arena) = match &ledger {
+            Some(_) => self.priced(&job, window, at_floor),
+            None => (window, false, false, None),
+        };
         let declared = job.file.unpacked_size.unwrap_or(0);
         // A tape-path member's lanes hold tapes no window declares
         // ([`TAPE_RESERVE_PER_LANE`]).
@@ -311,8 +436,23 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
                 job.data.end.saturating_sub(job.data.start),
                 &job.file.method,
             );
+        // On x86-64 a WRITTEN member joins a batch only where the default
+        // takes `x` (Linux) or the shape was named (SPEC-API 4.4, small
+        // members). The walk asks this of the members it offers for their
+        // size alone, but under the ledger of item 8 (g) it offers every
+        // independent RAR 3 member whatever its size, so it is asked here.
+        #[cfg(target_arch = "x86_64")]
+        let takes = extract::batches_for(
+            true,
+            self.batch_named,
+            matches!(job.out, Out::Verify),
+            extract::WRITTEN_BATCHED_BY_DEFAULT,
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let takes = true;
         let small = self.batch.filter(|b| {
-            declared <= b.cap
+            takes
+                && declared <= b.cap
                 && extract::batchable(
                     self.solid_archive,
                     job.file.solid,
@@ -349,6 +489,7 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
                     filling.jobs.len() < b.members
                         && filling.bytes.saturating_add(declared) <= b.cap
                         && window <= self.held(filling.worker)
+                        && ledger.as_ref().is_none_or(|l| l.account().admits())
                 });
                 if !joins {
                     self.flush();
@@ -356,6 +497,17 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
                 }
                 let worker = filling.worker;
                 let writes = matches!(job.out, Out::Write(_));
+                // Under the ledger it decodes on the batch's price, named
+                // to the ledger when its decode begins.
+                job.ticket = ledger.clone().map(|ledger| crate::ppmd::growth::Ticket {
+                    ledger,
+                    worker,
+                    arena,
+                    order: self.dispatched as u64,
+                    below: cheap,
+                    victim,
+                    more: false,
+                });
                 self.send(Sent {
                     file: job.file.clone(),
                     data: job.data.clone(),
@@ -413,8 +565,34 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
             // is always allowed, because that is the sequential figure and
             // the policy has already refused a window above `max_window`.
             let mine = self.held(worker);
-            let committed = self.committed();
-            let charge = extract::charge_after(mine, window);
+            // Under the ledger of item 8 (g) the committed figure is the
+            // ledger's: every price, every growth taken, a parked member's
+            // price given back. The walk's check and its dispatch are made
+            // under the ledger's lock, so no growth lands between them.
+            let mut account = ledger.as_deref().map(crate::ppmd::growth::Ledger::account);
+            let (committed, grown, mine) = match &account {
+                Some(account) => (
+                    account.committed(),
+                    account.grown(),
+                    account.held_of(worker),
+                ),
+                None => (self.committed(), 0, mine),
+            };
+            // A legacy decoder is never rebuilt smaller for a member (its
+            // model's arena never shrinks), so under the ledger it is
+            // priced at what its worker keeps or its own price, the larger.
+            let kept_whole = ledger.is_some()
+                && matches!(
+                    job.codec,
+                    extract::Codec::Rar3 { .. }
+                        | extract::Codec::Rar20 { .. }
+                        | extract::Codec::Rar15
+                );
+            let charge = if kept_whole {
+                mine.max(window)
+            } else {
+                extract::charge_after(mine, window)
+            };
             let after = committed.saturating_sub(mine).saturating_add(charge);
             // Under a NAMED budget the member is priced twice, and must
             // fit both ways: its declared window beside the others' in
@@ -424,17 +602,41 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
             // what no declaration prices (a worker's scratch and read
             // window, the walk's ring and the seam's, the look-ahead's
             // chunks), and is what the ceiling is measured on (8.4.1).
+            //
+            // A worker NEVER STARTED has no decoder yet, so the live figure
+            // carries nothing of the one it is about to build, and a
+            // decoder holds its tables beside its window: 8.4.1 item 1's
+            // FIXED part, which no window prices. Under a named budget that
+            // part is added to the live price of such a worker's first
+            // member. Left out, the walk's own kept decoder and the new
+            // one passed the cap together and the worker refused the
+            // member at its first block (item 7), a member the sequential
+            // path decodes inside the same cap (`f_extract_parallel`, 10
+            // Nov 2026: `r420_m5.rar` intact under every named budget from
+            // 1,250,000 to 1,550,000 bytes, at every width).
+            let fresh = self.policy.limit_named && self.hands[worker].is_none() && window > 0;
+            let fixed = if fresh {
+                crate::read::archive::ONE_MEMBER_FIXED
+            } else {
+                0
+            };
             let (over, exact) = match self.room {
                 Some(room) => {
-                    let live = crate::memory::op_current();
+                    // A growth the ledger granted is charged to the meter
+                    // only when its member ends, so the live figure adds
+                    // what is granted and not yet charged.
+                    let live = crate::memory::op_current().saturating_add(grown);
                     let fits = |charge: u64| {
                         let after = committed.saturating_sub(mine).saturating_add(charge);
-                        let after_live = live.saturating_sub(mine).saturating_add(charge);
+                        let after_live = live
+                            .saturating_sub(mine)
+                            .saturating_add(charge)
+                            .saturating_add(fixed);
                         after <= room && after_live <= self.limit
                     };
                     if fits(charge) {
                         (false, false)
-                    } else if mine > window && fits(window) {
+                    } else if !kept_whole && mine > window && fits(window) {
                         // The worker's kept ring is what does not fit:
                         // it is rebuilt at this member's reach instead
                         // (`Shrink::Exact`), and the member is charged
@@ -459,7 +661,33 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
             // 33 MiB workers under the default 512 MiB ran one member at
             // a time for the rest of the archive (measured on
             // Windows).
-            if over && after > committed && !self.flight.is_empty() {
+            //
+            // "Nothing else in flight is always allowed" holds for a worker
+            // that has a decoder, and NOT for one never started under a
+            // named budget: there the walk's own kept decoder is still
+            // held, so a new one beside it is not the sequential figure but
+            // twice it. Such a slot is retired as the budget-refused slot
+            // below is, and once no slot is left the member goes back to
+            // the walk (the empty-pool branch above), which decodes it on
+            // the decoder it kept, the sequential path's figure (SPEC-API
+            // 8.3: breadth never turns a member that would have decoded
+            // into a refusal).
+            // After the drop to the floor the ledger admits nothing until
+            // every member priced below the floor has ended and every
+            // parked member has returned (item 8 (g) step 2); they are in
+            // flight, so the walk waits on the oldest.
+            if account.as_ref().is_some_and(|a| !a.admits()) && !self.flight.is_empty() {
+                drop(account);
+                #[cfg(feature = "wait-census")]
+                crate::probe::census::because(crate::probe::census::WALK_MEMORY);
+                let settled = self.settle_front();
+                #[cfg(feature = "wait-census")]
+                crate::probe::census::because(crate::probe::census::WALK_END);
+                settled?;
+                continue;
+            }
+            if over && after > committed && (!self.flight.is_empty() || fresh) {
+                drop(account);
                 // A slot NEVER SPAWNED that the budget refuses is retired,
                 // not waited for. Settling the front here waited for the
                 // OLDEST member to decode and close, and while a
@@ -488,9 +716,16 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
                 settled?;
                 continue;
             }
+            if let Some(account) = account.as_mut() {
+                account.dispatch(worker, charge, self.dispatched as u64, cheap, victim);
+            }
+            drop(account);
             if !self.start(worker) {
                 // The host would not start this slot's thread: retired as a
                 // budget-refused slot is, and the member tries another.
+                if let Some(ledger) = &ledger {
+                    ledger.account().answered(worker, 0);
+                }
                 self.free.swap_remove(slot);
                 continue;
             }
@@ -498,6 +733,15 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
             self.free.swap_remove(slot);
             self.hand(worker).held = charge;
             self.hand(worker).owed = 1;
+            job.ticket = ledger.clone().map(|ledger| crate::ppmd::growth::Ticket {
+                ledger,
+                worker,
+                arena,
+                order: self.dispatched as u64,
+                below: cheap,
+                victim,
+                more: false,
+            });
             let writes = matches!(job.out, Out::Write(_));
             let flight = Sent {
                 file: job.file.clone(),
@@ -545,6 +789,11 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
 
     fn settle(&mut self) -> Result<()> {
         self.flush();
+        // An error this pool raised before reached the walk already, and
+        // it is earlier in archive order than any member still in flight:
+        // they are closed, and their own failures are not the operation's
+        // (SPEC-API 8.3, the first failure in archive order).
+        let earlier = self.raised;
         let mut first: Option<Error> = None;
         while !self.flight.is_empty() {
             if let Err(e) = self.settle_front() {
@@ -554,8 +803,8 @@ impl<'scope, 'env: 'scope, S: ParallelSink> Driver for Pool<'scope, 'env, S> {
             }
         }
         match first {
-            Some(e) => Err(e),
-            None => Ok(()),
+            Some(e) if !earlier => Err(e),
+            _ => Ok(()),
         }
     }
 

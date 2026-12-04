@@ -137,13 +137,22 @@ impl<S: RangeSource + ?Sized> RangeSource for Box<S> {
 /// the descriptor's own cursor where the caller left it.
 impl RangeSource for std::fs::File {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Both families' system calls take a signed offset and refuse one
+        // past `i64::MAX`; no file reaches that far, so it is past the end
+        // (section 3.1), and a read is held below it too.
+        const TOP: u64 = i64::MAX as u64;
+        if offset >= TOP {
+            return Ok(0);
+        }
+        let room = usize::try_from(TOP - offset).unwrap_or(usize::MAX);
+        let n = buf.len().min(room);
         #[cfg(unix)]
         {
-            std::os::unix::fs::FileExt::read_at(self, buf, offset)
+            std::os::unix::fs::FileExt::read_at(self, &mut buf[..n], offset)
         }
         #[cfg(windows)]
         {
-            std::os::windows::fs::FileExt::seek_read(self, buf, offset)
+            std::os::windows::fs::FileExt::seek_read(self, &mut buf[..n], offset)
         }
     }
     fn available(&self) -> u64 {
@@ -197,8 +206,11 @@ impl<S: RangeSource> RangeSource for Offset<S> {
 /// whole of the job, and the engine reads the headers itself.
 ///
 /// Implemented already for a `Vec` or a slice of `Arc<dyn RangeSource>`,
-/// for a slice of open [`Archive`] values - which saves re-reading
-/// headers that are already parsed - and for `&mut F` where `F` is
+/// for a slice of open [`Archive`] values - whose volumes the engine
+/// walks from the headers already parsed, reading none of them again,
+/// wherever the archive's walk can be replayed exactly (no enciphered or
+/// damaged header, and read options that walk it as it was walked; any
+/// other volume is read as a raw one is) - and for `&mut F` where `F` is
 /// `FnMut(u32) -> Result<Option<Arc<dyn RangeSource>>>`. That last one is
 /// on `&mut F` rather than on `F` because a blanket implementation over
 /// `F` would, under the coherence rules, collide with the one for `Vec`.
@@ -208,6 +220,20 @@ pub trait Volumes: Send {
     /// Waiting until it exists is allowed. `Ok(None)` says the set has no
     /// such volume, which is how the engine learns where the set ends.
     fn volume(&mut self, index: u32) -> Result<Option<Arc<dyn RangeSource>>>;
+
+    /// Volume `index` as an [`Archive`] the caller has already opened,
+    /// where this provider holds one: the slice of opened archives does,
+    /// and the engine then walks that volume from the headers it parsed
+    /// instead of reading and parsing them again (section 3.2). `None`,
+    /// the default, has the engine read the volume `volume` hands over.
+    ///
+    /// Asked only after `volume` has handed the same index over; the
+    /// archive must be the one that source was opened from.
+    #[doc(hidden)]
+    fn opened(&self, index: u32) -> Option<&Archive> {
+        let _ = index;
+        None
+    }
 }
 
 impl Volumes for Vec<Arc<dyn RangeSource>> {
@@ -225,6 +251,10 @@ impl Volumes for &[Arc<dyn RangeSource>] {
 impl Volumes for &[Archive] {
     fn volume(&mut self, index: u32) -> Result<Option<Arc<dyn RangeSource>>> {
         Ok(self.get(index as usize).map(|a| a.source().clone()))
+    }
+
+    fn opened(&self, index: u32) -> Option<&Archive> {
+        self.get(index as usize)
     }
 }
 

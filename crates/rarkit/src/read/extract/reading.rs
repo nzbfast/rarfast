@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::*;
+use crate::read::block::Block;
 use crate::source::RangeSource;
 
 /// What [`settle`] needs of the member being opened, beside its header.
@@ -65,9 +66,7 @@ impl PackedRead for OwnRange {
         if want == 0 {
             return Ok(0);
         }
-        let got = self
-            .src
-            .read_at(self.at, &mut into[..want])
+        let got = crate::read::cursor::read_some_at(&*self.src, self.at, &mut into[..want])
             .map_err(|e| Error::new(ErrorKind::Source(e)))?;
         if got == 0 {
             return Err(Error::new(ErrorKind::Truncated).with_offset(self.at));
@@ -568,7 +567,7 @@ mod tests {
     /// derivation, every member right. Returned with how many times over
     /// each member's packed bytes were read, which is the driver's own
     /// figure (a pool's walk and its worker each read a small member).
-    fn plain(through: Through) -> (Vec<Closed>, Vec<f64>, u64) {
+    fn plain(through: Through) -> (Vec<Closed>, Vec<f64>) {
         let read = read(&genuine(), "Secret", through);
         assert_eq!(read.error, None, "{through:?}");
         assert_eq!(read.derivations, 1, "{through:?}");
@@ -577,8 +576,36 @@ mod tests {
             .closed
             .iter()
             .all(|member| member.outcome.checksum_ok == Some(true)));
-        let peak = read.report.unwrap().peak_working_memory;
-        (read.closed, read.times_read, peak)
+        (read.closed, read.times_read)
+    }
+
+    /// The archive's own minimum under a named budget: the least any
+    /// driver can read it in, one member decoding at a time.
+    fn floor(archive: &[u8]) -> u64 {
+        let named = MemoryPolicy::from_limit(64 << 20);
+        let options = ReadOptions::default()
+            .with_password(Some(Password::from(KEYED)))
+            .with_memory(named);
+        let opened = crate::read::Archive::open(
+            Arc::new(archive.to_vec()) as Arc<dyn RangeSource>,
+            &options,
+        )
+        .unwrap();
+        opened.minimum_working_memory(&named)
+    }
+
+    /// The peak working memory of reading `archive` under `password`
+    /// through `through`. A sequential driver's peak is a property of the
+    /// read; a pool's, under the default policy, is also of how its
+    /// workers' members happen to overlap, which a loaded machine moves
+    /// by a whole member from one read to the next. So the pool is read
+    /// under a named budget of the archive's own minimum, where each
+    /// member decodes alone and its peak is again the read's own.
+    fn peak_of(archive: &[u8], password: &str, through: Through) -> u64 {
+        let memory = (through == Through::Pool).then(|| MemoryPolicy::from_limit(floor(archive)));
+        let read = read_with(archive, password, through, memory);
+        assert_eq!(read.error, None, "{through:?}");
+        read.report.unwrap().peak_working_memory
     }
 
     /// `times` is `plain` with member 0's packed bytes read `more` times
@@ -618,15 +645,15 @@ mod tests {
     fn data_keyed_under_the_pair_opens_and_nothing_else_reaches_a_writer() {
         let archive = rekeyed(Astral::Pair);
         for through in DRIVERS {
-            let (members, times, peak) = plain(through);
+            let (members, times) = plain(through);
             let read = read(&archive, KEYED, through);
             assert_eq!(read.error, None, "{through:?}");
             assert_eq!(read.closed, members, "{through:?}");
             assert_eq!(read.derivations, 2, "{through:?}");
             assert_read_more(&read.times_read, &times, 2.0, &format!("{through:?}"));
             assert_eq!(
-                read.report.unwrap().peak_working_memory,
-                peak,
+                peak_of(&archive, KEYED, through),
+                peak_of(&genuine(), "Secret", through),
                 "{through:?}"
             );
         }
@@ -639,15 +666,15 @@ mod tests {
     fn data_keyed_under_the_low_sixteen_bits_opens_at_one_derivation() {
         let archive = rekeyed(Astral::Low16);
         for through in DRIVERS {
-            let (members, times, peak) = plain(through);
+            let (members, times) = plain(through);
             let read = read(&archive, KEYED, through);
             assert_eq!(read.error, None, "{through:?}");
             assert_eq!(read.closed, members, "{through:?}");
             assert_eq!(read.derivations, 1, "{through:?}");
             assert_read_more(&read.times_read, &times, 1.0, &format!("{through:?}"));
             assert_eq!(
-                read.report.unwrap().peak_working_memory,
-                peak,
+                peak_of(&archive, KEYED, through),
+                peak_of(&genuine(), "Secret", through),
                 "{through:?}"
             );
         }
@@ -659,7 +686,7 @@ mod tests {
     #[test]
     fn a_password_with_one_reading_is_never_searched_for() {
         for through in DRIVERS {
-            let (_, times, _) = plain(through);
+            let (_, times) = plain(through);
             let wrong = read(&genuine(), "kez", through);
             assert_eq!(wrong.derivations, 1, "{through:?}");
             assert_read_more(&wrong.times_read, &times, 0.0, &format!("{through:?}"));
@@ -704,18 +731,7 @@ mod tests {
     #[test]
     fn the_search_runs_inside_a_named_budget() {
         let archive = rekeyed(Astral::Pair);
-        let named = MemoryPolicy::from_limit(64 << 20);
-        let floor = {
-            let options = ReadOptions::default()
-                .with_password(Some(Password::from(KEYED)))
-                .with_memory(named);
-            let opened = crate::read::Archive::open(
-                Arc::new(archive.clone()) as Arc<dyn RangeSource>,
-                &options,
-            )
-            .unwrap();
-            opened.minimum_working_memory(&named)
-        };
+        let floor = floor(&archive);
         let budget = MemoryPolicy::from_limit(floor);
         for through in DRIVERS {
             let quiet = read_with(&genuine(), "Secret", through, Some(budget));
@@ -852,5 +868,271 @@ mod tests {
                 .iter()
                 .all(|member| member.outcome.checksum_ok != Some(true)));
         }
+    }
+}
+
+/// The head of a chain decoded somewhere other than the walk's own
+/// decoders, kept so that a member that continues it can have it decoded
+/// there first ([`replay_head`]). Only ever noted in an archive whose
+/// flag says it is not solid: in a solid one every member is read on the
+/// walking thread (spec F 3.6.3 items 1 and 5).
+///
+/// A skipped member's header is not copied out to be kept: the walk's
+/// block slot is traded for `block` once the member is done
+/// ([`keep_head`]), which costs two pointers. A selection that skips every
+/// member of a large archive notes one head a member, and a header copy
+/// and a volume handle taken and dropped a member was 8 to 11 percent of
+/// such a walk.
+///
+/// THE HEAD'S BYTES ARE HELD, not released, while it is noted
+/// (`Walk::hold_at`): `Progress::released` promises that nothing below it
+/// is read again (spec F 3.7.3), and the head is read again exactly when a
+/// later member continues it. Until 11 Nov 2026 the walk released the
+/// head as it passed it and the replay read it all the same, and a source
+/// that drops released bytes made the replay fail, unheard, and the member
+/// after it decode against a fresh window.
+#[derive(Default)]
+pub(crate) struct Away {
+    /// The block of the head, once one is kept.
+    block: Option<Box<Block>>,
+    /// The volume the head was read from; kept while the walk stays in it.
+    src: Option<Arc<dyn RangeSource>>,
+    format: Option<Format>,
+    /// The head's own codec was chosen as a chain's (its solid bit set):
+    /// the replay chooses it the same way, so the head is priced at the
+    /// reach its own decode was (spec F 4.2), not at the whole dictionary.
+    chain: bool,
+    /// `block` holds a head a member that continues it may replay.
+    noted: bool,
+    /// The last compressed member was decoded elsewhere, or not at all,
+    /// and cannot be decoded again here: a member that continues it is
+    /// refused, never decoded against a window that lacks it.
+    lost: bool,
+    /// The member just walked is to be kept as the head when it is done.
+    pub(super) keep: bool,
+}
+
+impl Away {
+    /// No head to replay: the last compressed member was decoded on these
+    /// decoders, or no member can continue the one before.
+    pub(super) fn forget(&mut self) {
+        self.noted = false;
+        self.lost = false;
+        self.keep = false;
+    }
+}
+
+/// Note a compressed member decoded elsewhere, or not at all, as the head
+/// of whatever chain may follow it, and hold its bytes in the volume. A
+/// stored member and a directory neither use nor change a chain (3.6.3
+/// item 3) and change nothing here.
+///
+/// An ENCRYPTED member is noted like any other: its key is fetched when it
+/// is replayed. Until 11 Nov 2026 it was not, and the member continuing
+/// it was decoded against a fresh window, silently where that member
+/// carries no CRC32.
+///
+/// A member SPLIT across volumes cannot be read again from one volume's
+/// range, and is noted lost: a member that continues it is refused.
+pub(super) fn note_away<V: Volumes>(
+    walk: &mut Walk<'_, V>,
+    block: &Block,
+    file: &FileHdr,
+    format: Format,
+    solid_chain: bool,
+    decoders: &mut Decoders,
+) {
+    if file.is_directory || matches!(file.method, crate::types::Method::Stored) {
+        return;
+    }
+    let away = &mut decoders.chain_away;
+    away.forget();
+    if file.split_before || file.split_after {
+        away.lost = true;
+        return;
+    }
+    if !away.src.as_ref().is_some_and(|src| walk.reads_from(src)) {
+        match walk.shared_source() {
+            Some(src) => away.src = Some(src),
+            None => {
+                away.lost = true;
+                return;
+            }
+        }
+    }
+    if !walk.hold_at(block.data.start) {
+        away.lost = true;
+        return;
+    }
+    away.format = Some(format);
+    away.chain = solid_chain;
+    away.keep = true;
+}
+
+/// A member of an archive whose flag says it is not solid has been
+/// reached, after any replay it needed: a compressed member ends whatever
+/// head was held, which no later member can continue now. A stored member
+/// or a directory passes the chain on (3.6.3 item 3), unless its data
+/// crosses into the next volume, which lets the held head go: the head is
+/// decoded now, before the crossing ([`replay_ahead`]).
+pub(super) fn reached<V: Volumes, D: Driver, P: Progress>(
+    run: &mut Run<'_, D>,
+    walk: &mut Walk<'_, V>,
+    gate: &Gate<'_, P>,
+    file: &FileHdr,
+    decoders: &mut Decoders,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    if !file.is_directory && !matches!(file.method, crate::types::Method::Stored) {
+        decoders.chain_away.forget();
+        return walk.unhold(gate);
+    }
+    if file.split_after && walk.holding() {
+        return replay_ahead(run, walk, gate, decoders, cancel);
+    }
+    Ok(())
+}
+
+/// The member at hand is decoded on these decoders: the chain it heads or
+/// continues is theirs, and nothing is held for it.
+pub(super) fn decoded_here<V: Volumes, P: Progress>(
+    walk: &mut Walk<'_, V>,
+    gate: &Gate<'_, P>,
+    decoders: &mut Decoders,
+) -> Result<()> {
+    decoders.chain_away.forget();
+    walk.unhold(gate)
+}
+
+/// The member at hand is refused before it is decoded: the chain it heads
+/// or continues is broken, no later member continues one through it
+/// (3.6.3 item 8), and nothing is held for a head before it.
+pub(super) fn broken_here<V: Volumes, P: Progress>(
+    walk: &mut Walk<'_, V>,
+    gate: &Gate<'_, P>,
+    decoders: &mut Decoders,
+) -> Result<()> {
+    decoders.chain_away.forget();
+    walk.unhold(gate)
+}
+
+/// Keep the block the walk just finished as the chain's head, by trading
+/// the walk's slot for the spare one: the next block is read into the
+/// spare.
+pub(super) fn keep_head(slot: &mut Box<Block>, away: &mut Away) {
+    away.keep = false;
+    away.noted = true;
+    let spare = away.block.get_or_insert_with(|| Box::new(Block::empty()));
+    std::mem::swap(slot, spare);
+}
+
+/// The walk is about to let a held head's volume go (its end record says
+/// another follows, or a stored member crosses into it): decode the head
+/// now, as [`replay_head`] would for the member continuing it. Its bytes
+/// are still held. A head that cannot be decoded is noted lost, so that a
+/// member continuing it is refused; only what ends the operation leaves
+/// here as an error.
+#[cold]
+#[inline(never)]
+pub(super) fn replay_ahead<V: Volumes, D: Driver, P: Progress>(
+    run: &mut Run<'_, D>,
+    walk: &mut Walk<'_, V>,
+    gate: &Gate<'_, P>,
+    decoders: &mut Decoders,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    if decoders.chain_away.noted && replay_head(run, walk, decoders, cancel)?.is_err() {
+        decoders.chain_away.lost = true;
+    }
+    walk.unhold(gate)
+}
+
+/// Decode a chain's head on the walk's own decoders to no output, from
+/// its own byte range, which the walk still holds: the member that
+/// continues it is decoded next, on these decoders. The head's verdict
+/// was given where it was decoded, or not at all where the sink skipped
+/// it (3.6.3 item 5), so nothing about it is reported here; a fault its
+/// CODEC meets is left in the decoder as its own decode would leave it
+/// (3.6.3 item 6).
+///
+/// The outer error ends the operation: the source's, the caller's
+/// cancel, a limit (`extract::ends_operation`). Until 11 Nov 2026 the
+/// replay's result was dropped, and the member after it decoded on
+/// whatever the failed replay had left. The inner error is the continuing
+/// member's refusal: its head was lost, or its key could not be had, so
+/// the window it needs cannot be built.
+#[cold]
+#[inline(never)]
+pub(super) fn replay_head<V: Volumes, D: Driver>(
+    run: &mut Run<'_, D>,
+    walk: &mut Walk<'_, V>,
+    decoders: &mut Decoders,
+    cancel: Option<&AtomicBool>,
+) -> Result<Result<()>> {
+    let broken = || Error::new(ErrorKind::Corrupt(Corruption::Stream));
+    let away = &mut decoders.chain_away;
+    if std::mem::take(&mut away.lost) {
+        away.noted = false;
+        return Ok(Err(broken()));
+    }
+    if !std::mem::take(&mut away.noted) {
+        return Ok(Ok(()));
+    }
+    // The head's volume was let go before this member was reached.
+    if !walk.holding() {
+        return Ok(Err(broken()));
+    }
+    let (Some(block), Some(src), Some(format)) = (&away.block, &away.src, away.format) else {
+        return Ok(Err(broken()));
+    };
+    let chain = away.chain;
+    let Fields::File(file) = &block.fields else {
+        return Ok(Err(broken()));
+    };
+    let (file, data, src) = (file.clone(), block.data.clone(), Arc::clone(src));
+    // Chosen as the head's own decode chose it: a head noted here is in an
+    // archive whose flag is clear, so its reach was its own size's unless
+    // its solid bit made it a chain's. Until 14 Nov 2026 this asked for a
+    // chain's, the whole dictionary, and a head the policy had admitted
+    // was refused as `LimitExceeded` on its replay.
+    let codec = match codec_of(&file, format, chain) {
+        Codec::Missing(_) => return Ok(Err(broken())),
+        Codec::Stored => return Ok(Ok(())),
+        codec => codec,
+    };
+    let decryptor = match member_crypto(run, walk, &file, format, None) {
+        Ok((cipher, _)) => cipher.map(MemberDecryptor::new),
+        Err(e) => return Ok(Err(e)),
+    };
+    let policy = run.policy;
+    let mut member = Member::<std::io::Sink>::of(
+        None,
+        &file,
+        format,
+        None,
+        &mut run.blake,
+        blake_workers(&policy, decoders),
+    );
+    let outcome = decode(
+        OwnRange {
+            src,
+            at: data.start,
+            end: data.end,
+        },
+        &mut member,
+        &mut run.blake,
+        &mut Unheard(cancel),
+        decryptor,
+        codec,
+        decoders,
+        &mut run.scratch,
+        &policy,
+        false,
+        None,
+    );
+    decoders.recharge_scratch(&run.scratch);
+    match outcome {
+        Err(e) if ends_operation(&e) => Err(e),
+        _ => Ok(Ok(())),
     }
 }

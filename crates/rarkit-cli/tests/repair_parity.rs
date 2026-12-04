@@ -718,8 +718,10 @@ fn a_repair_past_the_memory_limit_is_made_in_batches() {
 /// recover`, and nothing is written.
 ///
 /// 14 MB at `-rr40` (eighty rows), sixty-four slices of group 0 damaged:
-/// one slice of 65,536 bytes and a stripe of 130 rows of 8 KiB, 1,130,496
-/// in all, which the 1 MiB that `-mm2m` gives a repair does not hold.
+/// one slice of 65,536 bytes and a stripe of 130 rows of 8 KiB, and the two
+/// groups' tables of 200 registers that the repair holds beside them (3,200
+/// bytes, charged since 1 Dec 2026), 1,133,696 in all, which the 1 MiB that
+/// `-mm2m` gives a repair does not hold.
 /// One process at a time, on the calling thread as above.
 #[test]
 fn a_repair_limit_under_one_slice_and_a_stripe_stops_with_both_figures() {
@@ -740,7 +742,7 @@ fn a_repair_limit_under_one_slice_and_a_stripe_stops_with_both_figures() {
     assert!(!stdout.contains("Corrupt") && !stdout.contains("recovered"));
     assert_eq!(
         stderr,
-        "\nrarfast: a.rar is not repaired: the repair needs 1130496 bytes of working memory \
+        "\nrarfast: a.rar is not repaired: the repair needs 1133696 bytes of working memory \
          and its limit is 1048576. -mm35m or more lets it run.\n"
     );
     assert!(!dir.join("fixed.a.rar").exists());

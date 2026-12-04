@@ -113,6 +113,14 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
     /// wrap it.
     pub(super) fn archive_bound(&self) -> u64 {
         let mut body: u64 = RAR5_SIGNATURE.len() as u64 + (64 << 10);
+        // The comment is in the first volume, before the members, and is
+        // protected with them: its bytes, padded to a cipher block under
+        // header encryption, and an allowance for its block's header.
+        if let Some(comment) = &self.options.comment {
+            body = body
+                .saturating_add(padded_len(comment.len() as u64))
+                .saturating_add(512);
+        }
         for member in &self.members {
             body = body
                 .saturating_add(member.size)

@@ -474,10 +474,13 @@ impl Run<'_> {
                     return self.make_numbered_directory(index, &path, &name, decided, left_with);
                 }
                 let made = mode::create_directory(target, decided);
+                // The one lstat this made, kept for the directory's
+                // identity too ([`KnownDirs::make_as`]).
+                let real = super::target::real_dir_id(target);
                 match made {
-                    Ok(made) if links::is_real_dir(target) => {
+                    Ok(made) if real.is_some() => {
                         left_with = left_with.or(made);
-                        self.dirs.make(target.to_path_buf());
+                        self.dirs.make_as(target.to_path_buf(), real.flatten());
                         self.creating(&shown);
                     }
                     // Not made: a file in its place, or in the place of a
@@ -700,10 +703,12 @@ impl Run<'_> {
         decided: DirMode,
         left_with: Option<u32>,
     ) -> Disposition<Box<dyn Write + Send>> {
-        match mode::create_directory(path, decided) {
-            Ok(made) if links::is_real_dir(path) => {
+        let made = mode::create_directory(path, decided);
+        let real = super::target::real_dir_id(path);
+        match made {
+            Ok(made) if real.is_some() => {
                 let left_with = left_with.or(made);
-                self.dirs.make(path.to_path_buf());
+                self.dirs.make_as(path.to_path_buf(), real.flatten());
                 self.creating(name);
                 let mtime = self.mtime_to_set(&self.plan[index].member);
                 if left_with.is_some() || mtime.is_some() {

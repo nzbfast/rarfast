@@ -1063,6 +1063,44 @@ fn a_solid_run_keeps_two_hint_slots_at_level_4s_tree_and_nothing_else_moves() {
         "a run whose first member reads near is the chains at 72 links"
     );
     assert!(near_run != started(shipped5(five), &near_first));
+    // A WEIGHED run (`Engine::start_run`, SPEC-H3 8.1): started by the
+    // class its weighing gave, whatever its first member reads. The tree
+    // is byte for byte the one-slot tree the first-member rule wrote, the
+    // chains the chains at 72 links; the tree option's run weighs nothing
+    // and is as it was.
+    let weighed = |options: rar5::EncodeOptions, tree: bool, first: &[u8]| {
+        let mut encoder = rar5::Rar5Encoder::new(options);
+        encoder.start_run(tree);
+        let mut packed = Vec::new();
+        for member in [first, &members[1][..], &members[2][..]] {
+            encoder.stage(member, true);
+            packed.extend(encoder.flush().iter().cloned());
+        }
+        packed
+    };
+    let level5 = shipped5(Plan::for_level(5));
+    assert!(weighed(level5, true, &far_first) == far_run);
+    assert!(weighed(level5, true, &near_first) == started(spelled("lazy:tree:16:0"), &near_first));
+    let far_chains = weighed(level5, false, &far_first);
+    assert!(
+        far_chains == started(spelled("lazy:chain:72:256"), &far_first),
+        "a weighed run that takes the chains is the chains at 72 links"
+    );
+    assert!(far_chains != far_run);
+    assert!(weighed(level5, false, &near_first) == near_run);
+    for tree in [false, true] {
+        assert!(weighed(shipped5(five), tree, &far_first) == far_run);
+    }
+    assert!(Plan::for_level(5).solid_run(5).weighs_run());
+    assert!(!five.solid_run(5).weighs_run());
+    assert!(
+        !Plan::for_level(5).weighs_run(),
+        "a non-solid plan weighs nothing"
+    );
+    for level in [1u8, 2, 3, 4] {
+        let solid = Plan::for_level(level).solid_run(level);
+        assert!(!solid.weighs_run(), "level {level} weighs nothing");
+    }
 }
 
 #[test]

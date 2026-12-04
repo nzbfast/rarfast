@@ -85,7 +85,7 @@ impl Rar3Stream {
     /// already checked against the policy.
     pub(crate) fn new(dictionary: u32, policy: &MemoryPolicy) -> Result<Rar3Stream> {
         Ok(Rar3Stream {
-            window: Window::new(dictionary),
+            window: Window::try_new(dictionary)?,
             lz: Rar3Lz::new(),
             ppm: PpmDecoder::new(),
             filters: FilterState::new(policy)?,
@@ -121,9 +121,12 @@ impl Rar3Stream {
     /// when the dictionary size differs (API 5.2: a decoder is re-used
     /// across members and a dictionary never shrinks and regrows within
     /// one operation).
-    pub(crate) fn begin_stream(&mut self, dictionary: u32) {
+    pub(crate) fn begin_stream(&mut self, dictionary: u32) -> Result<()> {
         if self.window.capacity() != dictionary {
-            self.window = Window::new(dictionary);
+            // The old window goes first, so the two are never held
+            // together.
+            self.window = Window::try_new(1)?;
+            self.window = Window::try_new(dictionary)?;
         } else {
             self.window.reset();
         }
@@ -135,6 +138,7 @@ impl Rar3Stream {
         self.staged = 0;
         self.records = 0;
         self.span_left_member = false;
+        Ok(())
     }
 
     /// Filter records this stream has framed and handed to spec J.
@@ -155,6 +159,12 @@ impl Rar3Stream {
     #[cfg(test)]
     pub(crate) fn force_guess(&mut self, forced: Option<u8>) {
         self.lz.force_guess(forced);
+    }
+
+    /// Unit tests only: see [`Rar3Lz::force_parent_shapes`].
+    #[cfg(test)]
+    pub(crate) fn force_parent_shapes(&mut self, forced: bool) {
+        self.lz.force_parent_shapes(forced);
     }
 
     /// Main symbols this stream has decoded (SPEC-H1 7.5).
@@ -202,15 +212,7 @@ impl Rar3Stream {
         // end, which may lie past its declared size.
         let spans = self.filters.end_member(self.window.produced());
         self.span_left_member |= spans.is_err();
-        // A failure of the decode itself is named first; the span's is the
-        // member's verdict either way.
-        decoded?;
-        match self.span_left_member {
-            true => Err(Error::new(ErrorKind::Corrupt(
-                crate::Corruption::FilterRecord,
-            ))),
-            false => Ok(()),
-        }
+        member_verdict(decoded, self.span_left_member)
     }
 
     /// Whether the member last decoded failed by a filter span of its own:
@@ -270,6 +272,10 @@ impl Rar3Stream {
                                 // member after it begins with a block
                                 // header (spec I 3.3, E4).
                                 self.state = State::HeaderExpected;
+                                // The short end is named AFTER the bytes
+                                // produced before it have been delivered
+                                // (spec I 3.3): they wait in the window.
+                                self.deliver(self.window.produced().min(end), out)?;
                             }
                             return Err(error);
                         }
@@ -707,6 +713,27 @@ fn ended_short(error: &Error) -> bool {
     )
 }
 
+/// What one member's decode comes to, from what the decode itself
+/// answered and whether a filter span of the member's own was left
+/// undelivered (spec J 3.8).
+fn member_verdict(decoded: Result<()>, span_left_member: bool) -> Result<()> {
+    // A failure of the decode itself is named first; the span's is the
+    // member's verdict either way. A short end by a valid mark is not a
+    // failure when the member's checksum vouches for it (spec F 4.2), so
+    // it is named only when no span was left open.
+    match decoded {
+        Err(error) if !ended_short(&error) => return Err(error),
+        Err(error) if !span_left_member => return Err(error),
+        _ => {}
+    }
+    match span_left_member {
+        true => Err(Error::new(ErrorKind::Corrupt(
+            crate::Corruption::FilterRecord,
+        ))),
+        false => Ok(()),
+    }
+}
+
 /// Whether `error` says the member's packed data ended.
 fn ran_out(error: &Error) -> bool {
     matches!(error.kind(), ErrorKind::Truncated)
@@ -829,5 +856,87 @@ mod tests {
             assert_eq!(got.len(), want.len(), "span {span}, copy {last}");
             assert!(got == want, "span {span}, copy {last}: different bytes");
         }
+    }
+
+    /// A text model member that ends short by escape code 2 while a
+    /// filter span it began is still open: the short end is judged by the
+    /// member's checksum (spec F 4.2 rule 1), so it must not stand in for
+    /// the span's failure, which is the member's own verdict whatever its
+    /// checksum says (spec J 3.8). Bug sweep item 4.1, its third part.
+    #[test]
+    fn an_open_span_is_named_before_a_short_end() {
+        let short = || Err(crate::ppmd::fault(crate::PpmFault::EndedShort));
+        let record = |e: Error| {
+            matches!(
+                e.kind(),
+                ErrorKind::Corrupt(crate::Corruption::FilterRecord)
+            )
+        };
+        assert!(record(member_verdict(short(), true).unwrap_err()));
+        // The short end alone is still named as it is.
+        assert!(ended_short(&member_verdict(short(), false).unwrap_err()));
+        // A failure of the decode itself is named first, as before.
+        let truncated = Err(Error::new(ErrorKind::Truncated));
+        let got = member_verdict(truncated, true).unwrap_err();
+        assert!(matches!(got.kind(), ErrorKind::Truncated));
+        assert!(record(member_verdict(Ok(()), true).unwrap_err()));
+        assert!(member_verdict(Ok(()), false).is_ok());
+    }
+
+    /// Spec I 4.2 judges a WHOLE header only (SPEC-API 8.4.1 item 8 (c)
+    /// step 1): the packed data of `r07_mem255.rar` opens with a START
+    /// header at 256 MiB whose escape and range bytes follow its memory
+    /// byte. Cut to its first 2, 3 and 6 bytes, under a 200 MiB limit, it
+    /// is `Truncated` each time, though the memory byte is there; whole,
+    /// it is `LimitExceeded { TextModel }`. It reads the repository's
+    /// `specs/`, which the published crate does not carry.
+    #[cfg(feature = "repo-tests")]
+    #[test]
+    fn a_cut_start_header_is_truncated_before_the_budget_judges_it() {
+        let archive = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../specs/vectors-I/evidence-06oct/r07_mem255.rar"
+        ))
+        .expect("r07_mem255.rar");
+        // The file header follows the 7-byte signature and the 13-byte
+        // main header (spec F): its size at +5, packed size at +7,
+        // unpacked size at +11.
+        let at = 7 + 13;
+        assert_eq!(archive[at + 2], 0x74, "a file header");
+        let le16 = |i: usize| usize::from(u16::from_le_bytes([archive[i], archive[i + 1]]));
+        let le32 = |i: usize| u32::from_le_bytes(archive[i..i + 4].try_into().expect("four"));
+        let data = at + le16(at + 5);
+        let packed = &archive[data..data + le32(at + 7) as usize];
+        let unpacked = u64::from(le32(at + 11));
+        let policy = MemoryPolicy::from_limit(200 << 20);
+        let read = |bytes: &[u8]| {
+            let mut stream = Rar3Stream::new(4 << 20, &policy).expect("a stream");
+            stream.member(
+                &mut Bits::new(bytes),
+                &MemberSpan {
+                    packed: 0..bytes.len(),
+                    unpacked,
+                },
+                &mut Kept::default(),
+            )
+        };
+        for cut in [2, 3, 6] {
+            let error = read(&packed[..cut]).expect_err("cut");
+            assert!(
+                matches!(error.kind(), ErrorKind::Truncated),
+                "cut to {cut}: {error:?}"
+            );
+        }
+        let error = read(packed).expect_err("over the limit");
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::LimitExceeded {
+                    resource: crate::Resource::TextModel,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
     }
 }

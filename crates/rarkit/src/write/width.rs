@@ -57,6 +57,28 @@ thread_local! {
     /// Whether this thread is inside [`on_pool`] or [`scope_here`] now, so
     /// that a nested call counts the pool once (the census, `cfg(test)`).
     static LENT: Cell<bool> = const { Cell::new(false) };
+    /// A test's host that will not build a pool wider than this: the
+    /// stand-in for one out of threads ([`build`]).
+    #[cfg(test)]
+    static BUILDS_UP_TO: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// A pool of `width` threads, or `None` where the host would not start
+/// them.
+#[cfg(feature = "parallel")]
+fn build(width: usize) -> Option<rayon::ThreadPool> {
+    #[cfg(test)]
+    if BUILDS_UP_TO
+        .with(Cell::get)
+        .is_some_and(|most| width > most)
+    {
+        return None;
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(width)
+        .thread_name(|index| format!("rarkit-write-{index}"))
+        .build()
+        .ok()
 }
 
 /// Narrowed pools already built, one per width. A pool's idle threads are
@@ -115,21 +137,29 @@ fn narrow() -> Option<Arc<rayon::ThreadPool>> {
     if rayon::current_num_threads() <= want {
         return None;
     }
+    // A host that will not start `want` threads gets the widest pool it
+    // will start below that, down to one: never the caller's wider pool,
+    // which is where a `None` here would send the work (SPEC-API 7.2: at
+    // most N helpers, a ceiling and never a demand). Only where not even
+    // one thread starts does the work stay with the caller's pool.
     let pool = {
         let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-        match pools.iter().find(|pool| pool.current_num_threads() == want) {
-            Some(pool) => Arc::clone(pool),
-            None => {
-                let built = rayon::ThreadPoolBuilder::new()
-                    .num_threads(want)
-                    .thread_name(|index| format!("rarkit-write-{index}"))
-                    .build()
-                    .ok()
-                    .map(Arc::new)?;
+        let mut found = None;
+        for width in (1..=want).rev() {
+            if let Some(pool) = pools
+                .iter()
+                .find(|pool| pool.current_num_threads() == width)
+            {
+                found = Some(Arc::clone(pool));
+                break;
+            }
+            if let Some(built) = build(width).map(Arc::new) {
                 pools.push(Arc::clone(&built));
-                built
+                found = Some(built);
+                break;
             }
         }
+        found?
     };
     NARROW.with(|narrow| *narrow.borrow_mut() = Some(Arc::clone(&pool)));
     Some(pool)
@@ -255,5 +285,30 @@ pub(super) fn lent() -> bool {
     #[cfg(not(feature = "parallel"))]
     {
         false
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod tests {
+    use super::*;
+
+    /// Item 5.10 of the review of 11 Nov 2026. SPEC-API 7.2: at most N
+    /// helpers alive at once. A host that will not build the pool N wide
+    /// leaves the write on a NARROWER pool, never on the caller's wider
+    /// one. Builds wider than 1 are refused here, at `workers = 2`, on a
+    /// process whose global pool is wider than 2 (a box of 2 cores or
+    /// fewer says nothing and passes).
+    #[test]
+    fn a_pool_the_host_will_not_build_leaves_the_write_narrower() {
+        if rayon::current_num_threads() <= 2 {
+            return;
+        }
+        BUILDS_UP_TO.with(|most| most.set(Some(1)));
+        let width = {
+            let _write = enter(Some(2));
+            on_pool(rayon::current_num_threads)
+        };
+        BUILDS_UP_TO.with(|most| most.set(None));
+        assert!(width <= 2, "the write ran on a pool {width} wide");
     }
 }

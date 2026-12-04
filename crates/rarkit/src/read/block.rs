@@ -314,12 +314,15 @@ pub(crate) struct FileHdr {
     /// type 5, or the RAR 4 family's link mode (spec F 3.2.6.2, 3.3.12).
     pub redirect: Option<Redirect>,
     /// Whether the member is an older version of a file (spec F 3.2.6.4,
-    /// 3.3.6): 0 for a file that is not one, RAR 5's version number (1 or
-    /// more, from its extra record of type 4), or [`VERSION_IN_NAME`] for
-    /// the older container's file flag 0x0800. One word, because this
-    /// header travels per member and its size is gated
-    /// (`read::extract::tests::no_member_header_travels_by_value`);
-    /// [`FileHdr::file_version`] reads it.
+    /// 3.3.6): 0 for a file that is not one, or RAR 5's version number (1
+    /// to 2^32 - 1, from its extra record of type 4). The older
+    /// container's file flag 0x0800 is a bit of its own
+    /// ([`FileHdr::version_in_name`]) and not a reserved number, because
+    /// every number from 1 to 2^32 - 1 is one a version record can carry
+    /// (spec F 3.2.6.4 V8 and V9). One word and a bit, and not an `Option`
+    /// of the enum, which grew this header past its gate
+    /// (`read::extract::tests::no_member_header_travels_by_value`).
+    /// [`FileHdr::file_version`] reads them.
     pub version: u32,
 }
 
@@ -329,9 +332,12 @@ pub(crate) struct FileHdr {
 /// mark rides a bit the field never uses and costs the header no byte.
 const UNSOUND: u16 = 0x8000;
 
-/// [`FileHdr::version`] for a member the older container flags as a
-/// version without stating a number.
-pub(crate) const VERSION_IN_NAME: u32 = u32::MAX;
+/// The bit of [`FileHdr::dict_bits`] that marks a member the older
+/// container flags as a version (file flag 0x0800, spec F 3.3.6), whose
+/// number, if it has one, is in its stored name. A bit for the same reason
+/// [`UNSOUND`] is one: the field's own values are below 32 and the
+/// header's size is gated.
+pub(crate) const VERSION_IN_NAME: u16 = 0x4000;
 
 /// The largest RAR 4 family link target the engine reads (spec F 3.3.12).
 pub(crate) const RAR4_LINK_MAX: u64 = 64 * 1024;
@@ -380,6 +386,21 @@ impl FileHdr {
     /// its own data checksum: with none, it fails (spec F 4.6 rule 4).
     pub(crate) fn unsound(&self) -> bool {
         self.dict_bits & UNSOUND != 0
+    }
+
+    /// Whether the older container flags this member as a version
+    /// ([`VERSION_IN_NAME`]).
+    pub(crate) fn version_in_name(&self) -> bool {
+        self.dict_bits & VERSION_IN_NAME != 0
+    }
+
+    /// Mark the member as a version whose number is in its name.
+    pub(crate) fn mark_version_in_name(&mut self, versioned: bool) {
+        if versioned {
+            self.dict_bits |= VERSION_IN_NAME;
+        } else {
+            self.dict_bits &= !VERSION_IN_NAME;
+        }
     }
 
     /// Mark the header unsound. The walk does it after the parse, where
@@ -436,11 +457,10 @@ impl FileHdr {
 
     /// Which older version of a file this member is, if it is one.
     pub(crate) fn file_version(&self) -> Option<crate::read::FileVersion> {
-        match self.version {
-            0 => None,
-            VERSION_IN_NAME => Some(crate::read::FileVersion::InName),
-            number => Some(crate::read::FileVersion::Numbered(number)),
+        if self.version_in_name() {
+            return Some(crate::read::FileVersion::InName);
         }
+        (self.version != 0).then_some(crate::read::FileVersion::Numbered(self.version))
     }
 }
 

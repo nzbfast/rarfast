@@ -36,6 +36,21 @@ impl Window {
         }
     }
 
+    /// Where the ring lives, so a test can see it was not allocated anew.
+    #[cfg(test)]
+    pub(crate) fn ring_at(&self) -> *const u8 {
+        self.ring.as_ptr()
+    }
+
+    /// Start a new stream in the same ring: nothing produced, nothing held.
+    /// The old bytes need no clearing, since a copy never reaches past
+    /// what the stream has produced.
+    pub(crate) fn reset(&mut self) {
+        self.write = 0;
+        self.produced = 0;
+        self.drained = 0;
+    }
+
     /// The size this window was allocated at.
     pub(crate) fn capacity(&self) -> usize {
         self.ring.len()

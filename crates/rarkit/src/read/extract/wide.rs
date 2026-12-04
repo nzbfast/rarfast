@@ -127,7 +127,7 @@ pub(super) fn across_takes<R: PackedRead, W>(
         && (!matches!(member.out, Some(Out::Write(_))) || member.wide_write)
         && member
             .unpacked_size
-            .is_none_or(|n| member.written + len <= n)
+            .is_none_or(|n| len <= n.saturating_sub(member.written))
 }
 
 /// A run of the member's fragments under the wide read's floor, read and

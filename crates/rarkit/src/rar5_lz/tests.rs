@@ -93,20 +93,31 @@ mod decode_ahead;
 mod failing_symbol_past_end;
 #[path = "unit_tests/far_distance.rs"]
 mod far_distance;
+#[path = "unit_tests/filter_span_bound.rs"]
+mod filter_span_bound;
 #[path = "unit_tests/hand_vectors.rs"]
 mod hand_vectors;
 #[path = "unit_tests/literal_batch.rs"]
 mod literal_batch;
 #[path = "unit_tests/member_end.rs"]
 mod member_end;
+#[cfg(feature = "parallel")]
+#[path = "unit_tests/offload_width.rs"]
+mod offload_width;
+#[path = "unit_tests/resolved_reach.rs"]
+mod resolved_reach;
 #[path = "unit_tests/short_member_kinds.rs"]
 mod short_member_kinds;
 #[path = "unit_tests/short_source.rs"]
 mod short_source;
 #[path = "unit_tests/span_past_declared.rs"]
 mod span_past_declared;
+#[path = "unit_tests/symbol_budget.rs"]
+mod symbol_budget;
 #[path = "unit_tests/symbol_pass.rs"]
 mod symbol_pass;
+#[path = "unit_tests/tables_past_end_arms.rs"]
+mod tables_past_end_arms;
 #[path = "unit_tests/unknown_filter_type.rs"]
 mod unknown_filter_type;
 #[path = "unit_tests/width.rs"]

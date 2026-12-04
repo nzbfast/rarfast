@@ -321,11 +321,18 @@ fn the_region_cold_call_writes_what_push_after_writes() {
         tape::push_after(&mut pushed, true, run, op);
         let mut region = vec![TapeOp::lits(3)];
         let mut end = region.len();
-        let (cursor, left) = tape::make_room(&mut region, 1, &mut end, run);
+        // SAFETY: the list's length is 1, so `written` 1 takes in no slot.
+        #[allow(unsafe_code)]
+        let (cursor, left) = unsafe { tape::make_room(&mut region, 1, &mut end, run) };
         assert!(cursor.len() >= 2, "run {run}: room for a control symbol");
         let rest = tape::put_op(cursor, true, left, op).len();
         let written = end - rest;
-        region.truncate(written);
+        // SAFETY: `put_op` wrote the one slot the cursor moved past, which
+        // is every slot from the list's length to `written`.
+        #[allow(unsafe_code)]
+        unsafe {
+            tape::close_room(&mut region, written);
+        }
         assert_eq!(seen(&region), seen(&pushed), "run {run}");
     }
 }

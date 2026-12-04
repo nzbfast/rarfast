@@ -152,10 +152,7 @@ fn version_line() -> String {
 /// Picks the dialect and runs it.
 fn dispatch(argv0: &str, argv: &[OsString]) -> Exit {
     let dialect = dialect::from_argv0(argv0);
-    let first = argv
-        .first()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let first = command_word(argv);
 
     match dialect {
         Dialect::Rar => dialect::rar::run(argv),
@@ -168,13 +165,34 @@ fn dispatch(argv0: &str, argv: &[OsString]) -> Exit {
             // `rar` has. Under our own name we accept the UNION of the
             // two inventories, because both conformance legs probe this
             // binary by the path they were given.
-            if !first.starts_with('-') && is_creator_command(&first) {
+            if is_creator_command(&first) {
                 dialect::rar::run(argv)
             } else {
                 dialect::rar::run_shared_command(argv)
             }
         }
     }
+}
+
+/// The command word, as both dialects' parsers find it: the first
+/// argument that is no switch, where the first `--` ends the switches and
+/// is itself no name (so `-- -- l` has the command word `--`). Switches
+/// may come before it: rar 7.23 runs `rar -y a arc.rar f.txt`, `rar -idq
+/// a ...` and `rar -- a ...` as `a` (measured 11 Nov 2026). Until then
+/// only the first argument was looked at, and a creator command behind a
+/// switch went to the reading dialect, which printed its usage, exit 7.
+pub(crate) fn command_word(argv: &[OsString]) -> String {
+    let mut switches_ended = false;
+    for arg in argv {
+        let text = arg.to_string_lossy();
+        if switches_ended || !text.starts_with('-') {
+            return text.into_owned();
+        }
+        if text == "--" {
+            switches_ended = true;
+        }
+    }
+    String::new()
 }
 
 #[cfg(test)]

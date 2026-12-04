@@ -76,6 +76,12 @@ pub(crate) struct Found {
     /// not open, in the reference's own wording, ready for stderr. They
     /// are not in `files` ([`owner_cannot_read`]).
     pub(crate) unopened: Vec<String>,
+    /// The entries met in the walk of a directory whose stat failed, a
+    /// dangling symbolic link above all, in the reference's own wording,
+    /// ready for stderr (SPEC-CLI 15.4 S1). They are not in `files`, and
+    /// unlike a mask that named nothing ([`Found::missing`], exit 10) the
+    /// run goes on and exits 6.
+    pub(crate) dangling: Vec<String>,
     /// How many paths the masks MATCHED, before any filter dropped one.
     ///
     /// Counted apart from `files` because the two questions are
@@ -234,6 +240,7 @@ pub(crate) fn collect(masks: &[String], opts: &Options) -> Found {
         missing: Vec::new(),
         unread: Vec::new(),
         unopened: Vec::new(),
+        dangling: Vec::new(),
         matched: 0,
         base: String::new(),
         cwd: match opts.path_mode {
@@ -338,7 +345,12 @@ fn sort_for_solid(files: &mut [Chosen]) {
 /// `.` and `./` store `b.txt`). Without `-r` it takes only the files
 /// directly inside (`rar a arc.rar sub/` stores `sub/b.txt` and neither
 /// `sub/deep` nor anything in it).
+///
+/// A Windows mask is read with its `\` as `/` ([`separators`]): until 1
+/// Dec 2026 `C:\t\corpus\` was not seen as a contents mask there.
 fn names_contents(mask: &str) -> bool {
+    let mask = separators(mask);
+    let mask = mask.as_str();
     mask == "."
         || mask == ".."
         || mask.ends_with('/')
@@ -349,7 +361,17 @@ fn names_contents(mask: &str) -> bool {
 /// The prefix `-ep1` strips: the mask's directory part, which for a
 /// contents mask is the whole mask (`-ep1 sub/` stores `b.txt`, `-ep1
 /// sub/deep` stores `deep/c.txt`).
+///
+/// The mask is read with the archive's separator first, as the walked
+/// paths it is cut from are ([`display`]). Until 1 Dec 2026 it was read
+/// as typed, so on Windows a mask written with `\` had no directory part
+/// at all and `-ep1` cut nothing: `-ep1 C:\t\corpus\*` stored
+/// `t/corpus/bin/a.dll` (the drive gone by [`inside`], every folder kept)
+/// where `Rar.exe` 7.23 stores `bin/a.dll`, and `-ep1 C:\t\corpus` stored
+/// `t/corpus/...` where it stores `corpus/...`.
 fn base_of(mask: &str) -> String {
+    let mask = separators(mask);
+    let mask = mask.as_str();
     let dir = if names_contents(mask) {
         let mut whole = mask.to_owned();
         if !whole.ends_with('/') {
@@ -393,7 +415,7 @@ fn walk_mask(mask: &str, opts: &Options, found: &mut Found) {
                     // entry of its own to store.
                     found.matched += 1;
                 } else {
-                    push(&path, true, Ok(meta), opts, found);
+                    push(&path, true, Ok(meta), false, opts, found);
                 }
                 return;
             }
@@ -402,7 +424,7 @@ fn walk_mask(mask: &str, opts: &Options, found: &mut Found) {
             // arc a.txt` stores `a.txt`, `s/a.txt` and `s/d/a.txt`.
             Ok(_) if opts.recurse == Recurse::On => {}
             Ok(meta) => {
-                push(&path, false, Ok(meta), opts, found);
+                push(&path, false, Ok(meta), false, opts, found);
                 return;
             }
             // Not there under the name as spelled. With `-r` it may still
@@ -569,7 +591,7 @@ fn match_under(
             if is_dir {
                 walk_below(&entry, &meta, opts, found, within);
             }
-            push(&entry, is_dir, meta, opts, found);
+            push(&entry, is_dir, meta, false, opts, found);
             continue;
         }
         if !(deep && is_dir) {
@@ -584,7 +606,7 @@ fn match_under(
             }
         }
         if matched {
-            push(&entry, true, meta, opts, found);
+            push(&entry, true, meta, false, opts, found);
         }
     }
 }
@@ -601,7 +623,7 @@ fn walk_directory(root: &Path, opts: &Options, found: &mut Found, within: &mut W
         if is_dir {
             walk_below(&entry, &meta, opts, found, within);
         }
-        push(&entry, is_dir, meta, opts, found);
+        push(&entry, is_dir, meta, true, opts, found);
     }
 }
 
@@ -614,7 +636,7 @@ fn walk_files_only(root: &Path, opts: &Options, found: &mut Found) {
     }
     for (entry, meta) in entries {
         if !is_dir(&meta) {
-            push(&entry, false, meta, opts, found);
+            push(&entry, false, meta, true, opts, found);
         }
     }
 }
@@ -718,11 +740,13 @@ fn stat(path: &Path) -> std::io::Result<std::fs::Metadata> {
 }
 
 /// Records one chosen path, unless a filter on the command line drops it,
-/// from the stat the walk took of it.
+/// from the stat the walk took of it. `walked` says the path was met in
+/// the walk of a directory, rather than named or matched by a mask.
 fn push(
     path: &Path,
     is_dir: bool,
     meta: std::io::Result<std::fs::Metadata>,
+    walked: bool,
     opts: &Options,
     found: &mut Found,
 ) {
@@ -734,13 +758,31 @@ fn push(
     let meta = match meta {
         Ok(meta) => meta,
         Err(err) => {
-            found.missing.push(format!(
+            let text = format!(
                 "Cannot open {shown}\n{}",
                 crate::dialect::unrar::io_reason(&err)
-            ));
+            );
+            // A dangling link met in a walked directory: the rest of the
+            // tree is archived and the run exits 6 (SPEC-CLI 15.4 S1).
+            // Named as the mask it is a mask that named nothing, exit 10
+            // (S2). Until 9 Nov 2026 the first was the second.
+            if walked {
+                found.dangling.push(text);
+            } else {
+                found.missing.push(text);
+            }
             return;
         }
     };
+    // A FIFO, a socket or a device node is never stored, never opened and
+    // never deleted, and nothing is said of it, met in a walk or named
+    // (SPEC-CLI 15.4 S4, S5; a device node as a FIFO until measured). It
+    // was matched, so a mask naming it alone is `WARNING: No files` and
+    // not `Cannot open`. Until 9 Nov 2026 each was stored as an EMPTY
+    // file, reported OK, and then deleted by `-df` and `m`.
+    if !is_dir && !meta.is_file() {
+        return;
+    }
     let size = if is_dir { 0 } else { meta.len() };
     if let Some(limit) = opts.size_more {
         // `-sm<size>`: only files LARGER than the limit. A directory
@@ -804,11 +846,29 @@ fn stored_name(path: &Path, is_dir: bool, opts: &Options, found: &Found) -> Opti
             }
             return path.file_name().map(|n| n.to_string_lossy().into_owned());
         }
-        // `-ep2` and `-ep3`: the current directory joined to the path AS
-        // TYPED, `./` and all (measured: `./full.mkv` from `/w/src` stores
+        // `-ep2` and `-ep3` on Windows: the path made whole as the system
+        // makes it, `.` and `..` resolved and the drive's own current
+        // directory used for `C:inf` and `\Users\...`, then the strip of
+        // [`inside`]; `-ep3` keeps the prefix in the stored spelling of
+        // [`drive_kept`]. Measured against `Rar.exe` 7.23 on Windows 11,
+        // 1 Dec 2026: `-ep2 bin\..\inf` from `C:\w\corpus` stores
+        // `w/corpus/inf`, `-ep3` the same stores `C_/w/corpus/inf`, and a
+        // `.\` or `..` anywhere in the path is resolved under both.
+        //
+        // `-ep2` and `-ep3` elsewhere: the current directory joined to the
+        // path AS TYPED, `./` and all (measured: `./full.mkv` from `/w/src` stores
         // `w/src/./full.mkv`), then the same strip, so the leading `/`
         // goes and a `../` climbs away with everything before it. The two
         // are one on a unix host, measured.
+        PathMode::FullPath | PathMode::FullPathWithDrive if cfg!(windows) => {
+            let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            let full = separators(&full.to_string_lossy());
+            if opts.path_mode == PathMode::FullPathWithDrive {
+                inside(&drive_kept(&full))
+            } else {
+                inside(&full)
+            }
+        }
         PathMode::FullPath | PathMode::FullPathWithDrive => {
             let typed = separators(&path.to_string_lossy());
             match &found.cwd {
@@ -829,10 +889,10 @@ fn stored_name(path: &Path, is_dir: bool, opts: &Options, found: &Found) -> Opti
 /// `src/d/../full.mkv` stores `full.mkv` (the rest of the path is NOT
 /// resolved), and a `./` or `//` inside a name stays as typed.
 ///
-/// On Windows a drive letter goes first, [`past_drive`].
+/// On Windows the path's prefix goes first, [`past_prefix`].
 fn inside(name: &str) -> String {
     let name = if cfg!(windows) {
-        past_drive(name)
+        past_prefix(name)
     } else {
         name
     };
@@ -848,18 +908,78 @@ fn inside(name: &str) -> String {
     display_text(rest.trim_start_matches('/'))
 }
 
-/// A name without the drive letter it was typed with: `C:/data/f.txt` is
-/// `/data/f.txt` and `C:dir/f.txt` is `dir/f.txt`.
+/// A name without the Windows prefix it was typed with, the name
+/// written with `/`: a drive (`C:/data/f.txt` is `/data/f.txt`, `C:dir/f.txt`
+/// is `dir/f.txt`), a share (`//srv/share/d/f.txt` is `/d/f.txt`), a
+/// verbatim drive (`//?/C:/d/f.txt` is `/d/f.txt`) or a verbatim share,
+/// which keeps its server and share (`//?/UNC/srv/share/d` is
+/// `srv/share/d`). Measured against `Rar.exe` 7.23 on Windows 11, 1 Dec
+/// 2026, with no `-ep` switch and with `-ep2`: `C:\w\corpus`,
+/// `\\localhost\C$\w\corpus` and `\\?\C:\w\corpus` all store
+/// `w/corpus/...`, and `\\?\UNC\localhost\C$\w\corpus` stores
+/// `localhost/C$/w/corpus/...`. A device path (`//./`) is cut as a
+/// verbatim one; it was not measured.
 ///
 /// Until 4 Oct 2026 a source typed with its drive kept it, and the
 /// archive held a member named `C:/data/f.txt`: a name an extractor that
-/// honours it writes outside the directory it was told to fill. Only a
-/// Windows build calls this ([`inside`]): elsewhere `C:` at the front of
-/// a name is two characters of a file's name like any others.
-fn past_drive(name: &str) -> &str {
-    match name.as_bytes() {
-        [letter, b':', ..] if letter.is_ascii_alphabetic() => &name[2..],
-        _ => name,
+/// honours it writes outside the directory it was told to fill. Until 1
+/// Dec 2026 only the drive was cut, so a verbatim drive stored `?/C:/w`,
+/// a name holding a drive, and a share stored its server and share. Only a Windows build calls this ([`inside`]):
+/// elsewhere these are characters of a file's name like any others.
+fn past_prefix(name: &str) -> &str {
+    &name[prefix_len(name)..]
+}
+
+/// The length of [`past_prefix`]'s prefix.
+fn prefix_len(name: &str) -> usize {
+    let bytes = name.as_bytes();
+    let disk = |at: usize| {
+        bytes.len() > at + 1 && bytes[at].is_ascii_alphabetic() && bytes[at + 1] == b':'
+    };
+    if let Some(rest) = name
+        .strip_prefix("//?/")
+        .or_else(|| name.strip_prefix("//./"))
+    {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC/") {
+            return 8;
+        }
+        return if disk(4) { 6 } else { 4 };
+    }
+    if bytes.len() > 2 && bytes.starts_with(b"//") && bytes[2] != b'/' {
+        // `//server/share`: through the share's last character.
+        let server_end = name[2..].find('/').map_or(name.len(), |at| at + 2);
+        if server_end == name.len() {
+            return name.len();
+        }
+        return name[server_end + 1..]
+            .find('/')
+            .map_or(name.len(), |at| at + server_end + 1);
+    }
+    if disk(0) {
+        2
+    } else {
+        0
+    }
+}
+
+/// `-ep3`'s spelling of a whole path's prefix on Windows: a leading `//`
+/// is stored `__`, and the `:` of a drive at the very front is stored
+/// `_`; the rest of the prefix is kept as it is. Measured against
+/// `Rar.exe` 7.23 on Windows 11, 1 Dec 2026, by the names its archives
+/// hold (its own `lb` prints any `:` as `_`): `C:\w\f` stores `C_/w/f`,
+/// `\\localhost\C$\w\f` stores `__localhost/C$/w/f`, `\\?\C:\w\f` stores
+/// `__?/C:/w/f`, colon and all, and `\\?\UNC\localhost\C$\w\f` stores
+/// `__?/UNC/localhost/C$/w/f`. A drive letter keeps the case it was typed
+/// or found in.
+fn drive_kept(full: &str) -> String {
+    if let Some(rest) = full.strip_prefix("//") {
+        return format!("__{rest}");
+    }
+    match full.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+            format!("{}_{}", &full[..1], &full[2..])
+        }
+        _ => full.to_owned(),
     }
 }
 
@@ -923,12 +1043,37 @@ fn owner_cannot_read(_meta: &std::fs::Metadata) -> bool {
 
 /// The modification time to record.
 fn mtime_of(meta: &std::fs::Metadata) -> Option<Timestamp> {
-    let modified = meta.modified().ok()?;
-    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(Timestamp {
-        unix_seconds: since.as_secs() as i64,
-        nanos: since.subsec_nanos(),
-    })
+    timestamp_of(meta.modified().ok()?)
+}
+
+/// `at` as a [`Timestamp`], before 1970 as well as after: a time before
+/// the epoch is a negative count of seconds with the fraction counted
+/// FORWARD from it, as `Timestamp` keeps it (1969-12-31 23:59:59.25 is
+/// -1 s and 250,000,000 ns). Until 1 Dec 2026 a file dated before 1970
+/// was recorded with no time at all. `None` only past what an `i64`
+/// count of seconds holds.
+pub(super) fn timestamp_of(at: std::time::SystemTime) -> Option<Timestamp> {
+    match at.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => Some(Timestamp {
+            unix_seconds: i64::try_from(since.as_secs()).ok()?,
+            nanos: since.subsec_nanos(),
+        }),
+        Err(before) => {
+            let before = before.duration();
+            let whole = i64::try_from(before.as_secs()).ok()?;
+            Some(if before.subsec_nanos() == 0 {
+                Timestamp {
+                    unix_seconds: -whole,
+                    nanos: 0,
+                }
+            } else {
+                Timestamp {
+                    unix_seconds: -whole - 1,
+                    nanos: 1_000_000_000 - before.subsec_nanos(),
+                }
+            })
+        }
+    }
 }
 
 /// The attributes to record: on a unix host the file mode, which is what
@@ -960,7 +1105,7 @@ fn attributes_of(_meta: &std::fs::Metadata, is_dir: bool) -> u32 {
 
 #[cfg(test)]
 mod dedupe_tests {
-    use super::{dedupe, inside, past_drive, Chosen};
+    use super::{base_of, dedupe, drive_kept, inside, names_contents, past_prefix, Chosen};
     use std::path::PathBuf;
 
     fn chosen(shown: &str, stored: &str) -> Chosen {
@@ -980,8 +1125,20 @@ mod dedupe_tests {
     }
 
     #[test]
-    fn a_drive_letter_is_cut_from_the_front_of_a_name_and_nothing_else_is() {
+    fn a_windows_prefix_is_cut_from_the_front_of_a_name_and_nothing_else_is() {
         for (typed, cut) in [
+            ("//srv/share/d/f.txt", "/d/f.txt"),
+            ("//localhost/C$/w/corpus", "/w/corpus"),
+            ("//srv/share", ""),
+            ("//srv", ""),
+            ("//?/C:/w/f.txt", "/w/f.txt"),
+            ("//?/c:", ""),
+            ("//?/UNC/localhost/C$/w", "localhost/C$/w"),
+            ("//?/unc/srv/share", "srv/share"),
+            ("//./C:/w", "/w"),
+            ("//?/Volume{x}/w", "Volume{x}/w"),
+            ("///w", "///w"),
+            ("/w/C:/f", "/w/C:/f"),
             ("C:/data/f.txt", "/data/f.txt"),
             ("c:dir/f.txt", "dir/f.txt"),
             ("z:", ""),
@@ -992,16 +1149,59 @@ mod dedupe_tests {
             (":", ":"),
             ("", ""),
         ] {
-            assert_eq!(past_drive(typed), cut, "{typed}");
+            assert_eq!(past_prefix(typed), cut, "{typed}");
         }
         // The whole strip is a Windows build's: here a name keeps its
         // first two characters whatever they are.
         if cfg!(windows) {
             assert_eq!(inside("C:/data/f.txt"), "data/f.txt");
             assert_eq!(inside("C:../x/f.txt"), "x/f.txt");
+            assert_eq!(inside("//?/C:/w/f.txt"), "w/f.txt");
+            assert_eq!(inside("//srv/share/w/f.txt"), "w/f.txt");
         } else {
             assert_eq!(inside("C:/data/f.txt"), "C:/data/f.txt");
+            assert_eq!(inside("//srv/share/w"), "srv/share/w");
         }
+    }
+
+    /// `-ep3`'s spelling of the prefix, as `Rar.exe` 7.23 stores it.
+    #[test]
+    fn ep3_keeps_the_prefix_with_a_front_colon_and_leading_slashes_spelled() {
+        for (full, kept) in [
+            ("C:/data/x/f", "C_/data/x/f"),
+            ("c:/data/x/f", "c_/data/x/f"),
+            ("//localhost/C$/w/f", "__localhost/C$/w/f"),
+            ("//?/C:/w/f", "__?/C:/w/f"),
+            ("//?/UNC/localhost/C$/w/f", "__?/UNC/localhost/C$/w/f"),
+            ("/w/f", "/w/f"),
+            ("w/C:/f", "w/C:/f"),
+        ] {
+            assert_eq!(drive_kept(full), kept, "{full}");
+        }
+    }
+
+    /// `-ep1`'s base over a mask typed with Windows separators. Measured
+    /// against `Rar.exe` 7.23 on Windows 11, 1 Dec 2026: `-ep1
+    /// C:\t\corpus\*` stores `bin/a.dll`, `-ep1 C:\t\corpus` stores
+    /// `corpus/bin/a.dll`. Off Windows a `\` is a character of a name, so
+    /// the same text has no directory part.
+    #[test]
+    fn the_ep1_base_of_a_mask_typed_with_backslashes() {
+        if cfg!(windows) {
+            assert_eq!(base_of(r"C:\t\corpus\*"), "C:/t/corpus/");
+            assert_eq!(base_of(r"C:\t\corpus"), "C:/t/");
+            assert_eq!(base_of(r"C:\t\corpus\"), "C:/t/corpus/");
+            assert_eq!(base_of(r"\\srv\share\corpus\*"), "//srv/share/corpus/");
+            assert_eq!(base_of(r"C:/t\corpus\*"), "C:/t/corpus/");
+            assert!(names_contents(r"C:\t\corpus\"));
+            assert!(names_contents(r"corpus\."));
+        } else {
+            assert_eq!(base_of(r"t\corpus\*"), "");
+            assert!(!names_contents(r"corpus\"));
+        }
+        assert_eq!(base_of("/t/corpus/*"), "/t/corpus/");
+        assert_eq!(base_of("/t/corpus"), "/t/");
+        assert_eq!(base_of("corpus/"), "corpus/");
     }
 
     #[test]

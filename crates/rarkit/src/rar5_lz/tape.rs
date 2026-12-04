@@ -181,11 +181,13 @@ pub(crate) struct TapeOp {
 }
 
 impl TapeOp {
-    /// A `LITS` of no bytes: what the operation cursor's room holds before
-    /// the region writes it ([`open_ops`]), never an operation of a tape.
-    pub(crate) const EMPTY: TapeOp = TapeOp {
-        kind_length: 0,
-        distance: 0,
+    /// What a debug build's operation room holds before the region writes
+    /// it ([`open_room`]): every bit set, which is no operation a decode
+    /// writes (its length field is past any match's, and a `LITS` carries
+    /// no distance), so a slot taken in unwritten shows in a test's tape.
+    pub(crate) const POISON: TapeOp = TapeOp {
+        kind_length: u32::MAX,
+        distance: u32::MAX,
     };
 
     /// A control operation with no prefix.
@@ -518,9 +520,15 @@ fn build_own(bits: &mut BitReader<'_>, algorithm: u8) -> Result<Arc<Tables>> {
             Some(at) => own.held.swap_remove(at),
             None => Arc::new(Tables::default()),
         };
-        let read = Arc::get_mut(&mut tables)
-            .expect("a fresh set, or a held set nothing else holds")
-            .read(bits, algorithm, &mut own.scratch);
+        let set = Arc::get_mut(&mut tables).expect("a fresh set, or a held set nothing else holds");
+        let read = set.read(bits, algorithm, &mut own.scratch);
+        // THE PAIR LOOKUP, for the regions of the tape decode on this
+        // thread ([`super::tables::Pairs`]): this and the batch's own build
+        // are where a set the tape decodes is built, so a set the serial
+        // loop reads never has one.
+        if read.is_ok() && super::tables::pairs_pay(bits.remaining()) {
+            set.fill_pairs(batch::BATCH_GATE);
+        }
         if own.held.len() < OWN_SETS_MOST {
             own.held.push(Arc::clone(&tables));
         }
@@ -1164,3 +1172,11 @@ mod unit_charge {
         assert_eq!(w.lanes(1), 1);
     }
 }
+
+/// The literal batch's sixteen-code packet, aarch64 and x86-64 (its own
+/// note). Declared last so no line above it moves on another architecture.
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    feature = "parallel"
+))]
+pub(crate) mod packet;

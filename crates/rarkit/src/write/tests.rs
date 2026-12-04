@@ -184,6 +184,45 @@ fn the_recovery_copy_is_reserved_and_never_grows() {
     }
 }
 
+/// Item 5.4 of the review of 11 Nov 2026: the archive's bound, which the
+/// recovery copy is reserved at, counts the comment, which goes into the
+/// volume the record protects. A comment past the bound's slack grew the
+/// copy past its reservation (correct, and no longer flat).
+#[test]
+fn a_long_comment_is_inside_the_recovery_copy_reservation() {
+    use crate::write::{MemberSpec, Payload, WriteFormat, WriteMethod, WriteOptions, Writer};
+    let comment = vec![b'c'; 2 << 20];
+    for format in [
+        WriteFormat::Rar5,
+        WriteFormat::Rar4(crate::write::Rar4Version::V29),
+    ] {
+        let mut writer = Writer::new(WriteOptions {
+            format,
+            method: WriteMethod::Stored,
+            filters: crate::write::FilterPolicy::Off,
+            recovery_percent: Some(5),
+            comment: Some(comment.clone()),
+            ..WriteOptions::default()
+        })
+        .expect("options");
+        writer
+            .add(MemberSpec {
+                name: b"small.txt",
+                payload: Payload::Bytes(b"a few bytes"),
+                mtime: None,
+                attributes: 0o100644,
+                host_os: crate::write::HostOs::Unix,
+                is_directory: false,
+            })
+            .expect("add");
+        crate::write::out::forget_tee_growth();
+        let mut out = Vec::new();
+        writer.finish_into(&mut out).expect("finish");
+        let grew = crate::write::out::tee_grew();
+        assert_eq!(grew, 0, "{format:?}: the recovery copy grew {grew} times");
+    }
+}
+
 /// A volume provider for the test above: it keeps what it is handed and
 /// asks for nothing else.
 #[cfg(test)]
@@ -1272,7 +1311,11 @@ fn a_reader_payload_read_ahead_writes_the_serial_bytes_there() {
             // reads on the calling thread; every other arrangement has a
             // reading thread (`engine::Stages::plan`).
             let blake = checksum == ChecksumKind::Blake2sp;
-            let caller_reads = allowed == 1 && (password || blake);
+            // And over volumes that cannot patch (`held`) the caller's
+            // reader is spilled to a file on the calling thread before the
+            // copy, which reads ahead from the file (spec G 3.7.2,
+            // `engine::Run::spill_unless_seekable`).
+            let caller_reads = held || (allowed == 1 && (password || blake));
             if !caller_reads {
                 assert!(
                     ahead_away,

@@ -409,12 +409,16 @@ impl WindowsAhead {
 /// the archive is the same. Counted on the big member at `-m3` (an 18 core Apple
 /// M5 Max, 15 Oct 2026): the main thread spent about 0.11 s of a 3.6 s
 /// create in `detect` between flushes, with the pool otherwise idle.
+/// `longest` is the encoder's own bound on a span
+/// (`Encoder::longest_filter_span`), so the plan is the one staging would
+/// take.
 pub(super) fn plan_ahead(
     scratch: &[u8],
     at: &mut WindowsAhead,
     next: u64,
     want: u64,
     window: usize,
+    longest: usize,
 ) {
     let mut base = next;
     let mut from = at.head;
@@ -426,7 +430,7 @@ pub(super) fn plan_ahead(
         if !at.plans.iter().any(|&(planned, _)| planned == base) {
             let mut plan = at.spare_plans.pop().unwrap_or_default();
             let bytes = &scratch[from..from + room];
-            width::on_pool(|| filters::detect(bytes, base, &mut plan));
+            width::on_pool(|| filters::detect(bytes, base, longest, &mut plan));
             at.plans.push_back((base, plan));
         }
         from += room;
@@ -818,12 +822,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                 self.packed = packed;
                 self.segments.width = 0;
                 self.note_peak();
-                if wide_slack {
-                    self.encoder
-                        .as_mut()
-                        .expect("the encoder was built by compress")
-                        .set_slack_multiple(crate::encode::drive::HISTORY_SLACK_MULTIPLE);
-                }
+                self.end_held_walk(outcome.is_err(), wide_slack);
                 outcome?;
                 if reader_payload {
                     self.unpacked_digest = Some(digest.finish());
@@ -906,19 +905,14 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                     break Ok(());
                 }
             };
-            if wide_slack {
-                self.encoder
-                    .as_mut()
-                    .expect("the encoder was built by compress")
-                    .set_slack_multiple(crate::encode::drive::HISTORY_SLACK_MULTIPLE);
-            }
+            self.end_held_walk(outcome.is_err(), wide_slack);
             outcome?;
             if reader_payload {
                 self.unpacked_digest = Some(digest.finish());
             }
             return Ok(());
         }
-        loop {
+        let outcome: Result<()> = 'walk: loop {
             let room = (want - pulled).min(window as u64) as usize;
             let last = pulled + room as u64 == want;
             {
@@ -944,12 +938,13 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                         scratch.resize(room, 0);
                         let mut filled = 0;
                         while filled < room {
-                            let read = prefix
-                                .read(index, &mut **reader, &mut scratch[filled..room])
-                                .map_err(Error::from)?;
-                            if read == 0 {
-                                return Err(Error::new(ErrorKind::Truncated));
-                            }
+                            let read =
+                                match prefix.read(index, &mut **reader, &mut scratch[filled..room])
+                                {
+                                    Ok(0) => break 'walk Err(Error::new(ErrorKind::Truncated)),
+                                    Ok(read) => read,
+                                    Err(error) => break 'walk Err(Error::from(error)),
+                                };
                             filled += read;
                         }
                     }
@@ -1004,19 +999,35 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             // total is not always the final state.
             self.note_peak();
             if last {
-                break;
+                break Ok(());
             }
-        }
-        if wide_slack {
-            self.encoder
-                .as_mut()
-                .expect("the encoder was built by compress")
-                .set_slack_multiple(crate::encode::drive::HISTORY_SLACK_MULTIPLE);
-        }
+        };
+        self.end_held_walk(outcome.is_err(), wide_slack);
+        outcome?;
         if reader_payload {
             self.unpacked_digest = Some(digest.finish());
         }
         Ok(())
+    }
+
+    /// The end of [`Run::compress_streaming`]'s walk, in an error or not:
+    /// a walk that FAILED (a reader that ended short or failed) can leave
+    /// windows staged in the encoder, and they go with the member first,
+    /// as the streamed walk drops them (`Run::write_member_streamed`);
+    /// then the slack the walk widened is put back. Both want nothing
+    /// staged: a debug build used to panic here ("a slack set with
+    /// nothing staged") where a release build returned the reader's error
+    /// (spec G 3.7.2: a short reader is an error, never a panic).
+    fn end_held_walk(&mut self, failed: bool, wide_slack: bool) {
+        let Some(encoder) = self.encoder.as_mut() else {
+            return;
+        };
+        if failed {
+            encoder.drop_staged();
+        }
+        if wide_slack {
+            encoder.set_slack_multiple(crate::encode::drive::HISTORY_SLACK_MULTIPLE);
+        }
     }
 
     /// How many engines member `index`, about to be encoded a window at a
@@ -1533,9 +1544,23 @@ mod plan_ahead_tests {
             read_to: want,
             ..WindowsAhead::default()
         };
-        plan_ahead(&scratch, &mut ahead, start, want, window);
+        plan_ahead(
+            &scratch,
+            &mut ahead,
+            start,
+            want,
+            window,
+            crate::encode::filter::MAX_SPAN,
+        );
         // Again: nothing is planned twice.
-        plan_ahead(&scratch, &mut ahead, start, want, window);
+        plan_ahead(
+            &scratch,
+            &mut ahead,
+            start,
+            want,
+            window,
+            crate::encode::filter::MAX_SPAN,
+        );
         assert_eq!(ahead.plans.len(), 4, "three whole windows and a short one");
         assert_eq!(ahead.take_plan(start - 1), None, "an offset never planned");
         let mut base = start;
@@ -1544,7 +1569,12 @@ mod plan_ahead_tests {
         while base < want {
             let room = (want - base).min(window as u64) as usize;
             let mut fresh = Vec::new();
-            filters::detect(&scratch[from..from + room], base, &mut fresh);
+            filters::detect(
+                &scratch[from..from + room],
+                base,
+                crate::encode::filter::MAX_SPAN,
+                &mut fresh,
+            );
             any |= !fresh.is_empty();
             let taken = ahead.take_plan(base).expect("a plan for every window read");
             assert_eq!(taken, fresh, "the window at {base}");

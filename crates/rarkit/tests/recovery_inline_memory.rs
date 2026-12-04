@@ -88,9 +88,11 @@ fn the_rebuilt_slices_are_charged_to_the_repair_limit() {
     }
 
     // Forty whole slices of group 0 are 2,621,440 bytes, and the smallest
-    // stripe beside them is 82 rows of 8 KiB: 3,293,184 in all. A limit
-    // of exactly that runs in one batch, and stays in it.
-    const NEEDED: u64 = 40 * 65_536 + 82 * 8_192;
+    // stripe beside them is 82 rows of 8 KiB: 3,293,184 in all. The two
+    // groups' tables of 200 registers, 3,200 bytes, are charged beside
+    // them since 1 Dec 2026. A limit of exactly that runs in one batch,
+    // and stays in it.
+    const NEEDED: u64 = 40 * 65_536 + 82 * 8_192 + 2 * 200 * 8;
     let options = |limit: u64| {
         ReadOptions::default()
             .with_memory(MemoryPolicy {
@@ -106,10 +108,11 @@ fn the_rebuilt_slices_are_charged_to_the_repair_limit() {
         let result = rarkit::recovery::repair_inline(&volume, &options(limit), out);
         (result, PEAK.load(Ordering::Relaxed) - before)
     };
-    // What is not the repair's working memory is fixed and small: the
-    // scan's 1 MiB window and one record, the 64 KiB slice being hashed,
-    // the 1 MiB copy block, and the tables. None of it grows with the
-    // damage.
+    // What the heap holds past the limit is fixed and small. The scan's
+    // window and record, the slice being hashed, the copy block and the
+    // tables are inside the limit since 1 Dec 2026; this allowance is
+    // kept for what the stripe's solve builds beside its rows. None of it
+    // grows with the volume.
     const FIXED: usize = 3 * MIB;
 
     let mut out = Count(0, 0);

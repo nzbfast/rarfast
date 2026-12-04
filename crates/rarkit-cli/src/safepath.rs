@@ -1240,11 +1240,24 @@ pub(crate) fn open_directory(path: &Path) -> std::io::Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_FLAG_BACKUP_SEMANTICS, without which Windows will not open
-        // a directory; FILE_WRITE_ATTRIBUTES to set its time.
-        options.access_mode(0x0100).custom_flags(0x0200_0000);
+        // a directory, and FILE_FLAG_OPEN_REPARSE_POINT, so a link or a
+        // junction opens as itself and is refused below rather than
+        // followed; FILE_WRITE_ATTRIBUTES to set its time.
+        options
+            .access_mode(0x0100)
+            .custom_flags(0x0200_0000 | 0x0020_0000);
     }
     refuse_link_leaf(&mut options);
-    options.open(path)
+    let opened = options.open(path)?;
+    // Windows: opened as itself, a reparse point is seen and refused here.
+    // Unix: `O_NOFOLLOW` refused it at the open already.
+    #[cfg(windows)]
+    if opened.metadata()?.file_type().is_symlink() {
+        return Err(std::io::Error::other(
+            "a link stands at the path of a directory to finish",
+        ));
+    }
+    Ok(opened)
 }
 
 /// Unix: refuse to open through a symbolic link at the final component.
@@ -1261,45 +1274,22 @@ fn leaf_open_flags(options: &mut OpenOptions, extra: u32) {
     options.custom_flags(libc_o_nofollow() | extra as i32);
 }
 
-/// `O_NOFOLLOW`'s value, which is not the same number on every Unix.
-///
-/// It is spelled out rather than taken from `libc` so that this crate does
-/// not grow a dependency for one constant. Linux's value is per
-/// architecture, not one number: the generic one, and arm's and arm64's
-/// own. Anything not named gets 0, which
-/// costs the flag rather than opening the wrong file - and `create_new`
-/// still refuses an existing link under the default policy.
+/// `O_NOFOLLOW`, from the C library's own table: the number is not the
+/// same on every Unix, nor on every Linux architecture (arm64's own is
+/// `0o100000`, where the generic `0o400000` is `O_LARGEFILE`). It was
+/// written by hand for macOS and six Linux architectures until 11 Nov
+/// 2026, and every other Unix (the BSDs, illumos, Android, Linux on
+/// s390x, powerpc64 or mips64) got 0: no refusal at all, so a link at the
+/// final component was followed by every open that carries it.
 #[cfg(unix)]
 fn libc_o_nofollow() -> i32 {
-    if cfg!(any(target_os = "macos", target_os = "ios")) {
-        0x0100
-    } else if cfg!(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "arm")
-    )) {
-        // arm64 and arm override the generic value; 0o400000 there is
-        // O_LARGEFILE, which is what this used to pass on aarch64 Linux,
-        // so a link at the final component was followed (27 Sep 2026).
-        0o100000
-    } else if cfg!(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        )
-    )) {
-        0o400000
-    } else {
-        0
-    }
+    libc::O_NOFOLLOW
 }
 
 /// Windows: the standard library's `create_new` does not follow a reparse
 /// point, and the overwrite arm and the second open of a member
 /// ([`reopen_output_file`]), which have no flag for it, look first
-/// ([`hold_no_link`]). [`open_directory`] sets nothing here.
+/// ([`hold_no_link`]). [`open_directory`] sets its own flag and looks.
 #[cfg(not(unix))]
 fn refuse_link_leaf(_options: &mut OpenOptions) {}
 
@@ -1674,6 +1664,39 @@ mod tests {
         let gone = dir.join("o").join("gone.bin");
         assert!(reopen_output_file(&gone).is_err());
         assert!(!gone.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory's mode and time are never set through a link at its
+    /// path: [`open_directory`] opens a real directory and refuses a link
+    /// to one, on every system (Unix by `O_NOFOLLOW` from the C library's
+    /// table; Windows as a reparse point opened as itself). Where this
+    /// user may not create a symbolic link the test SAYS so and passes.
+    #[test]
+    fn a_directory_is_opened_to_finish_but_never_a_link_to_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "rarkit-cli-safepath-open-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        assert!(open_directory(&dir.join("real")).is_ok());
+        let link = dir.join("link");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(dir.join("real"), &link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(dir.join("real"), &link);
+        #[cfg(not(any(unix, windows)))]
+        let made: std::io::Result<()> = Err(std::io::Error::other("no links here"));
+        if let Err(err) = made {
+            eprintln!("this user may not create a symbolic link ({err}): skipped");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(
+            open_directory(&link).is_err(),
+            "a link to a directory was opened to have its mode and time set"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

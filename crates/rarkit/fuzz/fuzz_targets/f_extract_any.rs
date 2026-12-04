@@ -73,7 +73,7 @@ fuzz_target!(|data: &[u8]| {
         let mut progress = Monotone::default();
         let outcome = extract(vec![Arc::clone(&src)], &opts, &mut sink, &mut progress)
             .map(|r| (r.members, r.bytes, r.checksum_failures))
-            .map_err(|e| format!("{:?}", e.kind()));
+            .map_err(|e| support::kind_of(&e));
         rarkit::probe::set_seq_ahead(Some(true));
         (outcome, sink.opened, sink.closed)
     });
@@ -86,7 +86,7 @@ fuzz_target!(|data: &[u8]| {
         let have = outcome
             .as_ref()
             .map(|r| (r.members, r.bytes, r.checksum_failures))
-            .map_err(|e| format!("{:?}", e.kind()));
+            .map_err(|e| support::kind_of(&e));
         assert_eq!(want, have, "decode-ahead changed the outcome");
         assert_eq!(opened, sink.opened, "decode-ahead changed the opens");
         assert_eq!(closed, sink.closed, "decode-ahead changed the closes");

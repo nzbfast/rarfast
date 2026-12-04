@@ -82,7 +82,10 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                     self.stored_by_sample[index] = stores;
                 }
             }
-            self.members[index].payload = Payload::Reader { reader, crc32 };
+            self.members[index].payload = Payload::Reader {
+                reader: Source::Seek(reader),
+                crc32,
+            };
         }
         self.note_peak();
         Ok(())
@@ -118,12 +121,14 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
 
     /// Whether this run's encoders read a member's class from its head
     /// (`encode::drive::Plan::for_member`): level 5, unless an option
-    /// keeps the level one finder. In a solid set it is the first member
-    /// of a run that is read, and this answers for every member, so the
-    /// charge that asks it (`Run::sampled_head`) allows a megabyte of a
-    /// reader's head for members that are not read too: an upper bound.
-    /// What `Encoder::reads_head` answers for a member of a megabyte or
-    /// more, from the options alone, so a charge need build no encoder.
+    /// keeps the level one finder. In a solid set it is up to sixteen of a
+    /// run's members that are read, for the run's weighing (`Run::weigh_run`,
+    /// whose held heads `Run::working_now` counts), and this answers for
+    /// every member, so the charge that asks it (`Run::sampled_head`)
+    /// allows a megabyte of a reader's head for members that are not read
+    /// too: an upper bound. What `Encoder::reads_head` answers for a member
+    /// of a megabyte or more, from the options alone, so a charge need
+    /// build no encoder.
     pub(super) fn reads_class(&self) -> bool {
         if self.options.stored() {
             return false;

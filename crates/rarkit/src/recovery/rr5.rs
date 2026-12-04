@@ -78,8 +78,10 @@ impl Rr5Plan {
         }
         // `k` shards of `G` must cover the prefix, and must not overshoot
         // it by a whole shard: that is what makes `G` the ceiling.
+        // Checked: `P` is the record's own field, and a crafted one at the
+        // top of a u64 must be refused, the same in every build.
         let covered = shard_len.checked_mul(u64::from(k))?;
-        if covered < protected || covered > protected + 2 * u64::from(k) {
+        if covered < protected || covered > protected.checked_add(2 * u64::from(k))? {
             return None;
         }
         Rr5Plan::assemble(k, m, shard_len, protected).ok()
@@ -544,6 +546,10 @@ pub(crate) fn encode_with_workers(
 }
 
 /// Encode the record for `protected` at `percent`, the pool's width.
+///
+/// For the tests and the bench seam only: a caller with a policy passes
+/// its `max_workers` to [`encode_with_workers`].
+#[cfg(any(test, feature = "bench-internals"))]
 pub(crate) fn encode(protected: &[u8], percent: u32) -> Result<Vec<u8>> {
     encode_with_workers(protected, percent, usize::MAX)
 }
@@ -968,8 +974,9 @@ impl TeamPool {
 
 /// The working memory [`encode_in_place`] holds for `plan`, for the
 /// writer's report: two groups' `k` slices, one group's `m` parity slices,
-/// one record, the coefficients when they are shared, and 12 bytes a record
-/// for the parity checksums.
+/// one record, the coefficients when they are shared, and a `(u64, u32)`
+/// a record for the parity checksums, which is 16 bytes with its padding,
+/// not the 12 of its fields.
 pub(crate) fn in_place_bytes(plan: &Rr5Plan) -> u64 {
     let k = u64::from(plan.k);
     let m = u64::from(plan.m);
@@ -982,7 +989,7 @@ pub(crate) fn in_place_bytes(plan: &Rr5Plan) -> u64 {
     (2 * k + m + 1) * width
         + u64::from(plan.header)
         + 24 * k
-        + 12 * m * (plan.group_count + 1)
+        + std::mem::size_of::<(u64, u32)>() as u64 * m * (plan.group_count + 1)
         + coefficients
 }
 
@@ -1120,6 +1127,31 @@ fn parity_sums(parity: &[u8]) -> (u64, u32) {
 
 #[cfg(test)]
 mod tests {
+    /// The parity checksums `encode_in_place` keeps are `(u64, u32)`
+    /// pairs, 16 bytes each with their padding: its report counts 16, not
+    /// the 12 of the fields (review item 6.7).
+    #[test]
+    fn in_place_bytes_counts_the_parity_sums_at_their_size() {
+        let plan = Rr5Plan::new(3 << 20, 10).unwrap();
+        let m = u64::from(plan.m);
+        let sums = m * (plan.group_count + 1);
+        let total = in_place_bytes(&plan);
+        let other = total - std::mem::size_of::<(u64, u32)>() as u64 * sums;
+        // Everything but the sums, worked out the way the doc lists it.
+        let k = u64::from(plan.k);
+        let width = plan.shard_len.min(GROUP_MAX);
+        let coefficients = if (m * k) as usize <= SHARED_COEFFICIENTS_MAX {
+            m * k * std::mem::size_of::<Coefficient>() as u64
+        } else {
+            0
+        };
+        assert_eq!(
+            other,
+            (2 * k + m + 1) * width + u64::from(plan.header) + 24 * k + coefficients
+        );
+        assert_eq!(std::mem::size_of::<(u64, u32)>(), 16);
+    }
+
     use super::*;
 
     /// A volume in memory: the protected bytes, then the data area laid
@@ -1480,6 +1512,25 @@ mod tests {
             Rr5Plan::declared(1, 1, 1 << 40, 2).is_none(),
             "k G far past P"
         );
+        // Spec L section 4: a declared geometry past the bounds is
+        // refused, and the same way in every build. `P + 2k` past the
+        // top of a u64 was a debug-build panic (sweep of 9 Nov 2026,
+        // item E6) and a refusal in release.
+        let top = u64::MAX - 1;
+        assert!(
+            Rr5Plan::declared(1, 1, top, top).is_none(),
+            "P + 2k overflows"
+        );
+        assert!(Rr5Plan::declared(2, 1, top / 2, top - 1).is_none());
+        let mut head = vec![0u8; HEADER_BASE as usize + 8];
+        head[..4].copy_from_slice(&MARKER);
+        head[at::VERSION] = 1;
+        head[at::KIND] = 1;
+        head[at::K..at::K + 2].copy_from_slice(&1u16.to_le_bytes());
+        head[at::M..at::M + 2].copy_from_slice(&1u16.to_le_bytes());
+        head[at::SHARD_LEN..at::SHARD_LEN + 8].copy_from_slice(&top.to_le_bytes());
+        head[at::PROTECTED..at::PROTECTED + 8].copy_from_slice(&top.to_le_bytes());
+        assert!(Candidate::parse(&head).is_none(), "a crafted record head");
         assert!(Rr5Plan::new(0, 5).is_err());
         assert!(Rr5Plan::new(100, 0).is_err());
         assert!(Rr5Plan::new(100, 1_000).is_ok());

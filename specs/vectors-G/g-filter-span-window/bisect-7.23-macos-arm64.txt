@@ -1,0 +1,41 @@
+# g-filter-span-window-probe.py bisect, unrar 7.23 for macOS (arm64), Homebrew's copy, 9 Nov 2026
+D=128K W=262144 j=0 m=0: every n up to W-1 passes
+D=128K W=262144 j=4 m=4: every n up to W-1 passes
+D=128K W=262144 j=1 m=4: longest passing n = 262140 = W - 4 (m - j = 3); n = 262141: t exit 3, p 4096 bytes, first wrong at end
+D=128K W=262144 j=1 m=64: longest passing n = 262080 = W - 64 (m - j = 63); n = 262081: t exit 3, p 4096 bytes, first wrong at end
+D=128K W=262144 j=1 m=1024: longest passing n = 261120 = W - 1024 (m - j = 1023); n = 261121: t exit 3, p 4096 bytes, first wrong at end
+D=128K W=262144 j=1 m=4097: longest passing n = 258047 = W - 4097 (m - j = 4096); n = 258048: t exit 3, p 4096 bytes, first wrong at end
+D=128K W=262144 j=2 m=4: longest passing n = 262141 = W - 3 (m - j = 2); n = 262142: t exit 3, p 4096 bytes, first wrong at end
+D=128K W=262144 j=64 m=128: longest passing n = 262079 = W - 65 (m - j = 64); n = 262080: t exit 3, p 4096 bytes, first wrong at end
+D=128K W=262144 j=1024 m=4097: longest passing n = 259070 = W - 3074 (m - j = 3073); n = 259071: t exit 3, p 4096 bytes, first wrong at end
+D=128K W=262144 j=4096 m=4097: longest passing n = 262142 = W - 2 (m - j = 1); n = 262143: t exit 3, p 4096 bytes, first wrong at end
+D=256K W=262144 j=0 m=0: every n up to W-1 passes
+D=256K W=262144 j=4 m=4: every n up to W-1 passes
+D=256K W=262144 j=1 m=4: longest passing n = 262140 = W - 4 (m - j = 3); n = 262141: t exit 3, p 4096 bytes, first wrong at end
+D=256K W=262144 j=1 m=64: longest passing n = 262080 = W - 64 (m - j = 63); n = 262081: t exit 3, p 4096 bytes, first wrong at end
+D=256K W=262144 j=1 m=1024: longest passing n = 261120 = W - 1024 (m - j = 1023); n = 261121: t exit 3, p 4096 bytes, first wrong at end
+D=256K W=262144 j=1 m=4097: longest passing n = 258047 = W - 4097 (m - j = 4096); n = 258048: t exit 3, p 4096 bytes, first wrong at end
+D=256K W=262144 j=2 m=4: longest passing n = 262141 = W - 3 (m - j = 2); n = 262142: t exit 3, p 4096 bytes, first wrong at end
+D=256K W=262144 j=64 m=128: longest passing n = 262079 = W - 65 (m - j = 64); n = 262080: t exit 3, p 4096 bytes, first wrong at end
+D=256K W=262144 j=1024 m=4097: longest passing n = 259070 = W - 3074 (m - j = 3073); n = 259071: t exit 3, p 4096 bytes, first wrong at end
+D=256K W=262144 j=4096 m=4097: longest passing n = 262142 = W - 2 (m - j = 1); n = 262143: t exit 3, p 4096 bytes, first wrong at end
+D=512K W=524288 j=0 m=0: every n up to W-1 passes
+D=512K W=524288 j=4 m=4: every n up to W-1 passes
+D=512K W=524288 j=1 m=4: longest passing n = 524284 = W - 4 (m - j = 3); n = 524285: t exit 3, p 4096 bytes, first wrong at end
+D=512K W=524288 j=1 m=64: longest passing n = 524224 = W - 64 (m - j = 63); n = 524225: t exit 3, p 4096 bytes, first wrong at end
+D=512K W=524288 j=1 m=1024: longest passing n = 523264 = W - 1024 (m - j = 1023); n = 523265: t exit 3, p 4096 bytes, first wrong at end
+D=512K W=524288 j=1 m=4097: longest passing n = 520191 = W - 4097 (m - j = 4096); n = 520192: t exit 3, p 4096 bytes, first wrong at end
+D=512K W=524288 j=2 m=4: longest passing n = 524285 = W - 3 (m - j = 2); n = 524286: t exit 3, p 4096 bytes, first wrong at end
+D=512K W=524288 j=64 m=128: longest passing n = 524223 = W - 65 (m - j = 64); n = 524224: t exit 3, p 4096 bytes, first wrong at end
+D=512K W=524288 j=1024 m=4097: longest passing n = 521214 = W - 3074 (m - j = 3073); n = 521215: t exit 3, p 4096 bytes, first wrong at end
+D=512K W=524288 j=4096 m=4097: longest passing n = 524286 = W - 2 (m - j = 1); n = 524287: t exit 3, p 4096 bytes, first wrong at end
+D=1024K W=1048576 j=0 m=0: every n up to W-1 passes
+D=1024K W=1048576 j=4 m=4: every n up to W-1 passes
+D=1024K W=1048576 j=1 m=4: longest passing n = 1048572 = W - 4 (m - j = 3); n = 1048573: t exit 3, p 4096 bytes, first wrong at end
+D=1024K W=1048576 j=1 m=64: longest passing n = 1048512 = W - 64 (m - j = 63); n = 1048513: t exit 3, p 4096 bytes, first wrong at end
+D=1024K W=1048576 j=1 m=1024: longest passing n = 1047552 = W - 1024 (m - j = 1023); n = 1047553: t exit 3, p 4096 bytes, first wrong at end
+D=1024K W=1048576 j=1 m=4097: longest passing n = 1044479 = W - 4097 (m - j = 4096); n = 1044480: t exit 3, p 4096 bytes, first wrong at end
+D=1024K W=1048576 j=2 m=4: longest passing n = 1048573 = W - 3 (m - j = 2); n = 1048574: t exit 3, p 4096 bytes, first wrong at end
+D=1024K W=1048576 j=64 m=128: longest passing n = 1048511 = W - 65 (m - j = 64); n = 1048512: t exit 3, p 4096 bytes, first wrong at end
+D=1024K W=1048576 j=1024 m=4097: longest passing n = 1045502 = W - 3074 (m - j = 3073); n = 1045503: t exit 3, p 4096 bytes, first wrong at end
+D=1024K W=1048576 j=4096 m=4097: longest passing n = 1048574 = W - 2 (m - j = 1); n = 1048575: t exit 3, p 4096 bytes, first wrong at end

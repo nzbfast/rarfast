@@ -293,13 +293,18 @@ fn more_corrections_than_the_bound_are_the_same_archive() {
     let dir = std::env::temp_dir().join(format!("rarfast-held-over-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch");
-    let members = crate::unbuffered::HELD_SPANS_MOST + 100;
+    // A member over the copy buffer (1 MiB) is the one a clear BLAKE2sp
+    // stored write still corrects; a smaller one is hashed before its
+    // header. Long names make each correction a few KiB, so that the
+    // list's BYTE bound is passed with a few dozen members.
+    let members = 40;
+    let long = "n".repeat(3_000);
     let many = || -> Vec<(String, std::io::Cursor<Vec<u8>>)> {
         (0..members)
             .map(|n| {
                 (
-                    format!("many/member-{n:04}.bin"),
-                    std::io::Cursor::new(noise(40_000 + n, 1_000 + n as u64)),
+                    format!("many/{long}-{n:04}.bin"),
+                    std::io::Cursor::new(noise((1 << 20) + 1 + n, 1_000 + n as u64)),
                 )
             })
             .collect()
@@ -316,7 +321,7 @@ fn more_corrections_than_the_bound_are_the_same_archive() {
         .expect("finish");
     let held = out.held_count();
     assert!(
-        held > 0 && held < crate::unbuffered::HELD_SPANS_MOST,
+        held > 0 && held < members,
         "{held} corrections held at the end of {members} members: the list was not written early"
     );
     out.close().expect("close");

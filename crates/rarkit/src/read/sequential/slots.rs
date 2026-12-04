@@ -196,6 +196,12 @@ pub(super) struct Finish {
     /// `close` once the caller has opened it. Empty, and unallocated, on
     /// every member but such a one.
     pub(super) mismatches: Vec<u32>,
+    /// A split member's `MemberInfo` from its LAST fragment's header,
+    /// which the caller's `fragment_mismatch` and `close` are given as the
+    /// walking thread gives them (`extract::settle`); `None` for a member
+    /// of one fragment, whose `open` info is its close info. Only the
+    /// solid path decodes a split member into a slot.
+    pub(super) last: Option<Box<Owned>>,
 }
 
 #[derive(Default)]
@@ -294,6 +300,9 @@ pub(super) enum Note {
     Released(u32, u64),
     VolumeDone(u32),
     Output(u64),
+    /// No call at all: the walk waits to hear that the caller's thread has
+    /// delivered everything queued in front of this mark ([`Synced`]).
+    Reached(Synced),
 }
 
 impl Note {
@@ -302,6 +311,68 @@ impl Note {
             Note::Released(v, x) => progress.released(v, x),
             Note::VolumeDone(v) => progress.volume_done(v),
             Note::Output(total) => progress.output(total),
+            Note::Reached(mark) => {
+                mark.answer(true);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A mark the solid path's walk queues behind what it has produced, and
+/// waits on until the caller's thread reaches it: how the walk keeps
+/// SPEC-API 5.3's promise that volume `k + 1` is asked for only after the
+/// last byte needed from volume `k` has been DELIVERED. A mark dropped
+/// unread (the caller's thread left on an error and drained the queue)
+/// answers `false`, so the walk never waits on a thread that has gone.
+pub(super) struct Synced(Arc<SyncState>);
+
+#[derive(Default)]
+pub(super) struct SyncState {
+    answer: Mutex<Option<bool>>,
+    heard: Condvar,
+}
+
+impl Synced {
+    /// A mark, and the walk's end of it.
+    pub(super) fn new() -> (Synced, Arc<SyncState>) {
+        let state = Arc::new(SyncState::default());
+        (Synced(Arc::clone(&state)), state)
+    }
+
+    fn answer(&self, reached: bool) {
+        let mut answer = lock(&self.0.answer);
+        if answer.is_none() {
+            *answer = Some(reached);
+            self.0.heard.notify_all();
+        }
+    }
+}
+
+impl Drop for Synced {
+    fn drop(&mut self) {
+        self.answer(false);
+    }
+}
+
+impl SyncState {
+    /// Wait for the mark to be reached: `true` when it was, `false` when it
+    /// was dropped unread or the operation has stopped (`stop`), which the
+    /// wait reads every 50 ms as [`Budget::take`](super::Budget) does.
+    pub(super) fn wait(&self, stop: &AtomicBool) -> bool {
+        let mut answer = lock(&self.answer);
+        loop {
+            if let Some(reached) = *answer {
+                return reached;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            answer = self
+                .heard
+                .wait_timeout(answer, Duration::from_millis(50))
+                .map(|(g, _)| g)
+                .unwrap_or_else(|p| p.into_inner().0);
         }
     }
 }
@@ -395,6 +466,11 @@ impl Slot {
     /// (the solid walk unwinding): the caller parked on it wakes to a
     /// fatal ending and waits for the walk's own, as for a member the walk
     /// failed inside. A member already given its ending keeps it.
+    /// Whether the member's ending is already in the slot.
+    pub(super) fn is_sealed(&self) -> bool {
+        lock(&self.state).sealed
+    }
+
     pub(super) fn fail_unsealed(&self) {
         let mut state = lock(&self.state);
         if state.sealed {
@@ -408,6 +484,7 @@ impl Slot {
             fatal: true,
             writer: false,
             mismatches: Vec::new(),
+            last: None,
         });
         state.sealed = true;
         self.stocked.store(true, Ordering::Release);
@@ -1079,6 +1156,7 @@ pub(super) fn spawn<'scope, 'env>(
                     writer: true,
                     // A worker here decodes a member that is not split.
                     mismatches: Vec::new(),
+                    last: None,
                 });
             }
             if answers

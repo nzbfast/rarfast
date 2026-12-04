@@ -598,9 +598,9 @@ impl DecodeTable {
     }
 
     /// Whether the table has no symbols, so every lookup answers
-    /// `EmptyTable` (section 3.4). Its one caller is the tape decode, which
-    /// the `parallel` feature carries.
-    #[cfg(feature = "parallel")]
+    /// `EmptyTable` (section 3.4). The tape decode asks it of every block,
+    /// and every walk asks it of the main table of a block past its
+    /// member's declared end that failed `EmptyTable` (SPEC-H2 3.1).
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         self.empty
@@ -608,13 +608,38 @@ impl DecodeTable {
 
     /// How many LITERALS (symbols below 256) this table codes in exactly
     /// `length` bits. Canonical order sorts a length's symbols by number,
-    /// so its literals lead and a binary search counts them. Its one caller
-    /// is the tape decode's literal batch gate (`tape::batch::admits`).
+    /// so its literals lead and a binary search counts them. Its callers
+    /// are the tape decode's literal batch gate (`tape::batch::admits`) and
+    /// [`DecodeTable::pair_mass`].
     #[cfg(feature = "parallel")]
     pub(crate) fn literals_of_length(&self, length: usize) -> usize {
         self.symbols
             .get(self.shelf_of(length))
             .map_or(0, |codes| codes.partition_point(|&symbol| symbol < 256))
+    }
+
+    /// THE PAIR MASS: of the `2^12` twelve bit starts, how many begin two
+    /// literal codes that both end inside the twelve, which is exactly the
+    /// count of PAIR entries a pair lookup of this table would hold
+    /// ([`Tables::fill_pairs`]). A start begins a code of `a` bits with
+    /// weight `2^(12 - a)`, and the bits after it begin a code of `b` bits
+    /// with a share `2^-b` of those, so a pair of lengths `a + b <= 12`
+    /// covers `2^(12 - a - b)` starts. Read from the literal counts alone,
+    /// with no lookup, so a set is judged before anything is filled.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn pair_mass(&self) -> u64 {
+        const TWELVE: usize = PAIR_BITS as usize;
+        let mut counts = [0u64; TWELVE];
+        for (length, count) in counts.iter_mut().enumerate().skip(1) {
+            *count = self.literals_of_length(length) as u64;
+        }
+        let mut mass = 0;
+        for first in 1..TWELVE {
+            for second in 1..=TWELVE - first {
+                mass += (counts[first] * counts[second]) << (TWELVE - first - second);
+            }
+        }
+        mass
     }
 
     /// [`DecodeTable::lookup`] for a table the caller has ALREADY found
@@ -698,10 +723,12 @@ impl DecodeTable {
             bits.advance_in_region(entry & 0xff);
             return Ok(entry);
         }
-        // Inside the region the block has more than 15 bits left, so the
-        // walk's own answer is the hole and never `Truncated`; `remaining`
-        // is passed all the same, so the cold walk is the one function.
-        let entry = self.lookup_long(look, bits.remaining())?;
+        // The second level inline, and only its miss out of line
+        // ([`DecodeTable::second_level_in_region`]).
+        let entry = self.second_level_in_region(look);
+        if entry == HUFF_LUT_MISS {
+            return Err(self.region_miss(bits.remaining()));
+        }
         bits.advance_in_region(entry & 0xff);
         Ok(entry)
     }
@@ -743,9 +770,76 @@ impl DecodeTable {
             bits.advance_raw_in_region(entry & 0xff);
             return Ok(entry);
         }
-        let entry = self.lookup_long(look, bits.remaining())?;
+        let entry = self.second_level_in_region(look);
+        if entry == HUFF_LUT_MISS {
+            return Err(self.region_miss(bits.remaining()));
+        }
         bits.advance_raw_in_region(entry & 0xff);
         Ok(entry)
+    }
+
+    /// THE SECOND LEVEL INSIDE THE REGION, inlined: the entry of the code
+    /// longer than nine bits that `look` begins, or the miss where none
+    /// does or the table is empty. A main table of media codes one symbol
+    /// in several past nine bits, so the walk is not cold there, and a
+    /// call to it spilled the region's reader around every such code.
+    ///
+    /// **Why every index read here is the table's own.** The caller asks
+    /// only after the primary lookup missed, so `look`'s first nine bits
+    /// are a start at or past `covered`, the starts the short codes fill
+    /// (`build`), and every such start's `under` slot was written by the
+    /// table's LAST build: zero, or a block of `long` that build laid out.
+    /// An EMPTY table is the exception: its build writes neither level, so
+    /// they may hold an older build's entries, and it is answered as a
+    /// miss before either is read (its fault, `EmptyTable`, is
+    /// [`DecodeTable::region_miss`]'s). The block's index is read through
+    /// `get` all the same: a miss path pays the one compare, and no
+    /// `unsafe` rests on the argument above.
+    ///
+    /// Inside the region more than 15 bits are left in the block, so a
+    /// code found here is never past its end and needs no `remaining`
+    /// test (`bits.rs`, "THE FAST REGION").
+    #[cfg(feature = "parallel")]
+    #[inline(always)]
+    fn second_level_in_region(&self, look: u32) -> u32 {
+        if self.empty {
+            return HUFF_LUT_MISS;
+        }
+        let under = self.under[(look >> TAIL_BITS) as usize];
+        let width = under & ((1 << UNDER_WIDTH_BITS) - 1);
+        let tail = (look & ((1 << TAIL_BITS) - 1)) >> (TAIL_BITS - width);
+        self.long
+            .get((under >> UNDER_WIDTH_BITS) as usize + tail as usize)
+            .copied()
+            .unwrap_or(HUFF_LUT_MISS)
+    }
+
+    /// The entry of the code `look` (a 15 bit lookahead) begins, by either
+    /// level, or the miss: what a lookup at those bits reads, with no
+    /// reader. For building lookups from this one ([`Tables::fill_pairs`]).
+    #[cfg(feature = "parallel")]
+    fn entry_at(&self, look: u32) -> u32 {
+        let entry = self.lut[(look >> (LOOKAHEAD_BITS - HUFF_LUT_BITS as u32)) as usize];
+        if entry != HUFF_LUT_MISS {
+            return entry;
+        }
+        self.second_level_in_region(look)
+    }
+
+    /// The fault of a region lookup that found no code, out of line: the
+    /// same answer [`DecodeTable::lookup_long`] gives for its miss, with
+    /// `EmptyTable` first for an empty table.
+    #[cfg(feature = "parallel")]
+    #[cold]
+    #[inline(never)]
+    fn region_miss(&self, remaining: usize) -> crate::Error {
+        if self.empty {
+            fault::empty_table()
+        } else if remaining >= self.max_length {
+            fault::invalid_code()
+        } else {
+            fault::truncated()
+        }
     }
 
     /// The codes the primary lookup does not cover: lengths 10 to 15.
@@ -800,6 +894,18 @@ pub(crate) struct Tables {
     pub(crate) distance: DecodeTable,
     pub(crate) align: DecodeTable,
     pub(crate) length: DecodeTable,
+    /// The tape lanes' PAIR LOOKUP of the main table ([`Pairs`]), filled by
+    /// [`Tables::fill_pairs`] for a set the tape decodes and the gate
+    /// admits, and nothing anywhere else. The LAST field and one pointer
+    /// wide on purpose: the four tables keep the offsets they had without
+    /// it (`region_pairs::the_four_tables_keep_their_offsets`), and a set
+    /// the serial loop reads never allocates it. A table set whose main
+    /// table grew this lookup inside itself, 16 KiB in front of the
+    /// others, moved every later table, and the serial loop, whose
+    /// registers and cache lines are laid out around those offsets, lost
+    /// several percent at one worker for it.
+    #[cfg(feature = "parallel")]
+    pairs: Option<Box<Pairs>>,
 }
 
 /// Each table holding its own alphabet's memory ([`DecodeTable::holding`]),
@@ -811,7 +917,194 @@ impl Default for Tables {
             distance: DecodeTable::holding(DISTANCE_SLOTS_V1),
             align: DecodeTable::holding(ALIGN_SYMBOLS),
             length: DecodeTable::holding(LENGTH_SYMBOLS),
+            #[cfg(feature = "parallel")]
+            pairs: None,
         }
+    }
+}
+
+/// A pair lookup of nothing but misses: what a region with no pair lookup
+/// is handed, so its `PAIRS = false` instance has a reference to hold and
+/// never reads it.
+#[cfg(feature = "parallel")]
+pub(crate) static NO_PAIRS: [u32; 1 << PAIR_BITS] = [HUFF_LUT_MISS; 1 << PAIR_BITS];
+
+/// THE FILL'S FLOOR: the fewest symbol bits the first block of a table set
+/// must have left after its tables for the tape to fill the set's pair
+/// lookup. A fill reads the main table some 8192 times; a set whose block
+/// is a few thousand symbols long pays that for little or nothing (a
+/// skewed literal member written in 24 KiB blocks counted 14 percent MORE
+/// instructions with a fill per set), and at 32 KiB, some 50,000 symbols,
+/// it is a few percent of the block's own lookups. A set below the floor
+/// takes the region with no pairs, exactly as before them.
+#[cfg(feature = "parallel")]
+pub(crate) const PAIRS_FILL_BITS: usize = 32 << 13;
+
+/// WHETHER A SET'S PAIR LOOKUP PAYS FOR ITSELF, asked where the tape builds
+/// a set, with the symbol bits its first block has left: the block is past
+/// [`PAIRS_FILL_BITS`], and the build runs on a tape lane's own thread or
+/// a worker of the pool a wave runs on, never on the caller's thread.
+///
+/// **Why not on the caller's thread.** A read at one worker decodes its
+/// tapes on the caller's own thread, between the passes that apply them
+/// to the window, so the lookup's 16 KiB shares that thread's first level
+/// cache with the window's matches. Timed on real proteins at -m3 on an
+/// M3 Ultra, the lookup took 9.7 percent off the wall at four workers and
+/// put 1.8 percent on at one, with the same tables. A set built on the
+/// caller's thread keeps the region without pairs, which reads the same
+/// codes to the same tape.
+#[cfg(feature = "parallel")]
+#[inline]
+pub(crate) fn pairs_pay(block_bits_left: usize) -> bool {
+    block_bits_left >= PAIRS_FILL_BITS
+        && (ON_TAPE_LANE.with(std::cell::Cell::get) || rayon::current_thread_index().is_some())
+}
+
+#[cfg(feature = "parallel")]
+thread_local! {
+    /// Whether this thread is one of the tape decode's own lanes
+    /// ([`enter_tape_lane`]): a decode-ahead lane or a member's scoped
+    /// lane. The caller's thread, which is where a one-worker read decodes
+    /// its tapes, never is; a wave's pool workers are asked of `rayon`.
+    static ON_TAPE_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark this thread a tape lane, once, at the top of the lane's body. The
+/// lane's thread decodes tapes and applies none, so a pair lookup there has
+/// its cache to itself ([`pairs_pay`]).
+#[cfg(feature = "parallel")]
+pub(crate) fn enter_tape_lane() {
+    ON_TAPE_LANE.with(|lane| lane.set(true));
+}
+
+/// THE PAIR MASS FLOOR: the fewest PAIR entries, of 4096, a set's pair
+/// lookup must hold for the tape to fill it ([`DecodeTable::pair_mass`]),
+/// one start in eight.
+///
+/// **Why a floor on the mass, and not only on the shortest literal.** A
+/// table whose shortest literal is six bits passes the length test, yet
+/// only two six bit literals make a pair there. A 64 MiB text member
+/// written at -m5 with a 128 KiB dictionary has such tables in nearly
+/// every set (a mass of 9 in most of its 672 sets): the fill and the
+/// region's extra read of a lookup that is almost all misses put 5.6 to
+/// 5.8 percent on its instructions at four workers and at the default
+/// width, and some 3 to 4 percent on its wall, and with no fill it reads
+/// level with the decode before the lookup. A member of mostly literals
+/// four and five bits long, which is what the lookup is for, holds a mass
+/// in the thousands.
+#[cfg(feature = "parallel")]
+pub(crate) const PAIR_MASS_FLOOR: u64 = 1 << (PAIR_BITS - 3);
+
+/// How many bits a [`Pairs`] entry is indexed by: the next twelve.
+#[cfg(feature = "parallel")]
+pub(crate) const PAIR_BITS: u32 = 12;
+
+/// The flag of a PAIR entry: two literal codes, both inside the twelve bits
+/// the entry is indexed by. Bit 30 is the distance table's out of range
+/// flag, which no main table entry carries.
+#[cfg(feature = "parallel")]
+pub(crate) const PAIR_FLAG: u32 = 1 << 30;
+
+/// THE PAIR LOOKUP: for every twelve bit start, what the main table's
+/// lookups read there, one or two symbols at once.
+///
+/// Each entry is one of three things, decided exactly as two lookups one
+/// after the other would decide it ([`Tables::fill_pairs`]):
+/// - a PAIR, when the start begins a literal code and the bits after it
+///   begin a second literal code, both inside the twelve: the literal bit,
+///   [`PAIR_FLAG`], the first literal in bits 8 to 15, the second in 16 to
+///   23 and the two lengths' sum in the low byte;
+/// - the first code's own entry, unchanged, when that code is twelve bits
+///   or shorter and no pair follows it;
+/// - the miss, when the first code is longer than twelve bits or no code
+///   begins the start (a reader asks the table's own lookup then).
+///
+/// A literal code is at most twelve bits long only where the table's
+/// shortest literal leaves room for a second, which is the gate
+/// [`Tables::fill_pairs`] asks first.
+#[cfg(feature = "parallel")]
+pub(crate) struct Pairs {
+    entries: [u32; 1 << PAIR_BITS],
+    /// Whether `entries` is the CURRENT main table's: cleared by every
+    /// [`Tables::read`], set by a fill.
+    ready: bool,
+}
+
+#[cfg(feature = "parallel")]
+impl Tables {
+    /// FILL THE PAIR LOOKUP for a set the tape decodes: only where the main
+    /// table has codes, its shortest literal leaves room for a second in
+    /// twelve bits (six bits or fewer), its pair mass reaches
+    /// [`PAIR_MASS_FLOOR`], and it has fewer than `batch_gate` eight bit
+    /// literal codes (the literal batch's gate, which the tape passes in: a
+    /// set with that many is decoded by the batch, whose regions read no
+    /// pairs). Any other set is left with no lookup, so a set the gate
+    /// refuses pays its tests and nothing more, and a media set the batch
+    /// takes builds nothing it would never read.
+    ///
+    /// Each entry is two of the table's own lookups one after the other,
+    /// read with no reader ([`DecodeTable::entry_at`]): 4096 starts, about
+    /// 8192 table reads, once a table set.
+    pub(crate) fn fill_pairs(&mut self, batch_gate: usize) {
+        if let Some(pairs) = self.pairs.as_deref_mut() {
+            pairs.ready = false;
+        }
+        let main = &self.main;
+        let shortest = main.shortest_literal();
+        if main.is_empty()
+            || !(1..=PAIR_BITS / 2).contains(&shortest)
+            || main.literals_of_length(8) >= batch_gate
+            || main.pair_mass() < PAIR_MASS_FLOOR
+        {
+            return;
+        }
+        let pairs = self.pairs.get_or_insert_with(|| {
+            Box::new(Pairs {
+                entries: [HUFF_LUT_MISS; 1 << PAIR_BITS],
+                ready: false,
+            })
+        });
+        let shift = LOOKAHEAD_BITS - PAIR_BITS;
+        for (start, slot) in pairs.entries.iter_mut().enumerate() {
+            let start = start as u32;
+            let first = main.entry_at(start << shift);
+            let first_bits = first & 0xff;
+            *slot = if first == HUFF_LUT_MISS || first_bits > PAIR_BITS {
+                HUFF_LUT_MISS
+            } else if first & HUFF_LUT_LITERAL_BIT != 0 && first_bits + shortest <= PAIR_BITS {
+                // The bits after the first code, the rest of the twelve
+                // and zeroes past them: a second code is taken only where
+                // it ends inside the twelve, so the zeroes decide nothing.
+                let rest = (start << first_bits) & ((1 << PAIR_BITS) - 1);
+                let second = main.entry_at(rest << shift);
+                let both = first_bits + (second & 0xff);
+                if second != HUFF_LUT_MISS
+                    && second & HUFF_LUT_LITERAL_BIT != 0
+                    && both <= PAIR_BITS
+                {
+                    HUFF_LUT_LITERAL_BIT
+                        | PAIR_FLAG
+                        | ((second >> 8) & 0xff) << 16
+                        | ((first >> 8) & 0xff) << 8
+                        | both
+                } else {
+                    first
+                }
+            } else {
+                first
+            };
+        }
+        pairs.ready = true;
+    }
+
+    /// The pair lookup, where the last [`Tables::fill_pairs`] filled it for
+    /// these tables; asked once a block.
+    #[inline(always)]
+    pub(crate) fn pairs(&self) -> Option<&[u32; 1 << PAIR_BITS]> {
+        self.pairs
+            .as_deref()
+            .filter(|pairs| pairs.ready)
+            .map(|pairs| &pairs.entries)
     }
 }
 
@@ -856,6 +1149,12 @@ impl Tables {
         algorithm: u8,
         scratch: &mut TableScratch,
     ) -> Result<()> {
+        // A pair lookup filled for the tables this read replaces is not
+        // these tables': cleared before anything can fail.
+        #[cfg(feature = "parallel")]
+        if let Some(pairs) = self.pairs.as_deref_mut() {
+            pairs.ready = false;
+        }
         read_sending_code(bits, &mut scratch.levels)?;
         scratch.level_table.build(&scratch.levels, Role::Plain)?;
 
@@ -1506,5 +1805,395 @@ mod kept_storage {
             assert!(!table.serial_full_byte(), "{list:?}");
             assert_eq!(table.serial_single_gap(), gap, "{list:?}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod region_lookups {
+    use super::*;
+
+    /// Lengths from a small xorshift, `dense` of four symbols coded: sparse
+    /// to full, often incomplete, sometimes refused, now and then empty.
+    fn list(seed: u32, n: usize, dense: u32) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2_654_435_761) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if x % 4 < dense {
+                    (x >> 8) as u8 % 16
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
+    /// Bytes from the same xorshift: the payload every lookup reads.
+    fn payload(seed: u32, n: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2_246_822_519) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 7) as u8
+            })
+            .collect()
+    }
+
+    /// Every region lookup against the checked one, at every bit of the
+    /// region: the same entry and the reader at the same bit, or the same
+    /// fault. `lookup_filled_in_region` is asked of a table with codes only,
+    /// as its callers ask it.
+    fn agree(table: &DecodeTable, data: &[u8]) -> usize {
+        let fresh = BitReader::new(data, data.len() * 8);
+        let mut asked = 0;
+        for pos in 0.. {
+            let mut checked = fresh;
+            checked.seek(pos);
+            if checked.next_byte() >= checked.fast_end() {
+                break;
+            }
+            let at = |reader: &BitReader<'_>| reader.position();
+            let text = |err: crate::Error| format!("{err:?}");
+            let want = table
+                .lookup(&mut checked)
+                .map(|entry| (entry, at(&checked)))
+                .map_err(text);
+
+            let mut region = fresh;
+            region.seek(pos);
+            let got = table
+                .lookup_in_region(&mut region)
+                .map(|entry| (entry, at(&region)))
+                .map_err(text);
+            assert_eq!(got, want, "lookup_in_region at bit {pos}");
+
+            let mut raw = fresh;
+            raw.seek(pos);
+            raw.ensure_in_region(15);
+            let got = table
+                .lookup_raw_in_region(table.region_lookup(), &mut raw)
+                .map(|entry| (entry, at(&raw)))
+                .map_err(text);
+            assert_eq!(got, want, "lookup_raw_in_region at bit {pos}");
+
+            if !table.is_empty() {
+                let mut filled = fresh;
+                filled.seek(pos);
+                let got = table
+                    .lookup_filled_in_region(&mut filled)
+                    .map(|entry| (entry, at(&filled)))
+                    .map_err(text);
+                assert_eq!(got, want, "lookup_filled_in_region at bit {pos}");
+            }
+            asked += 1;
+        }
+        asked
+    }
+
+    /// The region's inlined second level answers what the checked walk
+    /// does: for every table shape (codes of nine bits or fewer only, long
+    /// codes under one start or many, incomplete lists whose unused space
+    /// a lookup lands in, a single code, no code), at every bit alignment,
+    /// for each role, and for a table built over another, so a level the
+    /// last build did not write is never what answers.
+    #[test]
+    fn a_region_lookup_answers_what_the_checked_one_does() {
+        let mut table = DecodeTable::default();
+        let mut shapes = 0;
+        for seed in 1..400u32 {
+            let role = [Role::Main, Role::Distance, Role::Plain][seed as usize % 3];
+            let n = [306, 64, 20, 2][seed as usize % 4];
+            let lengths = list(seed, n, 1 + seed % 4);
+            if table.build(&lengths, role).is_err() {
+                continue;
+            }
+            let data = payload(seed, 96);
+            assert!(agree(&table, &data) > 8 * 48);
+            shapes += 1;
+        }
+        assert!(shapes > 100, "only {shapes} tables built");
+    }
+
+    /// AN EMPTY TABLE BUILT OVER ONE WITH LONG CODES: its build writes
+    /// neither level, so they hold the older table's blocks; every region
+    /// lookup still answers `EmptyTable`, the one-symbol table built after
+    /// it answers its code, and a table with no long code built over one
+    /// with them answers no long entry.
+    #[test]
+    fn an_empty_build_over_long_codes_answers_empty_in_the_region() {
+        // One code of one bit, 256 of ten and 49 of fifteen: incomplete,
+        // and every lookahead whose first bit is set begins a long code or
+        // the unused space past them, so half the region's bits ask the
+        // second level.
+        let mut long = vec![10u8; 306];
+        long[0] = 1;
+        long[257..].fill(15);
+        let data = payload(7, 96);
+        let mut table = DecodeTable::default();
+        table.build(&long, Role::Main).unwrap();
+        assert!(table.long.len() > 128);
+        agree(&table, &data);
+        table.build(&[0u8; 306], Role::Main).unwrap();
+        assert!(table.is_empty());
+        let mut reader = BitReader::new(&data, data.len() * 8);
+        let empty = format!("{:?}", fault::empty_table());
+        let got = table.lookup_in_region(&mut reader);
+        assert_eq!(got.map_err(|err| format!("{err:?}")), Err(empty.clone()));
+        let got = table.lookup_raw_in_region(table.region_lookup(), &mut reader);
+        assert_eq!(got.map_err(|err| format!("{err:?}")), Err(empty));
+        agree(&table, &data);
+        let mut one = vec![0u8; 306];
+        one[65] = 1;
+        table.build(&one, Role::Main).unwrap();
+        agree(&table, &data);
+        table.build(&long, Role::Main).unwrap();
+        table.build(&[4u8; 16], Role::Main).unwrap();
+        agree(&table, &data);
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod region_pairs {
+    use super::*;
+
+    /// A main table's lengths from a xorshift: every symbol coded in
+    /// `shortest` to 15 bits, about one in `sparse` not at all; an
+    /// oversubscribed list is refused by `build` and skipped by the caller.
+    fn list(seed: u32, shortest: u32, sparse: u32) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2_654_435_761) | 1;
+        (0..MAIN_SYMBOLS)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if (x >> 4).is_multiple_of(sparse) {
+                    0
+                } else {
+                    (shortest + (x >> 12) % (16 - shortest)) as u8
+                }
+            })
+            .collect()
+    }
+
+    /// A length list built by Kraft's sum from the short end: `literals`
+    /// literals at the lengths `short` gives, cycling, then the controls at
+    /// fifteen bits while the code space lasts. Complete or nearly so, so
+    /// pairs are common.
+    fn skewed(short: &[u8], literals: usize) -> Vec<u8> {
+        let mut lengths = vec![0u8; MAIN_SYMBOLS];
+        let mut room: u64 = 1 << 15;
+        for (symbol, length) in lengths.iter_mut().enumerate() {
+            let want = if symbol < literals {
+                short[symbol % short.len()]
+            } else {
+                15
+            };
+            let cost = 1u64 << (15 - want);
+            if cost <= room {
+                *length = want;
+                room -= cost;
+            }
+        }
+        lengths
+    }
+
+    /// What two of the table's lookups one after the other read at the
+    /// twelve bit `start` (zeroes after it): the pair, the first code's
+    /// entry, or the miss, as [`Pairs`] defines them.
+    fn by_two_lookups(main: &DecodeTable, start: u32) -> u32 {
+        let data = [
+            (start >> 4) as u8,
+            ((start & 0xf) << 4) as u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut bits = BitReader::new(&data, data.len() * 8);
+        let Ok(first) = main.lookup_filled(&mut bits) else {
+            return HUFF_LUT_MISS;
+        };
+        let first_bits = first & 0xff;
+        if first_bits > PAIR_BITS {
+            return HUFF_LUT_MISS;
+        }
+        if first & HUFF_LUT_LITERAL_BIT == 0 {
+            return first;
+        }
+        match main.lookup_filled(&mut bits) {
+            Ok(second)
+                if second & HUFF_LUT_LITERAL_BIT != 0
+                    && first_bits + (second & 0xff) <= PAIR_BITS =>
+            {
+                HUFF_LUT_LITERAL_BIT
+                    | PAIR_FLAG
+                    | ((second >> 8) & 0xff) << 16
+                    | ((first >> 8) & 0xff) << 8
+                    | (first_bits + (second & 0xff))
+            }
+            _ => first,
+        }
+    }
+
+    /// THE PAIR LOOKUP IS TWO LOOKUPS: on all 4096 starts of every table a
+    /// fill admits, the entry is what two of the main table's own lookups
+    /// one after the other read, pair, single or miss; and a fill the gate
+    /// refuses leaves no lookup.
+    #[test]
+    fn every_pair_entry_is_two_lookups_on_every_start() {
+        let mut tables = Tables::default();
+        let mut filled = 0;
+        let mut refused_by_mass = 0;
+        let mut pairs_seen = 0usize;
+        let mut lists: Vec<Vec<u8>> = Vec::new();
+        for seed in 1..60u32 {
+            lists.push(list(seed, 1 + seed % 6, 2 + seed % 5));
+        }
+        for short in [
+            &[4u8, 5, 6, 7][..],
+            &[3, 6, 9, 12],
+            &[2, 9, 10, 11],
+            &[6, 6, 7, 13],
+            &[6, 7, 8, 9, 10],
+        ] {
+            lists.push(skewed(short, 256));
+            lists.push(skewed(short, 120));
+        }
+        for lengths in &lists {
+            let mut read = vec![0u8; lengths.len()];
+            read.copy_from_slice(lengths);
+            if tables.main.build(&read, Role::Main).is_err() {
+                continue;
+            }
+            tables.fill_pairs(usize::MAX);
+            let shortest = tables.main.shortest_literal();
+            // The mass is the count of PAIR entries two lookups read, on
+            // every table, filled or refused.
+            let wants: Vec<u32> = if tables.main.is_empty() {
+                Vec::new()
+            } else {
+                (0..1u32 << PAIR_BITS)
+                    .map(|start| by_two_lookups(&tables.main, start))
+                    .collect()
+            };
+            let counted = wants.iter().filter(|&&want| want & PAIR_FLAG != 0).count();
+            if !tables.main.is_empty() {
+                assert_eq!(
+                    tables.main.pair_mass(),
+                    counted as u64,
+                    "the mass is the count"
+                );
+            }
+            let Some(pairs) = tables.pairs() else {
+                assert!(
+                    tables.main.is_empty()
+                        || !(1..=6).contains(&shortest)
+                        || (counted as u64) < PAIR_MASS_FLOOR,
+                    "a table the gate admits has its lookup"
+                );
+                refused_by_mass +=
+                    usize::from((1..=6).contains(&shortest) && (counted as u64) < PAIR_MASS_FLOOR);
+                continue;
+            };
+            filled += 1;
+            assert!(counted as u64 >= PAIR_MASS_FLOOR);
+            for (start, &want) in wants.iter().enumerate() {
+                assert_eq!(pairs[start], want, "start {start:#05x}");
+            }
+            pairs_seen += counted;
+            // The batch's gate: a table with that many eight bit literal
+            // codes gets none.
+            tables.fill_pairs(tables.main.literals_of_length(8));
+            assert!(tables.pairs().is_none());
+        }
+        assert!(filled >= 12, "only {filled} tables filled");
+        assert!(
+            refused_by_mass >= 2,
+            "only {refused_by_mass} refused by the mass"
+        );
+        assert!(pairs_seen >= 10_000, "only {pairs_seen} pairs");
+    }
+
+    /// A TEXT-LIKE TABLE GETS NO LOOKUP: a shortest literal of six bits
+    /// passes the length test, but with few six bit literals the pair mass
+    /// is under the floor, so the fill leaves the set with none.
+    #[test]
+    fn a_table_of_few_pairs_gets_no_lookup() {
+        // Eight literals at six bits, the rest at nine and ten, the
+        // controls at fifteen: pairs only of two six bit codes, 8 * 8 = 64.
+        let text_like = |six: u8| {
+            let mut lengths = vec![0u8; MAIN_SYMBOLS];
+            for (symbol, length) in lengths.iter_mut().enumerate().take(256) {
+                *length = match symbol {
+                    0..8 => six,
+                    8..120 => 9,
+                    _ => 10,
+                };
+            }
+            for length in &mut lengths[256..300] {
+                *length = 15;
+            }
+            lengths
+        };
+        let mut tables = Tables::default();
+        tables.main.build(&text_like(6), Role::Main).unwrap();
+        assert_eq!(tables.main.shortest_literal(), 6);
+        assert_eq!(tables.main.pair_mass(), 64);
+        tables.fill_pairs(usize::MAX);
+        assert!(tables.pairs().is_none());
+        // The same table with those eight literals four bits long passes.
+        tables.main.build(&text_like(4), Role::Main).unwrap();
+        assert!(tables.main.pair_mass() >= PAIR_MASS_FLOOR);
+        tables.fill_pairs(usize::MAX);
+        assert!(tables.pairs().is_some());
+    }
+
+    /// A read of new tables leaves the old lookup unused, even where the
+    /// read fails part way.
+    #[test]
+    fn a_read_clears_the_pair_lookup() {
+        let mut tables = Tables::default();
+        tables
+            .main
+            .build(&skewed(&[4, 5], 256), Role::Main)
+            .unwrap();
+        tables.fill_pairs(usize::MAX);
+        assert!(tables.pairs().is_some());
+        let data = [0xffu8; 4];
+        let mut bits = BitReader::new(&data, 32);
+        let mut scratch = TableScratch::default();
+        let _ = tables.read(&mut bits, 0, &mut scratch);
+        assert!(tables.pairs().is_none());
+    }
+
+    /// THE FOUR TABLES KEEP THEIR OFFSETS: the pair lookup is one pointer
+    /// after them, so the serial loop's view of a table set is the one it
+    /// had without it.
+    #[test]
+    fn the_four_tables_keep_their_offsets() {
+        use std::mem::{offset_of, size_of};
+        let table = size_of::<DecodeTable>();
+        let mut at = [
+            offset_of!(Tables, main),
+            offset_of!(Tables, distance),
+            offset_of!(Tables, align),
+            offset_of!(Tables, length),
+        ];
+        at.sort_unstable();
+        assert_eq!(at, [0, table, 2 * table, 3 * table]);
+        assert_eq!(offset_of!(Tables, main), 0);
+        assert_eq!(offset_of!(Tables, distance), table);
+        assert_eq!(offset_of!(Tables, align), 2 * table);
+        assert_eq!(offset_of!(Tables, length), 3 * table);
+        assert_eq!(offset_of!(Tables, pairs), 4 * table);
+        assert_eq!(size_of::<Tables>(), 4 * table + size_of::<usize>());
     }
 }

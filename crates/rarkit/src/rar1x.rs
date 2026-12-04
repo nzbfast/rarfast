@@ -197,7 +197,18 @@ impl Rar1x {
         if let Some(fault) = hold.fault {
             return Err(fault);
         }
-        ran.and(settled)
+        match (ran, settled) {
+            // A caller that failed or cancelled while the held bytes were
+            // handed over is the operation's, and outranks the member's
+            // own fault (`read::extract::ends_operation`).
+            (Err(fault), Err(refused))
+                if crate::read::extract::ends_operation(&refused)
+                    && !crate::read::extract::ends_operation(&fault) =>
+            {
+                Err(refused)
+            }
+            (ran, settled) => ran.and(settled),
+        }
     }
 }
 

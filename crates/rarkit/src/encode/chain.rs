@@ -55,7 +55,7 @@
 //! is a small part of the pass, and it is dealt across shares that never
 //! touch each other's heads.
 
-use crate::carry::h_ours::codec::rar50::tree::empty_slots;
+use crate::carry::h_ours::codec::rar50::tree::{empty_slots, prefetch};
 // THE COMPARE of a chain search and of the parse (`encode::lz` takes it
 // from here), by architecture, the same in every build of each:
 //
@@ -873,10 +873,13 @@ impl Links {
         if limit < 4 || at + 4 > span.len() {
             return 0;
         }
+        // THE BOUND, ONCE: every caller's limit already stops at the span's
+        // end; held to it here it is what every load below rests on.
+        let limit = limit.min(span.len() - at);
         let word = u32::from_le_bytes(span[at..at + 4].try_into().unwrap());
         let mut kept = 0;
         let mut best = 3usize;
-        let mut link = self.slots[at & self.mask].load(Ordering::Relaxed);
+        let mut link = self.link(at);
         #[cfg(feature = "pair-census")]
         census::add(&census::SINGLES, 1);
         for step in 0..depth {
@@ -884,7 +887,9 @@ impl Links {
                 break;
             }
             let candidate = link as usize - 1;
-            let distance = at - candidate;
+            // Wrapping, so that a link naming a later position (none
+            // does) lands past the reach as it did in a release build.
+            let distance = at.wrapping_sub(candidate);
             if distance > self.near {
                 if self.far != 0 {
                     // Eight words of arguments, so that the hand-over is
@@ -902,12 +907,13 @@ impl Links {
             }
             #[cfg(feature = "pair-census")]
             census::add(&census::SINGLE_LINKS, 1);
+            // The next link, loaded before the compare on Apple silicon
+            // (see [`Links::step`]).
+            #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+            let next = self.link(candidate);
             // The byte a longer match must have is the cheapest test there
             // is, and it rejects nearly every candidate that cannot win.
-            if best < limit
-                && span[candidate + best] == span[at + best]
-                && u32::from_le_bytes(span[candidate..candidate + 4].try_into().unwrap()) == word
-            {
+            if best < limit && guards_pass(span, candidate, at, best, word) {
                 let length = common_prefix(span, candidate, at, 4, limit);
                 if length > best {
                     best = length;
@@ -922,7 +928,14 @@ impl Links {
                     }
                 }
             }
-            link = self.slots[candidate & self.mask].load(Ordering::Relaxed);
+            #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+            {
+                link = next;
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+            {
+                link = self.link(candidate);
+            }
         }
         kept
     }
@@ -1073,9 +1086,9 @@ impl Links {
         [first.kept, second.kept]
     }
 
-    /// Load what the first step of a walk at `at` will read, where its
+    /// Ask for what the first step of a walk at `at` will read, where its
     /// first candidate is within reach: that candidate's bytes and its
-    /// link. Nothing is kept: the loads are there so the lines are in
+    /// link. Nothing is read: the prefetches are there so the lines are in
     /// cache when the parse comes to `at`, where they are the walk's first
     /// dependent loads. A position the parse skips, or one past the
     /// span, costs a load or two and moves nothing.
@@ -1092,8 +1105,10 @@ impl Links {
             return;
         }
         let candidate = link - 1;
-        std::hint::black_box(span[candidate + 3]);
-        std::hint::black_box(self.slots[candidate & self.mask].load(Ordering::Relaxed));
+        // Prefetches, which retire without waiting for their lines
+        // (`tree::prefetch`); the bounds are checked as the loads were.
+        prefetch(std::ptr::from_ref(&span[candidate + 3]));
+        prefetch(self.slots[candidate & self.mask].as_ptr().cast_const());
     }
 
     /// A walk at `at` about to follow its first link, or one already
@@ -1116,9 +1131,11 @@ impl Links {
         }
         Walk {
             at,
-            limit,
+            // Held to the span's end, as `search` holds it: what `step`'s
+            // loads rest on.
+            limit: limit.min(span.len() - at),
             word: u32::from_le_bytes(span[at..at + 4].try_into().unwrap()),
-            link: self.slots[at & self.mask].load(Ordering::Relaxed),
+            link: self.link(at),
             left: depth,
             far_left: 0,
             best: 3,
@@ -1137,7 +1154,7 @@ impl Links {
             return;
         }
         let candidate = walk.link as usize - 1;
-        let distance = walk.at - candidate;
+        let distance = walk.at.wrapping_sub(candidate);
         if distance > self.near {
             // As `search` ends: at the near bound, which is the reach
             // unless the chains have a FAR-LINK BUDGET. What the walk had
@@ -1152,10 +1169,33 @@ impl Links {
         {
             walk.followed += 1;
         }
-        if walk.best < walk.limit
-            && span[candidate + walk.best] == span[walk.at + walk.best]
-            && u32::from_le_bytes(span[candidate..candidate + 4].try_into().unwrap()) == walk.word
-        {
+        // THE NEXT LINK, ON APPLE SILICON LOADED BEFORE THE COMPARE: its address
+        // is known once the distance test passes, and loaded here the slot
+        // is on its way while the candidate's bytes are tested, where after
+        // the tests it waits on their branches. A walk the compare ends
+        // (`enough`, or the limit) loads one slot it never follows; the
+        // candidate is within reach, so the slot is one `search` may read
+        // (the module's notes). No answer moves: the same slot is read
+        // either way and nothing is written between.
+        //
+        // Apple silicon only, by measurement (7 Nov 2026, an Apple M3
+        // Ultra, the build before this change against this one with a
+        // byte-copy null, K=11 rotated, 25 create rows: text, machine
+        // code, a mixed set and a tree of 4,000 small files, levels 1 to
+        // 5, one thread and eight, solid and not). Profile-guided builds
+        // (one checked release-pgo draw each): text level 4 at one thread
+        // 0.975 of the earlier wall and level 5 at eight 0.973, small
+        // files 0.982 to 0.989, the other rows from level 2 up 0.984 to
+        // 1.002, level 1 1.000 to 1.005, none above 1.005 (null 0.995 to
+        // 1.009); plain builds alike. Cycles fall with the wall although
+        // 0.6 to 2.9 percent MORE instructions retire. On x86-64 the same
+        // change retired 1.4 to 7.1 percent more instructions from level
+        // 2 up (an EPYC 9354P VPS, whose walls could not resolve 2
+        // percent), so there the load stays after the compare; aarch64 off
+        // Apple (Graviton, Neoverse) has no row and keeps it there too.
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        let next = self.link(candidate);
+        if walk.best < walk.limit && guards_pass(span, candidate, walk.at, walk.best, walk.word) {
             let length = common_prefix(span, candidate, walk.at, 4, walk.limit);
             if length > walk.best {
                 walk.best = length;
@@ -1171,7 +1211,68 @@ impl Links {
                 }
             }
         }
-        walk.link = self.slots[candidate & self.mask].load(Ordering::Relaxed);
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        {
+            walk.link = next;
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+        {
+            walk.link = self.link(candidate);
+        }
+    }
+
+    /// The link in `at`'s slot, with no check: the slot index is masked,
+    /// and the mask is one less than the slot count.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn link(&self, at: usize) -> u32 {
+        debug_assert_eq!(self.slots.len(), self.mask + 1);
+        // SAFETY: `at & self.mask <= self.mask < self.slots.len()`. The
+        // slot count is a power of two and `mask` is that count less one,
+        // both set together where the links are built (`Chains::new`, the
+        // only place a `Links` is made), and neither changes after: the
+        // fields are private to this module and nothing here reassigns them.
+        unsafe {
+            self.slots
+                .get_unchecked(at & self.mask)
+                .load(Ordering::Relaxed)
+        }
+    }
+}
+
+/// THE GUARDS of a chain candidate, with no check a load: the byte a
+/// longer match than `best` must have, then the candidate's first four
+/// bytes against `word`, those at `at`.
+///
+/// `best < limit`, where `at + limit <= span.len()` (the search held its
+/// limit to the span), and the candidate lies at or before `at`: its
+/// distance, `at` less the candidate taken wrapping, was within the near
+/// bound. With a 64-bit `usize` a candidate past `at` (a link is a `u32`,
+/// so less than 2^32 past) wraps to more than 2^64 - 2^32, far past any
+/// near bound, which is at most a dictionary; so every byte read here lies
+/// inside the span. A narrower `usize` has no such room, and there the
+/// loads are checked.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn guards_pass(span: &[u8], candidate: usize, at: usize, best: usize, word: u32) -> bool {
+    #[cfg(target_pointer_width = "64")]
+    {
+        debug_assert!(candidate <= at && at + best < span.len() && best >= 3);
+        let base = span.as_ptr();
+        // SAFETY: `candidate <= at` and `at + best < span.len()` (the
+        // proof above, on this width), so `candidate + best` and `at +
+        // best` are inside the span, and with `best >= 3` so is
+        // `candidate + 3`: the four bytes at `candidate` and the two single
+        // bytes are all readable.
+        unsafe {
+            base.add(candidate + best).read() == base.add(at + best).read()
+                && u32::from_le(base.add(candidate).cast::<u32>().read_unaligned()) == word
+        }
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        span[candidate + best] == span[at + best]
+            && u32::from_le_bytes(span[candidate..candidate + 4].try_into().unwrap()) == word
     }
 }
 
@@ -1583,5 +1684,180 @@ fn join(
         let last = slot.load(Ordering::Relaxed);
         slot.store(heads[bucket], Ordering::Relaxed);
         heads[bucket] = last;
+    }
+}
+
+/// The walk with every load checked, a byte at a time: what
+/// [`Links::search`] and [`Links::search_pair`] must answer.
+#[cfg(test)]
+mod checked_walk_tests {
+    use super::*;
+
+    /// [`Links::search`] as it read before its loads went unchecked: slice
+    /// indexed slots and bytes, the compare a byte at a time, and the far
+    /// links under a budget followed as [`Links::search_far`] follows them.
+    fn search_checked(
+        links: &Links,
+        span: &[u8],
+        at: usize,
+        limit: usize,
+        depth: u32,
+        enough: usize,
+    ) -> Vec<(u32, u32)> {
+        if limit < 4 || at + 4 > span.len() {
+            return Vec::new();
+        }
+        let slot = |at: usize| links.slots[at & links.mask].load(Ordering::Relaxed);
+        let mut found: Vec<(u32, u32)> = Vec::new();
+        let mut best = 3usize;
+        let mut link = slot(at);
+        let mut far_steps: Option<u32> = None;
+        let mut left = depth;
+        while left != 0 && link != 0 {
+            let candidate = link as usize - 1;
+            let distance = at - candidate;
+            if distance > links.reach {
+                break;
+            }
+            if distance > links.near {
+                match far_steps {
+                    None if links.far != 0 => far_steps = Some(left.min(links.far)),
+                    None => break,
+                    Some(_) => {}
+                }
+            }
+            if best < limit
+                && span[candidate + best] == span[at + best]
+                && span[candidate..candidate + 4] == span[at..at + 4]
+            {
+                let mut length = 4;
+                while length != limit && span[candidate + length] == span[at + length] {
+                    length += 1;
+                }
+                if length > best {
+                    best = length;
+                    if found.len() == FOUND_MAX {
+                        found.pop();
+                    }
+                    found.push((distance as u32, length as u32));
+                    if length >= enough || length == limit {
+                        break;
+                    }
+                }
+            }
+            left -= 1;
+            if let Some(steps) = far_steps.as_mut() {
+                *steps -= 1;
+                if *steps == 0 {
+                    break;
+                }
+            }
+            link = slot(candidate);
+        }
+        found
+    }
+
+    fn sample(len: usize, seed: u64) -> Vec<u8> {
+        // Text of a small vocabulary (deep buckets, long matches), a run
+        // of one byte (matches to the limit) and noise, by turns.
+        let mut out = Vec::with_capacity(len + 4096);
+        let mut state = seed | 1;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let words: [&[u8]; 8] = [
+            b"the ", b"chain ", b"walk ", b"of ", b"links ", b"and ", b"bytes ", b"theirs ",
+        ];
+        while out.len() < len {
+            match next() % 5 {
+                0 => out.resize(out.len() + (next() % 700) as usize, b'z'),
+                1 => {
+                    for _ in 0..(next() % 300) {
+                        out.push(next() as u8);
+                    }
+                }
+                _ => {
+                    for _ in 0..(next() % 400) {
+                        out.extend_from_slice(words[(next() % 8) as usize]);
+                    }
+                }
+            }
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// At every position, to the span's last bytes, at the depths and stops
+    /// the parses use, with limits at, below and past the span's end, with
+    /// and without a far-link budget, the unchecked single and paired
+    /// searches give the checked walk's list.
+    #[test]
+    fn the_unchecked_walks_give_the_checked_walks_lists() {
+        let mut span = sample(200 << 10, 3);
+        // A second copy past the far bound, so the budget has far links.
+        span.extend_from_slice(&sample(FAR_FROM + (8 << 10), 4));
+        let again = span.len();
+        span.extend_from_within(..60 << 10);
+        let mut chains = Chains::new(4 << 20, span.len(), usize::MAX, KEY_SHORT);
+        chains.links.insert(&mut chains.heads, &span, 0..span.len());
+        let mut compared = 0usize;
+        for budget in [None, Some(1), Some(3)] {
+            chains.links.set_far_budget(budget);
+            let links = &chains.links;
+            for (depth, enough) in [(1u32, 32usize), (12, 64), (64, 256)] {
+                let positions = (0..20_000)
+                    .chain(again..again + 30_000)
+                    .chain(span.len() - 600..span.len());
+                for at in positions {
+                    // A limit past the span's end is one no caller asks
+                    // (the checked walk would panic there): each is held to it.
+                    let room = |at: usize| span.len().saturating_sub(at);
+                    for want_limit in [258, usize::MAX, 4096, 7] {
+                        let limit = want_limit.min(room(at));
+                        let limit_also = want_limit.min(room(at + 1));
+                        let want = search_checked(links, &span, at, limit, depth, enough);
+                        let mut found = [Found::default(); FOUND_MAX];
+                        let kept = links.search(&span, at, limit, depth, enough, &mut found);
+                        let got: Vec<_> = found[..kept]
+                            .iter()
+                            .map(|f| (f.distance, f.length))
+                            .collect();
+                        assert_eq!(
+                            got, want,
+                            "at {at} limit {limit} depth {depth} budget {budget:?}"
+                        );
+                        let also = at + 1;
+                        let mut pair = [[Found::default(); FOUND_MAX]; 2];
+                        let kept = links.search_pair(
+                            &span,
+                            [at, also],
+                            [limit, limit_also],
+                            depth,
+                            enough,
+                            &mut pair,
+                        );
+                        let first: Vec<_> = pair[0][..kept[0]]
+                            .iter()
+                            .map(|f| (f.distance, f.length))
+                            .collect();
+                        let second: Vec<_> = pair[1][..kept[1]]
+                            .iter()
+                            .map(|f| (f.distance, f.length))
+                            .collect();
+                        assert_eq!(first, want, "pair first at {at}");
+                        assert_eq!(
+                            second,
+                            search_checked(links, &span, also, limit_also, depth, enough),
+                            "pair second at {also}"
+                        );
+                        compared += want.len();
+                    }
+                }
+            }
+        }
+        assert!(compared > 100_000, "{compared}");
     }
 }

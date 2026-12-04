@@ -437,7 +437,9 @@ impl Output {
         }
         // Behind the end: a correction, as far as the end; what lies past
         // it is the next call's, an append.
-        let take = buf.len().min((held.len - held.pos) as usize);
+        // In `u64` first: a gap of 4 GiB or more cast to a 32-bit `usize`
+        // wrapped, to nothing at exactly 4 GiB.
+        let take = (buf.len() as u64).min(held.len - held.pos) as usize;
         let at = held.pos;
         if take > HELD_BYTES_MOST / 4 || !holding_now(self.holds) {
             // Too large to hold, or given while the input is cold: made at
@@ -586,7 +588,9 @@ impl Write for Output {
         // Behind the end: a correction. Its tail past the end is refused
         // rather than guessed at; the writer never asks for one.
         let (at, len) = (direct.pos, direct.len);
-        let take = buf.len().min((len - at) as usize);
+        // In `u64` first, as above: a correction 4 GiB behind the end
+        // read as a write past it on a 32-bit target.
+        let take = (buf.len() as u64).min(len - at) as usize;
         if take == 0 {
             return Err(std::io::Error::other("a write past the end of an output"));
         }

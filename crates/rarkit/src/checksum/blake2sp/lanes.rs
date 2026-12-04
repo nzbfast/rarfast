@@ -30,6 +30,21 @@ pub(crate) fn wide_kernel() -> bool {
     x86::form().is_some()
 }
 
+/// Whether this CPU's eight-lane x86-64 kernel is worth a stream only past
+/// a first batch of some size, so the seam waits for the first batch
+/// before building its leaves.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn wide_kernel_waits() -> bool {
+    x86::form().is_some_and(|form| form.min_first_batch() > 0)
+}
+
+/// Whether this CPU's eight-lane x86-64 kernel is worth a stream whose
+/// first batch is `batch` bytes.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn wide_kernel_for(batch: usize) -> bool {
+    x86::form().is_some_and(|form| batch >= form.min_first_batch())
+}
+
 /// Bytes per BLAKE2s block.
 pub(crate) const BLOCK: usize = 64;
 /// Leaves, which is the format's fanout.

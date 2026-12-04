@@ -437,7 +437,7 @@ pub(super) fn copy<R: PackedRead, W: std::io::Write, T: Tally>(
                     Span::Range { source, at, len } if len >= crate::read::wide::FLOOR => {
                         if member
                             .unpacked_size
-                            .is_some_and(|n| member.written + len > n)
+                            .is_some_and(|n| len > n.saturating_sub(member.written))
                         {
                             // More packed bytes than the member declares:
                             // `emit` drops the excess, so the rest takes
@@ -789,7 +789,15 @@ pub(super) fn emit_whole<W: std::io::Write, T: Tally>(
         }
     }
     if let Some(Out::Write(w)) = &mut member.out {
-        std::io::Write::write_all(w, plain)?;
+        // A member decoding again after preemption hands nothing its
+        // writer had before (SPEC-API 8.4.1 item 8 (g) step 5).
+        let from = usize::try_from(member.skip.saturating_sub(member.written))
+            .unwrap_or(usize::MAX)
+            .min(plain.len());
+        if from < plain.len() {
+            tally.before_hand_off()?;
+            std::io::Write::write_all(w, &plain[from..])?;
+        }
     }
     member.written += plain.len() as u64;
     tally.output(plain.len())?;

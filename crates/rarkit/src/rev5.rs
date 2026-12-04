@@ -57,6 +57,13 @@ pub struct RevReport {
 /// comment describes, so `count` decides how many losses the set can
 /// survive: any `count` of the data volumes can be rebuilt. Use
 /// [`default_count`], [`count_for_percent`] or [`max_count`] to choose it.
+///
+/// Each data volume is recorded at its FINAL length (API 3.1): its
+/// declared `len()`, or, for a source that declares none, the offset at
+/// which it ends, which this call reads to find and may wait for.
+/// `available()` is never taken for a length. A source that ends before
+/// the length it declared is [`ErrorKind::Truncated`] and nothing is
+/// written.
 pub fn create<O: VolumeOut>(
     data: &[Arc<dyn RangeSource>],
     count: u32,
@@ -64,13 +71,34 @@ pub fn create<O: VolumeOut>(
     out: &mut O,
 ) -> Result<RevReport> {
     let k = u32::try_from(data.len()).unwrap_or(u32::MAX);
-    if k == 0 || count == 0 || count > max_count(k) || k + count > 65_535 {
+    // The sum is taken wide: `count` may be as much as ten times `k`, and
+    // in `u32` the two could pass its top.
+    if k == 0 || count == 0 || count > max_count(k) || u64::from(k) + u64::from(count) > 65_535 {
         return Err(Error::new(ErrorKind::Recovery(RecoveryFailure::NoRecord)));
     }
     let (k, m) = (k as u16, count as u16);
+    // A table row past what a reader takes (`format::MAX_VOLUME`) would
+    // write a set no reader accepts, and a length at the top of a `u64`
+    // made the padded payload length overflow.
+    if data.iter().filter_map(|v| v.len()).any(too_large) {
+        return Err(volume_too_large());
+    }
 
-    // The table, which is also the set's identity.
-    let table = describe(data, opts.memory.max_workers)?;
+    // What the encode will hold is known from the lengths alone, so a
+    // named ceiling the DECLARED lengths already break is refused before
+    // a byte is read. A source that declares no length is measured with
+    // the table below, and the batch is costed again from the measured
+    // lengths before anything is written.
+    let largest = data.iter().filter_map(|v| v.len()).max().unwrap_or(0);
+    rows_per_batch(&opts.memory, format::payload_len(largest).max(1))?;
+
+    // The table, which is also the set's identity. Every size in it is a
+    // final length (`recovery::io::length`), never what a source still
+    // arriving had shown so far.
+    let table = describe(data, describe_width(&opts.memory))?;
+    if table.iter().any(|v| too_large(v.size)) {
+        return Err(volume_too_large());
+    }
     let payload = format::payload_len(table.iter().map(|v| v.size).max().unwrap_or(0));
     if payload == 0 {
         return Err(Error::new(ErrorKind::Recovery(RecoveryFailure::NoRecord)));
@@ -90,9 +118,9 @@ pub fn create<O: VolumeOut>(
             limit: usize::MAX as u64,
         })
     })?;
-    let batch = (opts.memory.repair_limit / payload).clamp(1, ROWS_PER_PASS) as u16;
+    let batch = rows_per_batch(&opts.memory, payload)?;
     let mut report = RevReport {
-        peak_working_memory: u64::from(batch) * payload + ENCODE_CHUNK,
+        peak_working_memory: held(&opts.memory, batch, payload),
         ..RevReport::default()
     };
 
@@ -105,11 +133,15 @@ pub fn create<O: VolumeOut>(
             let coefficients: Vec<Coefficient> = (0..rows)
                 .map(|slot| Coefficient::new(cauchy_cell(k, row + slot, j as u16)))
                 .collect();
+            // Past the volume's own size is padding and is zero; short
+            // of it, a source that ends is `Truncated`, never padded.
+            let real = table[j].size;
             let mut at = 0u64;
             while at < payload {
                 let len = (payload - at).min(ENCODE_CHUNK) as usize;
-                let got = read_at_most(volume.as_ref(), at, &mut chunk[..len])?;
-                chunk[got..len].fill(0);
+                let have = real.saturating_sub(at).min(len as u64) as usize;
+                read_exact_at(volume.as_ref(), at, &mut chunk[..have])?;
+                chunk[have..len].fill(0);
                 for (accumulator, c) in accumulator.iter_mut().zip(&coefficients) {
                     // `at < payload`, and `payload` is known to fit a
                     // `usize` from `payload_len` above.
@@ -145,6 +177,68 @@ pub fn create<O: VolumeOut>(
     Ok(report)
 }
 
+/// Whether a data volume is longer than a `.rev` table row may say.
+fn too_large(size: u64) -> bool {
+    size > format::MAX_VOLUME
+}
+
+fn volume_too_large() -> Error {
+    Error::new(ErrorKind::Unsupported(crate::Unsupported::WriteFeature(
+        "a .rev data volume longer than 2^56 bytes",
+    )))
+}
+
+/// How many data volumes [`describe`] hashes at once: the policy's
+/// workers, each holding a read buffer of [`ENCODE_CHUNK`], and under a
+/// NAMED limit no more of them than `working_limit` holds buffers, and
+/// at least one (API 8.2). The table stage asked nothing of the ceiling
+/// before, so a named policy of many workers and few bytes held a buffer
+/// per worker over it.
+fn describe_width(policy: &MemoryPolicy) -> usize {
+    let workers = policy.max_workers.max(1);
+    if !policy.limit_named {
+        return workers;
+    }
+    let fit = usize::try_from(policy.working_limit / ENCODE_CHUNK).unwrap_or(usize::MAX);
+    workers.min(fit).max(1)
+}
+
+/// How many recovery rows [`create`] holds at once, each `payload` bytes,
+/// beside its one read buffer of [`ENCODE_CHUNK`].
+///
+/// The rows are bounded by `repair_limit` (spec L section 2), at most
+/// [`ROWS_PER_PASS`], and at least one, since a row is the least the
+/// encode can hold. **Under a NAMED limit** (`limit_named`, API 8) that
+/// least is itself held to the ceiling the caller named: one row and the
+/// read buffer must fit `working_limit`, or the call is refused here,
+/// before any volume is read or written, `LimitExceeded { RepairWork }`.
+/// It is the rule the command line's `rv` keeps under `-mm`. An unnamed
+/// policy is an allowance and keeps the one row.
+fn rows_per_batch(policy: &MemoryPolicy, payload: u64) -> Result<u16> {
+    let one = payload.saturating_add(ENCODE_CHUNK);
+    if policy.limit_named && one > policy.working_limit {
+        return Err(Error::new(ErrorKind::LimitExceeded {
+            resource: Resource::RepairWork,
+            needed: one,
+            limit: policy.working_limit,
+        }));
+    }
+    let rows = policy.repair_limit.saturating_sub(ENCODE_CHUNK) / payload;
+    Ok(rows.clamp(1, ROWS_PER_PASS) as u16)
+}
+
+/// What [`create`] holds at its peak: the table stage's read buffers, one
+/// for each source in flight (`max_workers`, as [`describe`] bounds
+/// them), or the encode stage's `rows` rows and its one read buffer,
+/// whichever is more. The two stages do not overlap.
+fn held(policy: &MemoryPolicy, rows: u16, payload: u64) -> u64 {
+    let table = (describe_width(policy) as u64).saturating_mul(ENCODE_CHUNK);
+    let encode = u64::from(rows)
+        .saturating_mul(payload)
+        .saturating_add(ENCODE_CHUNK);
+    table.max(encode)
+}
+
 /// Each data volume's size and CRC32.
 ///
 /// **Bounded by `workers`, which is the caller's
@@ -163,10 +257,10 @@ pub fn create<O: VolumeOut>(
 /// eight still gets eight at a time.
 fn describe(data: &[Arc<dyn RangeSource>], workers: usize) -> Result<Vec<DataVolume>> {
     let one = |volume: &Arc<dyn RangeSource>| -> Result<DataVolume> {
-        let size = length(volume.as_ref());
+        let size = length(volume.as_ref())?;
         Ok(DataVolume {
             size,
-            crc32: whole_crc32(volume.as_ref(), size)?,
+            crc32: whole_crc32(volume.as_ref(), size, ENCODE_CHUNK)?,
         })
     };
     in_flight_bound(data, workers, one)
@@ -203,19 +297,22 @@ fn in_flight_bound<T: Sync, R: Send>(
     Ok(out)
 }
 
-/// The CRC32 of a whole source, read positionally in 1 MiB blocks.
-fn whole_crc32(src: &dyn RangeSource, size: u64) -> Result<u32> {
+/// The CRC32 of the first `size` bytes of a source, read positionally in
+/// blocks of at most `block` bytes.
+///
+/// All `size` bytes or an error: a source that ends first is
+/// [`ErrorKind::Truncated`], as API 3.1 has it. Hashing what did arrive
+/// gave a prefix's CRC32 under the whole length, which `create` recorded
+/// and `matches` then accepted from the short source.
+fn whole_crc32(src: &dyn RangeSource, size: u64, block: u64) -> Result<u32> {
     let mut hasher = Crc32::new();
-    let mut buf = vec![0u8; ENCODE_CHUNK as usize];
+    let mut buf = vec![0u8; size.min(block.max(1)) as usize];
     let mut at = 0u64;
     while at < size {
-        let want = (size - at).min(ENCODE_CHUNK) as usize;
-        let got = read_at_most(src, at, &mut buf[..want])?;
-        if got == 0 {
-            break;
-        }
-        hasher.update(&buf[..got]);
-        at += got as u64;
+        let want = (size - at).min(buf.len() as u64) as usize;
+        read_exact_at(src, at, &mut buf[..want])?;
+        hasher.update(&buf[..want]);
+        at += want as u64;
     }
     Ok(hasher.finish())
 }
@@ -289,11 +386,18 @@ impl RevInfo {
     /// damaged recovery volume is a fact about the set, and a caller
     /// collecting which volumes are usable wants it as an answer.
     pub fn verify_payload(&self, src: &dyn RangeSource) -> Result<bool> {
+        self.payload_sound(src, ENCODE_CHUNK)
+    }
+
+    /// [`RevInfo::verify_payload`] through a read buffer of at most
+    /// `block` bytes.
+    fn payload_sound(&self, src: &dyn RangeSource, block: u64) -> Result<bool> {
         let mut hasher = Crc32::new();
-        let mut buf = vec![0u8; ENCODE_CHUNK as usize];
+        let span = self.payload.end.saturating_sub(self.payload.start);
+        let mut buf = vec![0u8; span.min(block.max(1)) as usize];
         let mut at = self.payload.start;
         while at < self.payload.end {
-            let want = (self.payload.end - at).min(ENCODE_CHUNK) as usize;
+            let want = (self.payload.end - at).min(buf.len() as u64) as usize;
             let got = read_at_most(src, at, &mut buf[..want])?;
             if got == 0 {
                 return Ok(false);
@@ -315,6 +419,28 @@ impl RevInfo {
             && self.data_volumes == other.data_volumes
     }
 
+    /// Whether the fields agree with each other as a parsed header's do
+    /// ([`inspect`] holds every file to these, spec L 3.6.2).
+    ///
+    /// `RevInfo`'s fields are public, so [`repair`] may be handed one a
+    /// caller built or changed. It indexed the table by `data_count`, took
+    /// `row + data_count` as a field element, and read the payload from
+    /// `payload.start` on, all on trust: a table shorter than its count
+    /// was an index out of bounds, a row past the code made the Cauchy
+    /// element zero and panicked, and a payload range ending before it
+    /// starts passed its check empty and then overflowed its offset.
+    fn consistent(&self) -> bool {
+        let shard = self.shard_len();
+        self.data_count >= 1
+            && self.recovery_count >= 1
+            && u64::from(self.data_count) + u64::from(self.recovery_count) <= 65_535
+            && self.row < self.recovery_count
+            && self.data_volumes.len() == self.data_count as usize
+            && self.data_volumes.iter().all(|v| !too_large(v.size))
+            && self.payload.start <= self.payload.end
+            && self.payload.end - self.payload.start == shard
+    }
+
     /// The padded shard length every volume of the set is addressed
     /// against.
     fn shard_len(&self) -> u64 {
@@ -326,7 +452,10 @@ impl RevInfo {
 /// expects, one answer per target in the order given.
 ///
 /// A target matches when its length and its CRC32 are what the set
-/// recorded. Under the `parallel` feature the targets are checked
+/// recorded. Its length is its final one, measured as [`create`]
+/// measures it; a target that ends before the length it declares is
+/// answered [`ErrorKind::Truncated`], never matched on the bytes it
+/// did deliver. Under the `parallel` feature the targets are checked
 /// together rather than in turn, which matters because each answer costs
 /// a full read of the file.
 ///
@@ -347,10 +476,10 @@ pub fn matches(
     policy: &MemoryPolicy,
 ) -> Vec<Result<bool>> {
     let one = |&(src, want): &(&dyn RangeSource, &DataVolume)| -> Result<bool> {
-        if length(src) != want.size {
+        if length(src)? != want.size {
             return Ok(false);
         }
-        Ok(whole_crc32(src, want.size)? == want.crc32)
+        Ok(whole_crc32(src, want.size, ENCODE_CHUNK)? == want.crc32)
     };
     // One `Result` per target rather than the first failure, which is
     // this entry point's contract, so the runs are walked here rather
@@ -376,12 +505,12 @@ pub fn matches(
 ///
 /// ONE batch under one ceiling. Each check in flight holds a read
 /// buffer, so the checks made at once are memory bearing units and
-/// `policy.max_workers` bounds them together (API 8.2), the data volumes
-/// first and then the payloads.
+/// `scratch` bounds them together (API 8.2), the data volumes first and
+/// then the payloads.
 fn checked(
     present: &[(&dyn RangeSource, &DataVolume)],
     payloads: &[(&RevInfo, &dyn RangeSource)],
-    policy: &MemoryPolicy,
+    scratch: &Scratch,
 ) -> (
     std::vec::IntoIter<Result<bool>>,
     std::vec::IntoIter<Result<bool>>,
@@ -390,13 +519,14 @@ fn checked(
         match at.checked_sub(present.len()) {
             None => {
                 let (src, want) = present[*at];
-                Ok(length(src) == want.size && whole_crc32(src, want.size)? == want.crc32)
+                Ok(length(src)? == want.size
+                    && whole_crc32(src, want.size, scratch.block)? == want.crc32)
             }
-            Some(e) => payloads[e].0.verify_payload(payloads[e].1),
+            Some(e) => payloads[e].0.payload_sound(payloads[e].1, scratch.block),
         }
     };
     let all: Vec<usize> = (0..present.len() + payloads.len()).collect();
-    let width = policy.max_workers.max(1);
+    let width = scratch.width;
     let mut out: Vec<Result<bool>> = Vec::with_capacity(all.len());
     for run in all.chunks(width) {
         #[cfg(feature = "parallel")]
@@ -411,6 +541,83 @@ fn checked(
     (out.into_iter(), sound.into_iter())
 }
 
+/// The least read buffer a repair's checks are narrowed for: under a
+/// ceiling too small for `max_workers` buffers of this size, fewer checks
+/// run at once before any buffer is made smaller than this.
+const VERIFY_FLOOR: u64 = 64 << 10;
+
+/// The read buffers a repair's checks hold before its rebuild: how many
+/// at once, and the most each may be.
+///
+/// Bounded by `repair_limit`, which is the ceiling a repair is costed
+/// against. The checks used to take a buffer of [`ENCODE_CHUNK`] each
+/// whatever that ceiling said, so a repair under 64 KiB allocated 1 MiB
+/// to check a four-byte volume and reported a peak of 16 bytes.
+struct Scratch {
+    width: usize,
+    block: u64,
+}
+
+impl Scratch {
+    /// For checks of files of at most `largest` bytes.
+    fn new(policy: &MemoryPolicy, largest: u64) -> Scratch {
+        let target = largest.clamp(1, ENCODE_CHUNK);
+        let least = target.min(VERIFY_FLOOR);
+        let width = (policy.max_workers.max(1) as u64).min((policy.repair_limit / least).max(1));
+        let block = (policy.repair_limit / width).clamp(1, target);
+        Scratch {
+            width: width as usize,
+            block,
+        }
+    }
+
+    /// What the checks hold at most, all of them at once.
+    fn held(&self) -> u64 {
+        (self.width as u64).saturating_mul(self.block)
+    }
+}
+
+/// A rebuild plan, the stripe it runs at and what it holds; refused with
+/// `LimitExceeded { RepairWork }` when that is over `repair_limit`.
+struct Costed {
+    plan: Rebuild,
+    stripe: u64,
+    #[cfg(feature = "parallel")]
+    team: Option<(u64, usize)>,
+    peak: u64,
+}
+
+fn costed(
+    k: u16,
+    shard_len: u64,
+    damaged: &[u16],
+    rows: &[u16],
+    policy: &MemoryPolicy,
+) -> Result<Costed> {
+    let plan = Rebuild::new(k, shard_len, damaged, rows)?;
+    let stripe = plan.stripe_len(policy)?;
+    // The walk across the pool takes a shorter stripe where it runs.
+    #[cfg(feature = "parallel")]
+    let team = plan.wide_team(stripe, policy);
+    #[cfg(feature = "parallel")]
+    let stripe = team.map_or(stripe, |(wide, _)| wide);
+    let peak = plan.working_bytes(stripe);
+    if peak > policy.repair_limit {
+        return Err(Error::new(ErrorKind::LimitExceeded {
+            resource: Resource::RepairWork,
+            needed: peak,
+            limit: policy.repair_limit,
+        }));
+    }
+    Ok(Costed {
+        plan,
+        stripe,
+        #[cfg(feature = "parallel")]
+        team,
+        peak,
+    })
+}
+
 /// Rebuild the data volumes the caller marked absent, and verify each one
 /// before returning.
 ///
@@ -420,10 +627,17 @@ fn checked(
 /// against the size and CRC32 the set recorded for it, and one that fails
 /// is named in the report rather than passed off as mended.
 ///
-/// The whole plan is costed against `policy.repair_limit` BEFORE any
-/// source is read, so a set too large to rebuild inside the budget fails
-/// with [`LimitExceeded`](crate::ErrorKind::LimitExceeded) having spent
-/// nothing.
+/// What is known before a read, the volumes marked missing and the rows
+/// offered, is costed against `policy.repair_limit` before any source is
+/// read: a set those already put past the budget, or past the rows
+/// there, fails with [`LimitExceeded`](crate::ErrorKind::LimitExceeded)
+/// or `TooManyMissing` having read nothing. Damage the checks of the
+/// present volumes find is costed before the rebuild reads. The checks
+/// themselves, data volumes and recovery payloads in one batch, hold
+/// read buffers bounded by `repair_limit` and counted in the report's
+/// peak. (SPEC-API 9 item 4 says the refusals come before a payload is
+/// read; here the payloads are checked in the same batch as the data
+/// volumes, so a refusal for damage found by reading comes after it.)
 pub fn repair(
     set: &RepairSet<'_>,
     policy: &MemoryPolicy,
@@ -433,6 +647,11 @@ pub fn repair(
     let Some((first, _)) = set.recovery.first() else {
         return Err(Error::new(ErrorKind::Recovery(RecoveryFailure::NoRecord)));
     };
+    if set.recovery.iter().any(|(info, _)| !info.consistent()) {
+        return Err(Error::new(ErrorKind::Recovery(
+            RecoveryFailure::RecoveryDamaged,
+        )));
+    }
     if set.recovery.iter().any(|(info, _)| !first.same_set(info)) {
         return Err(Error::new(ErrorKind::Recovery(
             RecoveryFailure::SetMismatch,
@@ -448,6 +667,34 @@ pub fn repair(
     let shard_len = first.shard_len();
     let table = first.data_volumes.clone();
 
+    // What is known before a read is costed before a read: the volumes
+    // the caller marked missing need at least that many distinct rows,
+    // and the plan for them alone must fit `repair_limit`. A plan only
+    // grows with the volumes it rebuilds, so a refusal here is the
+    // refusal the whole plan would meet; checks below that find more
+    // damage are costed again before the rebuild.
+    let marked: Vec<u16> = (0..k)
+        .filter(|&j| set.data[usize::from(j)].is_none())
+        .collect();
+    let mut offered: Vec<u16> = set
+        .recovery
+        .iter()
+        .map(|(info, _)| u16::try_from(info.row).unwrap_or(u16::MAX))
+        .collect();
+    offered.sort_unstable();
+    offered.dedup();
+    if marked.len() > offered.len() {
+        return Err(Error::new(ErrorKind::Recovery(
+            RecoveryFailure::TooManyMissing {
+                missing: marked.len() as u32,
+                available: offered.len() as u32,
+            },
+        )));
+    }
+    if !marked.is_empty() {
+        costed(k, shard_len, &marked, &offered, policy)?;
+    }
+
     // A present volume that does not match its table row counts as
     // missing (3.6.2), and only a `.rev` whose payload is intact can
     // carry an equation, one per row.
@@ -461,18 +708,31 @@ pub fn repair(
         .enumerate()
         .filter_map(|(j, slot)| slot.as_ref().map(|src| (src.as_ref(), &table[j])))
         .collect();
-    let mut rows_seen: Vec<(u16, &Arc<dyn RangeSource>, &RevInfo)> = Vec::new();
-    for (info, src) in &set.recovery {
-        let row = u16::try_from(info.row).unwrap_or(u16::MAX);
-        if !rows_seen.iter().any(|(seen, _, _)| *seen == row) {
-            rows_seen.push((row, src, info));
-        }
-    }
+    // EVERY copy handed in is checked, not the first of each row: a
+    // corrupt copy listed before a sound copy of the same row used to
+    // leave the row unusable. Of a row's copies, the first whose payload
+    // verifies is the one used (below).
+    let rows_seen: Vec<(u16, &Arc<dyn RangeSource>, &RevInfo)> = set
+        .recovery
+        .iter()
+        .map(|(info, src)| (u16::try_from(info.row).unwrap_or(u16::MAX), src, *info))
+        .collect();
     let payloads: Vec<(&RevInfo, &dyn RangeSource)> = rows_seen
         .iter()
         .map(|(_, src, info)| (*info, src.as_ref()))
         .collect();
-    let (mut answers, sound) = checked(&present, &payloads, policy);
+    let largest = present
+        .iter()
+        .map(|(_, want)| want.size)
+        .chain(
+            payloads
+                .iter()
+                .map(|(info, _)| info.payload.end.saturating_sub(info.payload.start)),
+        )
+        .max()
+        .unwrap_or(0);
+    let scratch = Scratch::new(policy, largest);
+    let (mut answers, sound) = checked(&present, &payloads, &scratch);
     let mut damaged: Vec<u16> = Vec::new();
     for (j, slot) in set.data.iter().enumerate() {
         let missing = match slot {
@@ -486,11 +746,17 @@ pub fn repair(
     if damaged.is_empty() {
         // Nothing to rebuild: what the recovery payloads answered, an
         // error among it, is not this call's to report.
-        return Ok(RepairReport::default());
+        return Ok(RepairReport {
+            peak_working_memory: scratch.held(),
+            ..RepairReport::default()
+        });
     }
 
     let mut usable: Vec<(u16, &Arc<dyn RangeSource>, &RevInfo)> = Vec::new();
     for (one, sound) in rows_seen.into_iter().zip(sound) {
+        if usable.iter().any(|(row, _, _)| *row == one.0) {
+            continue;
+        }
         if sound? {
             usable.push(one);
         }
@@ -506,21 +772,13 @@ pub fn repair(
     }
 
     let rows: Vec<u16> = usable.iter().map(|(row, _, _)| *row).collect();
-    let plan = Rebuild::new(k, shard_len, &damaged, &rows)?;
-    let stripe = plan.stripe_len(policy)?;
-    // The walk across the pool takes a shorter stripe where it runs.
+    let costed = costed(k, shard_len, &damaged, &rows, policy)?;
+    let (plan, stripe) = (costed.plan, costed.stripe);
     #[cfg(feature = "parallel")]
-    let team = plan.wide_team(stripe, policy);
-    #[cfg(feature = "parallel")]
-    let stripe = team.map_or(stripe, |(wide, _)| wide);
-    let peak = plan.working_bytes(stripe);
-    if peak > policy.repair_limit {
-        return Err(Error::new(ErrorKind::LimitExceeded {
-            resource: Resource::RepairWork,
-            needed: peak,
-            limit: policy.repair_limit,
-        }));
-    }
+    let team = costed.team;
+    // The checks' buffers are gone before the rebuild's are made, so the
+    // call's peak is the larger of the two, not their sum.
+    let peak = costed.peak.max(scratch.held());
 
     // One writer, one running CRC32 and one byte budget per rebuilt
     // volume: nothing rebuilt is held whole.
@@ -662,8 +920,11 @@ pub mod parity {
 
     /// Fill each shard of `parity` with its row of the code over `data`.
     ///
-    /// Every shard, data and parity alike, must be the same length; the
-    /// padding that makes that true of real volumes is the caller's.
+    /// Every shard, data and parity alike, must be the same length, and
+    /// that length even: the code works on 16-bit words, and an odd last
+    /// byte belongs to no word (spec L 3.4). The padding that makes that
+    /// true of real volumes is the caller's; an odd length is refused,
+    /// where it used to leave each parity shard's last byte zero.
     pub fn encode(data: &[&[u8]], parity: &mut [&mut [u8]]) -> Result<()> {
         let bad = || Error::new(ErrorKind::Recovery(RecoveryFailure::RecoveryDamaged));
         let k = u16::try_from(data.len()).map_err(|_| bad())?;
@@ -672,7 +933,10 @@ pub mod parity {
             return Err(bad());
         }
         let len = data[0].len();
-        if data.iter().any(|s| s.len() != len) || parity.iter().any(|s| s.len() != len) {
+        if !len.is_multiple_of(2)
+            || data.iter().any(|s| s.len() != len)
+            || parity.iter().any(|s| s.len() != len)
+        {
             return Err(bad());
         }
         for (row, out) in parity.iter_mut().enumerate() {

@@ -368,6 +368,67 @@ fn stride_at(ring: &mut [u8], pos: usize, src: usize) {
     ring[pos..pos + STRIDE].copy_from_slice(&chunk);
 }
 
+/// THE SEQUENCE OP'S COPIES WITHOUT RANGE TESTS ([`Window::sequence`]'s
+/// fast path, and only it): [`stride_copy`] and [`wide_copy`] as raw loads
+/// and stores, each stride read whole before it is written as theirs are,
+/// so the bytes are theirs.
+///
+/// # Safety
+///
+/// `ring` is valid for reads and writes of `len` bytes, and both
+/// `pos + STRIDE_MAX <= len` and `src + STRIDE_MAX <= len`: the fast
+/// path's guard, whose proof is at its call.
+#[cfg(feature = "parallel")]
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn stride_copy_unchecked(ring: *mut u8, pos: usize, src: usize, length: usize) {
+    // SAFETY: each stride reads `STRIDE` bytes at `src + k * STRIDE` and
+    // writes `STRIDE` at `pos + k * STRIDE` for `k < 4`, inside the ring by
+    // the contract; `[u8; STRIDE]` has no alignment, and each read lands
+    // before its write, as a 16 byte memmove's.
+    unsafe {
+        let step = |k: usize| {
+            let chunk = ring
+                .add(src + k * STRIDE)
+                .cast::<[u8; STRIDE]>()
+                .read_unaligned();
+            ring.add(pos + k * STRIDE)
+                .cast::<[u8; STRIDE]>()
+                .write_unaligned(chunk);
+        };
+        step(0);
+        if length > STRIDE {
+            step(1);
+            if length > 2 * STRIDE {
+                step(2);
+                if length > 3 * STRIDE {
+                    step(3);
+                }
+            }
+        }
+    }
+}
+
+/// [`wide_copy`] without range tests: the whole source read, then
+/// written.
+///
+/// # Safety
+///
+/// [`stride_copy_unchecked`]'s.
+#[cfg(feature = "parallel")]
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn wide_copy_unchecked(ring: *mut u8, pos: usize, src: usize) {
+    // SAFETY: `STRIDE_MAX` bytes read at `src` and written at `pos`, both
+    // inside the ring by the contract, read before any is written.
+    unsafe {
+        let chunk = ring.add(src).cast::<[u8; STRIDE_MAX]>().read_unaligned();
+        ring.add(pos)
+            .cast::<[u8; STRIDE_MAX]>()
+            .write_unaligned(chunk);
+    }
+}
+
 impl Window {
     /// A window of `declared` bytes, which bounds a distance; the ring is
     /// `SPILL` longer, and at least [`RING_FLOOR`] long in all (the spill
@@ -768,15 +829,34 @@ impl Window {
             #[cfg(debug_assertions)]
             let watch = self.spill_watch(at, prefix + length);
             self.ring[at..at + STRIDE].copy_from_slice(&lits[..STRIDE]);
+            let ring_len = self.ring.len();
             let src = if distance <= to {
                 to - distance
             } else {
-                to + self.ring.len() - distance
+                to + ring_len - distance
             };
-            if WIDE && length > STRIDE && distance >= STRIDE_MAX {
-                wide_copy(&mut self.ring, to, src);
-            } else {
-                stride_copy(&mut self.ring, to, src, length);
+            // THE COPY'S RANGES, PROVED BY THE GUARD ABOVE, so the copy asks
+            // none of its own. The write: `to + STRIDE_MAX < ring_len`. The
+            // source, unwrapped (`distance <= to`): `src = to - distance`
+            // with `distance >= STRIDE`, so `src + STRIDE_MAX < ring_len`
+            // too. Wrapped (`distance > to`): `distance - (to + 1) >=
+            // STRIDE_MAX - 1`, the guard's unsigned test, is `distance >= to
+            // + STRIDE_MAX`, so `src + STRIDE_MAX = to + ring_len - distance
+            // + STRIDE_MAX <= ring_len`; and `distance <= ring_len - SPILL`
+            // (the window's `limit`, which the range test or the lane's
+            // reach holds it to), so `to + ring_len - distance` cannot underflow.
+            debug_assert!(src + STRIDE_MAX <= ring_len && to + STRIDE_MAX < ring_len);
+            let ring = self.ring.as_mut_ptr();
+            // SAFETY: `ring` is the ring's own pointer, valid for its
+            // `ring_len` bytes, and both ranges are inside it (the proof
+            // above); no other reference to the ring is live here.
+            #[allow(unsafe_code)]
+            unsafe {
+                if WIDE && length > STRIDE && distance >= STRIDE_MAX {
+                    wide_copy_unchecked(ring, to, src);
+                } else {
+                    stride_copy_unchecked(ring, to, src, length);
+                }
             }
             self.at = to + length;
             #[cfg(debug_assertions)]

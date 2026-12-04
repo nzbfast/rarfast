@@ -2,6 +2,7 @@
 //! one wave, with the next batch's readers pulled beside the flush.
 
 use super::*;
+use crate::write::store::pull;
 
 /// Whether a SOLID set takes the default lazy parse over the tree at
 /// levels 4 and 5. It does since 30 Sep 2026 (on
@@ -89,14 +90,14 @@ pub(super) fn pull_into(member: &mut Planned<'_>, bytes: &mut [u8]) -> Result<()
     };
     let mut filled = 0;
     while filled < size {
-        let read = reader.read(&mut bytes[filled..]).map_err(Error::from)?;
+        let read = pull(reader, &mut bytes[filled..]).map_err(Error::from)?;
         if read == 0 {
             return Err(Error::new(ErrorKind::Truncated));
         }
         filled += read;
     }
     let mut over = [0u8; 1];
-    match reader.read(&mut over) {
+    match pull(reader, &mut over) {
         Ok(0) => Ok(()),
         Ok(_) => Err(Error::new(ErrorKind::Corrupt(Corruption::PayloadLength)).with_member(name)),
         Err(error) => Err(Error::from(error)),
@@ -741,13 +742,33 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                 .expect("the encoder was built by compress")
                 .reset_history();
         }
-        // A run this batch starts takes its class from the first member
-        // staged, which is the run's first member and is here whole
-        // (`encode::drive::Plan::solid_run`, SPEC-H3 8.1).
+        // A run this batch starts is started at the first member staged,
+        // by the class its weighing gives (below).
         let mut starts = !continues;
+        // A run that starts here and is WEIGHED (SPEC-H3 8.1) takes the
+        // class its planned members' bytes give, read before its first
+        // member is staged; `None` where nothing is weighed.
+        let mut run_class: Option<bool> = None;
         self.ahead_digests.clear();
         let mut staged = 0;
         for member in index..=last_candidate {
+            if starts
+                && run_class.is_none()
+                && self
+                    .encoder
+                    .as_ref()
+                    .is_some_and(|encoder| encoder.weighs_run())
+            {
+                match self.weigh_run(member) {
+                    Ok(tree) => run_class = Some(tree),
+                    Err(error) => {
+                        // Returned when the writer reaches the member, as a
+                        // failed pull is.
+                        self.pull_failed = Some((member, error));
+                        break;
+                    }
+                }
+            }
             let size = usize::try_from(self.members[member].size)
                 .expect("a batched member is at most one window");
             let encoder = self
@@ -787,7 +808,10 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                         .as_mut()
                         .expect("the encoder was built by compress");
                     if std::mem::take(&mut starts) {
-                        encoder.start_member(data, data.len() as u64);
+                        match run_class {
+                            Some(tree) => encoder.start_run(tree),
+                            None => encoder.start_member(data, data.len() as u64),
+                        }
                     }
                     encoder.stage(data, true);
                     let out = self.lend_packed(data.len() as u64);
@@ -821,7 +845,10 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                             .expect("the encoder was built by compress");
                         let bytes = &self.restage_buf[range.clone()];
                         if std::mem::take(&mut starts) {
-                            encoder.start_member(bytes, bytes.len() as u64);
+                            match run_class {
+                                Some(tree) => encoder.start_run(tree),
+                                None => encoder.start_member(bytes, bytes.len() as u64),
+                            }
                         }
                         encoder.stage(bytes, true);
                         let size = self.members[member].size;
@@ -869,7 +896,10 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                                         .expect("the encoder was built by compress");
                                     let bytes = &self.prefetch_buf[range];
                                     if std::mem::take(&mut starts) {
-                                        encoder.start_member(bytes, bytes.len() as u64);
+                                        match run_class {
+                                            Some(tree) => encoder.start_run(tree),
+                                            None => encoder.start_member(bytes, bytes.len() as u64),
+                                        }
                                     }
                                     encoder.stage(bytes, true);
                                     let size = self.members[member].size;
@@ -937,7 +967,10 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                         .as_mut()
                         .expect("the encoder was built by compress");
                     if std::mem::take(&mut starts) {
-                        encoder.start_member(&bytes, bytes.len() as u64);
+                        match run_class {
+                            Some(tree) => encoder.start_run(tree),
+                            None => encoder.start_member(&bytes, bytes.len() as u64),
+                        }
                     }
                     encoder.stage(&bytes, true);
                     let out = self.lend_packed(bytes.len() as u64);

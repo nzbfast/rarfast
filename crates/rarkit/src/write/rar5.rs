@@ -528,6 +528,32 @@ fn time_placement(
     None
 }
 
+/// The most bytes a RAR 5 header holds after its size field: the field
+/// is at most three bytes (spec G 3.2; SPEC-F 3.2.2 R2, which measured
+/// the reference stopping on a header past it with "Corrupt header is
+/// found").
+pub(crate) const HEADER_MOST: usize = (1 << 21) - 1;
+
+/// A bound on what a file header holds after its size field beside the
+/// member's name: the type, flags, extra area size and data size, the
+/// file flags, unpacked size, attributes, time, CRC32, compression
+/// information, host and name length fields at their widest, and the
+/// encryption, hash, time and service records together, which no one
+/// header carries all of. Measured at 147 bytes by
+/// `tests::a_file_headers_rest_is_inside_its_bound`; 256 leaves room.
+pub(crate) const FILE_HEADER_REST_MOST: usize = 256;
+
+/// The longest name a RAR 5 member may have: 65,536 bytes (spec G
+/// section 4, the limits row "Member name, RAR 5": reference unrar lists,
+/// tests and names a longer name by its first 65,536 bytes only). Refused
+/// when the member is added. Its header stays inside [`HEADER_MOST`]
+/// whatever else it carries, which the row asks too: the name and
+/// [`FILE_HEADER_REST_MOST`] together are far below it (checked at compile
+/// time below).
+pub(crate) const MAX_NAME: usize = 65_536;
+
+const _: () = assert!(MAX_NAME + FILE_HEADER_REST_MOST <= HEADER_MOST);
+
 /// The RAR 5 host byte of a Windows member.
 pub(crate) const HOST_OS_WINDOWS_BYTE: u64 = 0;
 /// The RAR 5 host byte of a Unix member.
@@ -572,6 +598,33 @@ pub(crate) fn service_header(
     parameter: Option<u64>,
     reserve: Reserve,
 ) -> Vec<u8> {
+    service_header_with(
+        name,
+        data_len,
+        checksum,
+        host_os,
+        skip_if_unknown,
+        parameter,
+        reserve,
+        None,
+    )
+}
+
+/// [`service_header`] with an encryption record (spec K 3.5), first among
+/// the block's records as on a member, when `crypt` holds one's body: the
+/// form a comment takes under header encryption, its data enciphered as
+/// a member's is. Reference rar 7.23 writes it so under `-hp`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn service_header_with(
+    name: &[u8],
+    data_len: u64,
+    checksum: Option<u32>,
+    host_os: u64,
+    skip_if_unknown: bool,
+    parameter: Option<u64>,
+    reserve: Reserve,
+    crypt: Option<&[u8]>,
+) -> Vec<u8> {
     let width = match reserve {
         Reserve::Natural => vint_width(data_len),
         Reserve::Reference => SERVICE_SIZE_WIDTH,
@@ -582,6 +635,9 @@ pub(crate) fn service_header(
     };
 
     let mut extra = Vec::new();
+    if let Some(body) = crypt {
+        extra.extend_from_slice(&record(FILE_EXTRA_ENCRYPTION, body));
+    }
     if let Some(value) = parameter {
         let mut body = Vec::new();
         put_vint(&mut body, value);
@@ -685,4 +741,61 @@ pub(crate) fn quick_open_header(data_len: u64, host_os: u64) -> Vec<u8> {
         None,
         Reserve::Reference,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every field and record of a file header at its widest, with the
+    /// longest name [`MAX_NAME`] admits: what follows the size field is
+    /// inside [`HEADER_MOST`], and all but the name inside
+    /// [`FILE_HEADER_REST_MOST`]. (With a name this long the size field
+    /// is three bytes.)
+    #[test]
+    fn a_file_headers_rest_is_inside_its_bound() {
+        let name = vec![b'n'; MAX_NAME];
+        let encryption = [0u8; 47];
+        let plan = FilePlan {
+            name: &name,
+            unpacked_size: u64::MAX >> 1,
+            packed_size: u64::MAX >> 1,
+            attributes: u64::MAX >> 1,
+            host_os: HOST_OS_WINDOWS_BYTE,
+            is_directory: false,
+            mtime: Some(Timestamp {
+                unix_seconds: i64::MAX >> 8,
+                nanos: 999_999_999,
+            }),
+            digest: Some(Digest::Blake2sp([0xff; 32])),
+            compression: Compression {
+                method: 5,
+                power: 15,
+                solid: true,
+            },
+            fragment: Fragment::Middle,
+            reserve: Reserve::Reference,
+            packed_reserve: Some(10),
+            encryption: Some(&encryption),
+            service_data: Some(u64::MAX >> 1),
+            service: true,
+        };
+        let mut scratch = Scratch::default();
+        let mut out = Vec::new();
+        file_header_into(&plan, &mut scratch, &mut out);
+        // The checksum's 4 bytes, then a size field of 3 bytes.
+        let after_size = out.len() - 4 - 3;
+        assert!(after_size <= HEADER_MOST, "{after_size}");
+        let rest = after_size - name.len();
+        assert!(rest <= FILE_HEADER_REST_MOST, "{rest}");
+        // A CRC32 in place of the hash record, and a Unix time: still
+        // inside, and smaller.
+        let plan = FilePlan {
+            digest: Some(Digest::Crc32(!0)),
+            host_os: 1,
+            ..plan
+        };
+        file_header_into(&plan, &mut scratch, &mut out);
+        assert!(out.len() - 4 - 3 - name.len() <= rest);
+    }
 }

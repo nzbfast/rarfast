@@ -180,3 +180,20 @@ alone and no damage: which input, which batch shape and member team, which
 width, and which memory policy, per the target's own header. Three per
 input: the shipped pair at width 4, one member at a time at width 8 on a
 team of one, and batches of up to 64 at width 8 under a 1 GiB policy.
+
+## `w-*` in `f_open_any`, `f_extract_raw`, `rr5_scan` and `legacy_rr_scan`
+
+Added 14 Nov 2026: archives THIS crate's writer made, each behind its
+target's own prefix, written by
+`cargo test -p rarkit --test fuzz_written_seeds -- --ignored`. RAR 5 and
+RAR 2.9, 3.0 and 4.0 at every level, then solid, split (first and last
+volume), encrypted (password `Secret`), header encrypted, with recovery
+records, with a comment and the lock, and BLAKE2sp; each archive also as
+one damaged copy (a flipped header byte, a flipped middle byte, sixteen
+zeroed bytes, or cut at two thirds). `f_open_any` gets them with an odd
+seed byte, which takes the body raw. `f_extract_raw` is the target that
+extracts them, since `f_extract_any` only starts from spec F's vectors.
+The scanners get only the archives with recovery records, behind mode 0.
+Encryption draws a fresh salt, so a regeneration is not byte for byte the
+committed set; the generator's own test holds every intact archive to a
+whole read back.

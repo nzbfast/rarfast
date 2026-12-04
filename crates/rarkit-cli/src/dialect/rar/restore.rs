@@ -24,9 +24,8 @@
 use super::super::unrar::{self, Exit, Out};
 use super::args::Options;
 use super::commands::SetNumber;
-use super::repair::{
-    answer, free_name, fresh, refuse_for_memory, repair_policy, seal, stdin_failed, taken,
-};
+use super::question::Question;
+use super::repair::{fresh, refuse_for_memory, repair_policy, seal, taken};
 use std::fs::File;
 use std::sync::Arc;
 
@@ -71,6 +70,16 @@ impl rarkit::Progress for Unseen {}
 
 /// `rc <name>`.
 pub(crate) fn restore(out: &Out, named: &str, opts: &Options) -> Exit {
+    // The worker pool is sized from `-mt` before anything else, as a
+    // create sizes it, so that the library's checks run on a pool of the
+    // run's width and a system that refuses its threads is answered in
+    // rarfast's own words before anything is made. Until 11 Nov 2026 `rc`
+    // left the pool to be built at its first use, at the box's width.
+    if let Err(why) = crate::workers::configure(opts.shared.threads, crate::workers::Work::Read) {
+        out.complain(&why);
+        out.abort();
+        return Exit::OutOfMemory;
+    }
     // R1, C1: a name with no extension is given `.rar`, and for this
     // command a number is no extension (`set.part1` is `set.part1.rar`).
     let with_rar = format!("{named}.rar");
@@ -246,11 +255,27 @@ pub(crate) fn restore(out: &Out, named: &str, opts: &Options) -> Exit {
     // The recovery volumes' own checks, for the marks of C9, beside the
     // library's call, which makes them again for itself and says only
     // how many it could use.
-    let (rebuilt, sound) = std::thread::scope(|scope| {
-        let sound = scope.spawn(|| payloads_sound(&found, &of_set, policy.max_workers));
+    //
+    // Under `-mt1` (a width of one) the two run one after the other on
+    // this thread; otherwise the checks take a thread of their own, and a
+    // thread the system refuses is no failure, the checks then run here
+    // after the library's call. Until 11 Nov 2026 the thread was taken at
+    // every width, by a spawn that panics when it is refused.
+    let checks = || payloads_sound(&found, &of_set, policy.max_workers);
+    let (rebuilt, sound) = if policy.max_workers <= 1 {
         let rebuilt = rarkit::rev5::repair(&set, &policy, &mut writer, &mut Unseen);
-        (rebuilt, sound.join().unwrap_or_default())
-    });
+        (rebuilt, checks())
+    } else {
+        std::thread::scope(|scope| {
+            let beside = std::thread::Builder::new().spawn_scoped(scope, checks).ok();
+            let rebuilt = rarkit::rev5::repair(&set, &policy, &mut writer, &mut Unseen);
+            let sound = match beside {
+                Some(running) => running.join().unwrap_or_default(),
+                None => checks(),
+            };
+            (rebuilt, sound)
+        })
+    };
     let discard = |made: &[Made]| {
         for one in made {
             let _ = std::fs::remove_file(&one.temporary);
@@ -321,11 +346,10 @@ pub(crate) fn restore(out: &Out, named: &str, opts: &Options) -> Exit {
     // its name, in set order.
     let mut placing = Placing {
         out,
-        opts,
         line_open: false,
         unrestored: 0,
         renamed: 0,
-        asked: Asked::Each,
+        question: Question::new(out, opts),
     };
     // A self-extracting first volume standing where the plain first
     // volume's name is free, told by its name alone. Measured on the
@@ -522,9 +546,16 @@ fn payloads_sound(found: &[Recovery], of_set: &[bool], width: usize) -> Vec<bool
             sound[at].store(good, std::sync::atomic::Ordering::Relaxed);
         }
     };
+    // A helper the system refuses is no failure: the work is shared out
+    // as it is taken, and this thread takes what the others do not.
     std::thread::scope(|scope| {
         for _ in 1..width.clamp(1, found.len()) {
-            scope.spawn(work);
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break;
+            }
         }
         work();
     });
@@ -641,7 +672,6 @@ fn nothing_found(
 /// say at its end.
 struct Placing<'a> {
     out: &'a Out,
-    opts: &'a Options,
     /// A `Creating` line stands without its end, for the counter the
     /// last of them carries.
     line_open: bool,
@@ -649,17 +679,8 @@ struct Placing<'a> {
     unrestored: usize,
     /// Volumes written under a renamed name (R9: exit 1).
     renamed: usize,
-    /// What the question's last standing answer was.
-    asked: Asked,
-}
-
-/// The standing answer to the question about a file in the way: each is
-/// asked about, until `a` (all are replaced) or `e` (none is).
-#[derive(Clone, Copy)]
-enum Asked {
-    Each,
-    All,
-    Never,
+    /// The question about a file in the way, and its standing answer.
+    question: Question<'a>,
 }
 
 impl Placing<'_> {
@@ -676,91 +697,14 @@ impl Placing<'_> {
         self.unrestored += 1;
     }
 
-    /// What the switches say of a file standing at `path`, a name this
-    /// run wants: the name to write under (`path` itself to replace what
-    /// stands there), `None` to leave it and write nothing, or the exit
-    /// of a question nobody answered.
+    /// What the switches say of a file standing at `path`: the shared
+    /// [`Question`], with the open `Creating` line ended first when it is
+    /// about to be asked.
     fn answer(&mut self, path: &str) -> Result<Option<String>, Exit> {
-        use unrar::args::Overwrite;
-        match self.opts.shared.overwrite {
-            Overwrite::Always => Ok(Some(path.to_owned())),
-            Overwrite::Never => Ok(None),
-            // SPEC-CLI 9.2 O8, as `r` has it: the least numbered name
-            // that is free.
-            Overwrite::Rename => {
-                let at = path.rfind(['/', '\\']).map_or(0, |slash| slash + 1);
-                let (directory, name) = path.split_at(at);
-                Ok(
-                    free_name(name, |candidate| taken(&format!("{directory}{candidate}")))
-                        .map(|free| format!("{directory}{free}")),
-                )
-            }
-            Overwrite::Ask if self.opts.shared.assume_yes => Ok(Some(path.to_owned())),
-            Overwrite::Ask => self.ask(path),
+        if self.question.will_ask() {
+            self.close_line();
         }
-    }
-
-    /// The question about what stands at `path`, and its answer: as
-    /// [`Placing::answer`] has it.
-    ///
-    /// The answers are the ones the tool's question has where a file is
-    /// extracted over another, read a line each from standard input by
-    /// the line's first letter in either case: `y` this one; `n` not
-    /// this one; `a` this and every later one; `e` none from here on;
-    /// `r` a new name, read after `Enter new name: ` on standard output
-    /// (a bare name goes beside `path`), and asked about in its turn
-    /// when it is taken too; `q` ends the run, `Program aborted`, exit
-    /// 255. Any other line, an empty one among them, prints the choices
-    /// again. The input at its end is exit 12.
-    fn ask(&mut self, path: &str) -> Result<Option<String>, Exit> {
-        const CHOICES: &str = "[Y]es, [N]o, [A]ll, n[E]ver, [R]ename, [Q]uit ";
-        match self.asked {
-            Asked::All => return Ok(Some(path.to_owned())),
-            Asked::Never => return Ok(None),
-            Asked::Each => {}
-        }
-        self.close_line();
-        self.out.warn(&format!("\n\nOverwrite {path}?\n{CHOICES}"));
-        loop {
-            let Some(line) = answer() else {
-                return Err(stdin_failed(self.out));
-            };
-            match line.bytes().next().map(|b| b.to_ascii_lowercase()) {
-                Some(b'y') => return Ok(Some(path.to_owned())),
-                Some(b'n') => return Ok(None),
-                Some(b'a') => {
-                    self.asked = Asked::All;
-                    return Ok(Some(path.to_owned()));
-                }
-                Some(b'e') => {
-                    self.asked = Asked::Never;
-                    return Ok(None);
-                }
-                Some(b'q') => {
-                    self.out.say("\nProgram aborted\n");
-                    return Err(Exit::Interrupted);
-                }
-                Some(b'r') => {
-                    self.out.say("Enter new name: ");
-                    let Some(typed) = answer() else {
-                        return Err(stdin_failed(self.out));
-                    };
-                    self.out.say("\n");
-                    let named = if typed.contains(['/', '\\']) {
-                        typed
-                    } else {
-                        let at = path.rfind(['/', '\\']).map_or(0, |slash| slash + 1);
-                        format!("{}{typed}", &path[..at])
-                    };
-                    return if taken(&named) {
-                        self.ask(&named)
-                    } else {
-                        Ok(Some(named))
-                    };
-                }
-                _ => self.out.warn(&format!("\n{CHOICES}")),
-            }
-        }
+        self.question.answer(path)
     }
 
     /// Gives one rebuilt volume its name. `Err` ends the run.

@@ -62,7 +62,8 @@ use rewrite::Edit;
 
 /// What an edit is told beside the change itself.
 ///
-/// One thing today: the system the rewrite is made ON. A service header
+/// Two things: whether the rewrite keeps a quick-open index, and the
+/// system the rewrite is made ON. A service header
 /// the rewrite builds (the comment, the quick-open index, the recovery
 /// record) names that system in its host field, as
 /// [`WriteOptions::host_os`](crate::WriteOptions::host_os) has a create
@@ -76,12 +77,18 @@ use rewrite::Edit;
 pub struct EditOptions {
     /// The system the rewrite is made on.
     pub host_os: HostOs,
+    /// Write the output with no quick-open index and no locator claim
+    /// to one, as `rar` does for an editing command given `-qo-`. Off by
+    /// default: an index the source carried is rebuilt over the members
+    /// the output holds (spec G 3.15).
+    pub drop_quick_open: bool,
 }
 
 impl Default for EditOptions {
     fn default() -> EditOptions {
         EditOptions {
             host_os: rewrite::BUILD_HOST,
+            drop_quick_open: false,
         }
     }
 }
@@ -92,6 +99,7 @@ impl EditOptions {
             src,
             &Edit {
                 host: Some(self.host_os),
+                drop_quick_open: self.drop_quick_open,
                 ..edit
             },
             out,

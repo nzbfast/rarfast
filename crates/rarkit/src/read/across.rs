@@ -217,9 +217,13 @@ fn answer(own: &mut Aligned, mut job: Job) -> Answer {
     (seq, result)
 }
 
-/// What a reader says of a piece: its answer, or `None` for the result
-/// where the reader fell (panicked) on it.
-type Said = (u64, Option<std::result::Result<Done, Error>>);
+/// What a reader says of a piece: its answer, or where the reader fell
+/// (panicked) on it, the panic it caught, `None` where it unwound without
+/// one.
+type Said = (
+    u64,
+    std::result::Result<std::result::Result<Done, Error>, Option<crate::read::team::Payload>>,
+);
 
 /// A reader's word to its run, and the piece it is on: if the reader
 /// unwinds with a piece in hand, the run is told that the piece fell, and
@@ -232,7 +236,7 @@ struct Says {
 impl Drop for Says {
     fn drop(&mut self) {
         if let Some(seq) = self.on.take() {
-            let _ = self.to.send((seq, None));
+            let _ = self.to.send((seq, Err(None)));
         }
     }
 }
@@ -262,6 +266,43 @@ fn next_job(jobs: &Mutex<Receiver<Job>>) -> Option<Job> {
 /// thread; **without** (`t`), each reader keeps one buffer of its own. At
 /// most `workers * piece` bytes are held either way, and the fragments'
 /// heads, a few kibibytes each.
+/// The lent buffers' charge, held by the run that lends them and given
+/// back as it drops, however the run ends.
+struct Lent {
+    _charge: crate::memory::Held,
+    #[cfg(test)]
+    bytes: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the runs on this thread hold lent at this instant: the run's
+    /// OWN charge, which no reader's scratch is part of.
+    static LENT_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Lent {
+    fn charge(bytes: u64) -> Lent {
+        let mut charge = crate::memory::Held::default();
+        charge.set(bytes);
+        #[cfg(test)]
+        LENT_HERE.with(|c| c.set(c.get() + bytes));
+        Lent {
+            _charge: charge,
+            #[cfg(test)]
+            bytes,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let bytes = self.bytes;
+        LENT_HERE.with(|c| c.set(c.get() - bytes));
+    }
+}
+
 pub(crate) fn run(
     plan: Plan,
     lend: bool,
@@ -279,7 +320,9 @@ pub(crate) fn run(
     } else {
         0
     };
-    crate::memory::charge(held_bytes);
+    // Held, not charged by hand: a sink or a progress callback that panics
+    // out of the run gives the charge back as the value drops.
+    let held = Lent::charge(held_bytes);
     // The seats are taken first, so they are given back last on every way
     // out: after the pieces' sender below has let every reader go.
     let mut seats = crate::read::team::seats(0);
@@ -310,9 +353,14 @@ pub(crate) fn run(
             seats.hand(Box::new(move |scratch| {
                 while let Some(job) = next_job(&jobs) {
                     says.on = Some(job.seq);
-                    let (seq, result) = answer(scratch.buffer(piece, 0), job);
+                    let seq = job.seq;
+                    // The caller's source is read inside: its panic is the
+                    // run's to raise, unchanged (API 2.1).
+                    let result =
+                        crate::read::team::caught(|| answer(scratch.buffer(piece, 0), job).1);
                     says.on = None;
-                    if says.to.send((seq, Some(result))).is_err() {
+                    let fell = result.is_err();
+                    if says.to.send((seq, result.map_err(Some))).is_err() || fell {
                         break;
                     }
                 }
@@ -483,8 +531,10 @@ pub(crate) fn run(
                     // coming, unless its reader fell and says so. That
                     // reader's thread has said why; this thread ends as a
                     // scope whose thread panicked did.
-                    let Ok((seq, Some(result))) = done_rx.recv() else {
-                        panic!("a reader of fragments abreast panicked");
+                    let (seq, result) = match done_rx.recv() {
+                        Ok((seq, Ok(result))) => (seq, result),
+                        Ok((_, Err(Some(fell)))) => std::panic::resume_unwind(fell),
+                        _ => panic!("a reader of fragments abreast panicked"),
                     };
                     // Its entry: so many pieces past the lowest unjoined,
                     // heads not counted.
@@ -546,10 +596,32 @@ pub(crate) fn run(
                 stream.joined(volume, mismatch).map_err(Stop::Other)?;
             }
         })();
+        drop(job_tx);
+        if result.is_err() {
+            // Stopped with pieces out: those no reader has taken are never
+            // read, and those being read are waited for, so a panic of the
+            // caller's source on one of them reaches the caller (API 2.1).
+            let mut out = flight
+                .iter()
+                .filter(|entry| matches!(entry, Entry::Piece { answer: None, .. }))
+                .count();
+            out = out.saturating_sub(
+                jobs.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .try_iter()
+                    .count(),
+            );
+            while out > 0 {
+                match done_rx.recv() {
+                    Ok((_, Ok(_))) => out -= 1,
+                    Ok((_, Err(Some(fell)))) => std::panic::resume_unwind(fell),
+                    _ => break,
+                }
+            }
+        }
         result
     };
-    drop(job_tx);
-    crate::memory::release(held_bytes);
+    drop(held);
     outcome
 }
 
@@ -565,18 +637,41 @@ mod tests {
         data: Vec<u8>,
         ends_at: Option<u64>,
         fails_at: Option<u64>,
+        /// A read starting here panics, after a pause, with [`Boom`].
+        panics_at: Option<u64>,
+        /// Where set, the read starting at `panics_at` raises it as it
+        /// begins, and a read that comes back short at `ends_at` waits
+        /// for it first (ten seconds at most): the short answer cannot
+        /// reach the run before a reader holds the panicking piece,
+        /// however slowly the host starts the readers.
+        short_after_panic: Option<Arc<std::sync::atomic::AtomicBool>>,
         /// Every byte asked of any volume of the set so far.
         asked: Arc<AtomicU64>,
     }
 
     impl RangeSource for Volume {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.panics_at == Some(offset) {
+                if let Some(begun) = &self.short_after_panic {
+                    begun.store(true, Ordering::Release);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::panic::panic_any(Boom(9));
+            }
             if self.fails_at.is_some_and(|f| offset + buf.len() as u64 > f) {
                 return Err(std::io::Error::other("injected"));
             }
             let end = self.ends_at.unwrap_or(self.data.len() as u64) as usize;
             let start = (offset as usize).min(end);
             let n = buf.len().min(end - start);
+            if let Some(begun) = self.short_after_panic.as_ref().filter(|_| n < buf.len()) {
+                let since = std::time::Instant::now();
+                while !begun.load(Ordering::Acquire)
+                    && since.elapsed() < std::time::Duration::from_secs(10)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
             buf[..n].copy_from_slice(&self.data[start..start + n]);
             self.asked.fetch_add(buf.len() as u64, Ordering::Relaxed);
             Ok(n)
@@ -621,6 +716,8 @@ mod tests {
                 data,
                 ends_at: None,
                 fails_at: None,
+                panics_at: None,
+                short_after_panic: None,
                 asked: Arc::clone(&asked),
             }));
             cut.push((*front as u64, *head, head + rest));
@@ -916,6 +1013,8 @@ mod tests {
                 data: old.data.clone(),
                 ends_at: ends.then_some(at),
                 fails_at: (!ends).then_some(at),
+                panics_at: None,
+                short_after_panic: None,
                 asked: Arc::clone(&set.asked),
             });
             let ran = ran(&set, plan, true, true, None, None, None);
@@ -947,6 +1046,100 @@ mod tests {
             let front: usize = set.cut[..3].iter().map(|c| c.2).sum();
             assert!(ran.bytes == set.member()[..front]);
             assert_eq!(ran.ends, vec![0, 1, 2]);
+        }
+    }
+
+    /// A callback that panics out of the run, caught by its caller, leaves
+    /// none of the run's own charge, its lent buffers, behind (spec API
+    /// 8.2: the counters fall back once an operation ends, however it
+    /// ends). What is asserted is the run's OWN charge, counted where it
+    /// is taken and given back, and never a total that the readers' kept
+    /// scratch moves at times of their own; at three readers and at 32.
+    #[test]
+    fn a_panic_out_of_the_run_gives_its_charge_back() {
+        let set = set(&SHAPE);
+        for workers in [3usize, 32] {
+            let plan = Plan {
+                workers,
+                piece: 16_384,
+            };
+            let lent = (plan.workers * (plan.piece + 4096)) as u64;
+            let mut feed = Feed {
+                set: &set,
+                given: 1,
+                wrong: None,
+                stop_at: None,
+                over_at: None,
+                ahead: false,
+                mismatches: Vec::new(),
+                joined: Vec::new(),
+                passed: 0,
+            };
+            let first = set.lead(0, feed.field(0), None);
+            let mut inside = None;
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(
+                    plan,
+                    true,
+                    first,
+                    Some(1 << 30),
+                    false,
+                    &mut feed,
+                    &mut |_, _, _| {
+                        inside = Some(LENT_HERE.with(std::cell::Cell::get));
+                        panic!("the caller's sink")
+                    },
+                )
+            }));
+            assert!(caught.is_err(), "{workers}: the panic reached the caller");
+            assert_eq!(inside, Some(lent), "{workers}: the run's charge inside it");
+            assert_eq!(
+                LENT_HERE.with(std::cell::Cell::get),
+                0,
+                "{workers}: the run's {lent} were left behind"
+            );
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Boom(u32);
+
+    /// A caller's panic on a reader reaches the run's caller with its own
+    /// payload (API 2.1), alone and where a piece in front of it came back
+    /// short first: the run waits for the pieces still out before it
+    /// answers, so the panic is not left on the reader's thread. The short
+    /// answer is held until a reader has begun the panicking piece: a
+    /// piece no reader has taken when the run stops is never read, and on
+    /// a host that starts its readers slowly the run could otherwise stop
+    /// with the panicking piece still queued.
+    #[test]
+    fn a_readers_panic_reaches_the_caller_with_its_payload() {
+        let plan = Plan {
+            workers: 4,
+            piece: 16_384,
+        };
+        for short in [false, true] {
+            let mut set = set(&SHAPE);
+            let (front, head, _) = set.cut[0];
+            let piece = |k: u64| front + head as u64 + k * 16_384;
+            let old = &set.volumes[0];
+            set.volumes[0] = Arc::new(Volume {
+                data: old.data.clone(),
+                ends_at: short.then_some(piece(1)),
+                fails_at: None,
+                panics_at: Some(piece(2)),
+                short_after_panic: short.then(Default::default),
+                asked: Arc::clone(&set.asked),
+            });
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ran(&set, plan, true, true, None, None, None)
+            }));
+            let payload = caught.err().expect("the panic reaches the caller");
+            assert_eq!(
+                payload.downcast_ref::<Boom>(),
+                Some(&Boom(9)),
+                "short {short}: the source's own payload"
+            );
         }
     }
 }

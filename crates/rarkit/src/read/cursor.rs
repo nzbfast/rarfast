@@ -32,7 +32,7 @@ pub(crate) fn read_exact_at(src: &dyn RangeSource, at: u64, buf: &mut [u8]) -> R
     if got == buf.len() {
         Ok(())
     } else {
-        Err(Error::new(ErrorKind::Truncated).with_offset(at + got as u64))
+        Err(Error::new(ErrorKind::Truncated).with_offset(at.saturating_add(got as u64)))
     }
 }
 
@@ -50,11 +50,29 @@ pub(crate) fn read_upto_at(src: &dyn RangeSource, at: u64, buf: &mut [u8]) -> Re
     read_serial(src, at, buf)
 }
 
+/// One read of `buf` at `at` from a caller's source: a read the system
+/// interrupted is asked again, and a count past what was asked is held to
+/// it, as [`read_upto_at`] holds both (API 2.1). Errors are the source's
+/// own, for the caller to name.
+pub(crate) fn read_some_at(
+    src: &dyn RangeSource,
+    at: u64,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    loop {
+        match src.read_at(at, buf) {
+            Ok(n) => return Ok(n.min(buf.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// [`read_upto_at`] as one read on the calling thread.
 fn read_serial(src: &dyn RangeSource, at: u64, buf: &mut [u8]) -> Result<usize> {
     let mut done = 0usize;
     while done < buf.len() {
-        let offset = at + done as u64;
+        let offset = at.saturating_add(done as u64);
         match src.read_at(offset, &mut buf[done..]) {
             Ok(0) => break,
             // A source that claims more than it was given cannot be allowed
@@ -171,20 +189,27 @@ pub(crate) mod deep {
         let got: Vec<(usize, Result<usize>)> = std::thread::scope(|s| {
             let mut chunks = buf.chunks_mut(part).enumerate();
             let (_, first) = chunks.next().expect("a split read has a first part");
+            // A part whose thread the host refuses is read here, on the
+            // calling thread, as the single read would have read it.
             let rest: Vec<_> = chunks
                 .map(|(i, c)| {
                     let len = c.len();
-                    let off = at + (i * part) as u64;
-                    (len, s.spawn(move || read_serial(src, off, c)))
+                    let off = at.saturating_add((i * part) as u64);
+                    let read = crate::threads::scoped_with(s, (off, c), |(off, c)| {
+                        read_serial(src, off, c)
+                    })
+                    .map_err(|(off, c)| read_serial(src, off, c));
+                    (len, read)
                 })
                 .collect();
             let len = first.len();
             let mut out = vec![(len, read_serial(src, at, first))];
-            out.extend(rest.into_iter().map(|(len, h)| {
-                (
-                    len,
-                    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
-                )
+            out.extend(rest.into_iter().map(|(len, read)| {
+                let got = match read {
+                    Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                    Err(inline) => inline,
+                };
+                (len, got)
             }));
             out
         });
@@ -332,7 +357,7 @@ impl<'s> Cursor<'s> {
         if self.run < RUN_TO_GROW || self.ahead <= MIN_READ {
             return 0;
         }
-        let end = from + self.ahead as u64;
+        let end = from.saturating_add(self.ahead as u64);
         if self.avail < end {
             self.avail = self.avail.max(self.src.get().available());
         }
@@ -369,7 +394,7 @@ impl<'s> Cursor<'s> {
         if got >= need {
             Ok(&self.buf[self.start..self.start + need])
         } else {
-            Err(Error::new(ErrorKind::Truncated).with_offset(at + got as u64))
+            Err(Error::new(ErrorKind::Truncated).with_offset(at.saturating_add(got as u64)))
         }
     }
 
@@ -427,8 +452,33 @@ impl<'s> Cursor<'s> {
             self.make_room(want.max(self.live() + wide));
             let room = self.buf.len();
             let from = self.base + self.live() as u64;
-            let n = read_upto_at(self.src.get(), from, &mut self.buf[self.end..room])?;
-            self.end += n;
+            let src = self.src.get();
+            // A source that holds its whole length, or the whole window,
+            // cannot block: it is read as it always was.
+            let frontier = src.available();
+            if frontier >= from.saturating_add((room - self.end) as u64)
+                || src.len().is_some_and(|len| frontier >= len)
+            {
+                let n = read_upto_at(src, from, &mut self.buf[self.end..room])?;
+                self.end += n;
+            } else {
+                // The window reaches past what the source holds yet: read
+                // only until `want` bytes are live. A source may block at
+                // its frontier (SPEC-API 3.1, where `available` is the hint
+                // the engine avoids blocking by), and filling the window
+                // there waited for bytes past the header asked for: a
+                // downloader's first member, arrived whole, was not opened
+                // until the bytes after it came (bug sweep 18 Nov item 9).
+                while self.live() < want {
+                    let at = self.base + self.live() as u64;
+                    let n = read_some_at(src, at, &mut self.buf[self.end..room])
+                        .map_err(|e| Error::new(ErrorKind::Source(e)).with_offset(at))?;
+                    if n == 0 {
+                        break;
+                    }
+                    self.end += n;
+                }
+            }
         }
         let n = want.min(self.live());
         Ok(&self.buf[self.start..self.start + n])
@@ -461,6 +511,23 @@ impl<'s> Cursor<'s> {
         self.start = 0;
         self.end = 0;
         read_upto_at(self.src.get(), at, buf)
+    }
+
+    /// [`Self::take`], except that a take smaller than one read which
+    /// the window does not hold fills the window from `at` first, through
+    /// the same reads a header would have made ([`Self::peek_upto`]), and
+    /// is served from it. For a walk replayed from an opened archive's
+    /// tables (`Archive::replay_into`), which reads no header and so has
+    /// nothing in the window when a member's data is asked for.
+    pub(crate) fn take_windowed(&mut self, at: u64, buf: &mut [u8]) -> Result<usize> {
+        let held = at >= self.base && at < self.base + self.live() as u64;
+        if held || buf.len() >= MIN_READ {
+            return self.take(at, buf);
+        }
+        let got = self.peek_upto(at, buf.len())?;
+        let n = got.len();
+        buf[..n].copy_from_slice(got);
+        Ok(n)
     }
 
     /// Whether the byte at `at` is already in the window, so a read of it
@@ -799,6 +866,29 @@ mod tests {
                 assert!(matches!(err.kind(), ErrorKind::Source(_)), "bad {bad}");
                 assert_eq!(err.offset(), one.offset(), "bad {bad} parts {parts}");
             }
+        }
+    }
+
+    /// A host that refuses the split read's threads gets the same bytes
+    /// read on the calling thread, never the panic `Scope::spawn` raises
+    /// (spec API 2.1); and the refusal is the crate's spawn rule's, so a
+    /// test that allows no spawn sees each part's spawn refused.
+    #[cfg(all(feature = "parallel", feature = "test-support"))]
+    #[test]
+    fn a_refused_split_read_thread_reads_on_the_calling_thread() {
+        let len = 5 << 20;
+        let src = choppy(len, 64 * 1024);
+        let mut single = vec![0u8; len];
+        let one = read_serial(&src, 0, &mut single).unwrap();
+        for allowed in [0usize, 1, 2] {
+            crate::threads::allowance::set(Some(allowed));
+            let mut split = vec![0u8; len];
+            let got = deep::deeply(4, || read_upto_at(&src, 0, &mut split));
+            let refused = crate::threads::allowance::refused();
+            crate::threads::allowance::set(None);
+            assert_eq!(got.unwrap(), one, "allowed {allowed}");
+            assert_eq!(split, single, "allowed {allowed}");
+            assert_eq!(refused, 3 - allowed, "allowed {allowed}");
         }
     }
 

@@ -8,6 +8,13 @@ Two generations of material live here.
   and `VERIFY.txt` describe and regenerate them. SPEC-I section 5.1 is
   the census taken over them.
 - **6 Oct 2026: the probe records.** Everything below.
+- **`growth/`: members whose text model grows partway**, for SPEC-API
+  8.4.1 item 8 and SPEC-I 4.2. Its `build.py` splices streams already
+  here (and one of `../vectors-H/h1-ppm-join/`) into non-solid archives
+  of several members; it decodes nothing itself. `MANIFEST.tsv` gives
+  each member's source, size and CRC32, and
+  `unrar-7.23-macos-arm64.txt` the reference's verdict on each archive:
+  every member OK.
 
 ## The public sources SPEC-I is tagged to
 

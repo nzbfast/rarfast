@@ -94,6 +94,15 @@ impl<V: Volumes> Peeked<V> {
             self.first = Some(None);
             return Ok(false);
         };
+        // An archive the caller opened already answers from its main
+        // header as parsed, and the walk replays it: nothing to peek at.
+        if let Some(archive) = self.inner.opened(0) {
+            if archive.replays_under(options) {
+                let solid = archive.is_solid();
+                self.first = Some(Some(inner));
+                return Ok(solid);
+            }
+        }
         // Every byte the peek reads is KEPT and served to the walk from
         // here, so the walk's own read of the same header asks the caller
         // for nothing twice (SPEC-API promise 5).
@@ -169,7 +178,7 @@ impl crate::source::RangeSource for Kept {
             buf.len()
                 .min(usize::try_from(next - offset).unwrap_or(usize::MAX))
         };
-        let n = self.inner.read_at(offset, &mut buf[..want])?;
+        let n = crate::read::cursor::read_some_at(&*self.inner, offset, &mut buf[..want])?;
         if n > 0 && self.keeping.load(Ordering::Relaxed) {
             lock(&self.seen).push((offset, buf[..n].to_vec()));
         }
@@ -193,6 +202,10 @@ impl<V: Volumes> Volumes for Peeked<V> {
             }
         }
         self.inner.volume(index)
+    }
+
+    fn opened(&self, index: u32) -> Option<&crate::read::Archive> {
+        self.inner.opened(index)
     }
 }
 
@@ -352,6 +365,15 @@ pub(super) type Open = std::rc::Rc<std::cell::RefCell<Option<Arc<Slot>>>>;
 pub(super) struct Relay {
     pub(super) tx: SyncSender<Item>,
     pub(super) open: Open,
+    /// The open member's bytes in hand ([`Pending`]), shared with its
+    /// [`ChainOut`], so that a volume's end hands them over first.
+    pub(super) pending: Pending,
+    pub(super) spares: Arc<Rungs>,
+    pub(super) budget: Arc<Budget>,
+    /// Whether the walk waits at each volume's end for the caller's thread
+    /// to deliver everything in front of it: yes unless the caller said its
+    /// volumes are present (SPEC-API 5.3).
+    pub(super) wait: bool,
 }
 
 impl Relay {
@@ -364,6 +386,34 @@ impl Relay {
             let _ = self.tx.send(Item::Note(note));
         }
     }
+
+    /// Hand the open member's bytes in hand to its slot, so that what is
+    /// told next follows them. A queue that has stopped is the operation
+    /// ending, and the caller's thread holds the error it ends on.
+    fn hand_over_pending(&self) -> Result<()> {
+        let held = self.pending.borrow().clone();
+        let Some(held) = held else {
+            return Ok(());
+        };
+        let open = self.open.borrow();
+        let Some(slot) = open.as_ref() else {
+            return Ok(());
+        };
+        let handed = hand_over(&mut held.borrow_mut(), slot, &self.spares, &self.budget);
+        handed.map_err(|_| Error::new(ErrorKind::Cancelled))
+    }
+
+    /// Wait until the caller's thread has delivered everything queued so
+    /// far ([`Synced`]).
+    fn reach(&self) -> Result<()> {
+        let (mark, state) = Synced::new();
+        self.tell(Note::Reached(mark));
+        if state.wait(&self.budget.stop) {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorKind::Cancelled))
+        }
+    }
 }
 
 impl Progress for Relay {
@@ -372,8 +422,23 @@ impl Progress for Relay {
         Ok(())
     }
 
+    /// A volume's end, which the walk reports right before it asks for the
+    /// next volume (`walk::Walk::next_volume`). The open member's bytes in
+    /// hand are that volume's and go first, so the caller hears
+    /// `volume_done` after them, as the sequential path tells it. And for a
+    /// caller that has NOT said its volumes are present the walk waits
+    /// here until the caller's thread has delivered all of it: SPEC-API
+    /// 5.3 lets the engine ask for volume `k + 1` only after the last
+    /// member byte it needs from volume `k` has been DELIVERED, and the
+    /// walk on this worker would otherwise run ahead of the caller into
+    /// the next volume (bug sweep READ-4, 19 Nov 2026). The look-ahead's
+    /// `Held` makes the same wait.
     fn volume_done(&mut self, volume: u32) -> Result<()> {
+        self.hand_over_pending()?;
         self.tell(Note::VolumeDone(volume));
+        if self.wait {
+            self.reach()?;
+        }
         Ok(())
     }
 
@@ -543,10 +608,9 @@ pub(crate) struct ChainOut {
     pub(super) slot: Arc<Slot>,
     pub(super) spares: Arc<Rungs>,
     pub(super) budget: Arc<Budget>,
-    pub(super) cur: Vec<u8>,
-    /// The bytes the member may still produce, by its declared size, or
-    /// `u64::MAX` where it declares none: what the next buffer is sized for.
-    pub(super) left: u64,
+    /// The bytes in hand and what the member has left, shared with the
+    /// [`Relay`] on the same thread ([`Pending`]).
+    pub(super) held: Held1,
     /// Sealed with the member's ending; a member the walk abandons (its
     /// walk failed mid-member) is sealed by `Drop` with no ending of its
     /// own, which tells the caller's thread to wait for the walk's error.
@@ -554,22 +618,53 @@ pub(crate) struct ChainOut {
     pub(super) sealed: bool,
 }
 
+/// A member's bytes in hand, not yet queued: its [`ChainOut`]'s buffer and
+/// what the member may still produce, by its declared size, or `u64::MAX`
+/// where it declares none (what the next buffer is sized for).
+#[derive(Default)]
+pub(super) struct InHand {
+    pub(super) cur: Vec<u8>,
+    pub(super) left: u64,
+}
+
+/// One member's [`InHand`], shared by its writer and the [`Relay`]: both
+/// live on the walk's thread.
+pub(super) type Held1 = std::rc::Rc<std::cell::RefCell<InHand>>;
+
+/// The open member's [`Held1`], between `Producer::open` and its `close`.
+pub(super) type Pending = std::rc::Rc<std::cell::RefCell<Option<Held1>>>;
+
+/// Queue the bytes in hand, charged at the capacity of the buffer that
+/// holds them, and leave no buffer in hand.
+pub(super) fn hand_over(
+    held: &mut InHand,
+    slot: &Slot,
+    spares: &Rungs,
+    budget: &Budget,
+) -> io::Result<()> {
+    let full = std::mem::take(&mut held.cur);
+    if full.is_empty() {
+        spares.put(full);
+        return Ok(());
+    }
+    let cap = full.capacity() as u64;
+    if !budget.take(cap) {
+        spares.put(full);
+        return Err(io::Error::other("the extraction has ended"));
+    }
+    held.left = held.left.saturating_sub(full.len() as u64);
+    slot.push(full)
+}
+
 impl ChainOut {
-    /// Queue the bytes in hand, charged at the capacity of the buffer that
-    /// holds them, and leave no buffer in hand.
+    /// [`hand_over`] for this member.
     pub(super) fn hand_over(&mut self) -> io::Result<()> {
-        let full = std::mem::take(&mut self.cur);
-        if full.is_empty() {
-            self.spares.put(full);
-            return Ok(());
-        }
-        let cap = full.capacity() as u64;
-        if !self.budget.take(cap) {
-            self.spares.put(full);
-            return Err(io::Error::other("the extraction has ended"));
-        }
-        self.left = self.left.saturating_sub(full.len() as u64);
-        self.slot.push(full)
+        hand_over(
+            &mut self.held.borrow_mut(),
+            &self.slot,
+            &self.spares,
+            &self.budget,
+        )
     }
 
     pub(super) fn seal(mut self, finish: Finish) {
@@ -600,8 +695,12 @@ impl ChainOut {
         range: handed::Range,
         passed: &mut dyn FnMut(handed::Passed) -> Result<()>,
     ) -> std::result::Result<(), wide::Stop> {
-        let lead = std::mem::take(&mut out.cur);
-        out.left = out.left.saturating_sub(lead.len() as u64);
+        let lead = {
+            let mut held = out.held.borrow_mut();
+            let lead = std::mem::take(&mut held.cur);
+            held.left = held.left.saturating_sub(lead.len() as u64);
+            lead
+        };
         let (told, hear) = std::sync::mpsc::channel::<Told>();
         if let Err(back) = out.slot.push_range(Box::new(Ranged { range, lead, told })) {
             out.spares.put(back.lead);
@@ -610,7 +709,10 @@ impl ChainOut {
         loop {
             match hear.recv_timeout(Duration::from_millis(50)) {
                 Ok(Told::Passed(piece)) => {
-                    out.left = out.left.saturating_sub(piece.len);
+                    {
+                        let mut held = out.held.borrow_mut();
+                        held.left = held.left.saturating_sub(piece.len);
+                    }
                     // An error here drops `hear`, which is what stops the
                     // caller's thread at its next piece.
                     passed(piece).map_err(wide::Stop::Accepted)?;
@@ -629,7 +731,19 @@ impl ChainOut {
 
 impl Drop for ChainOut {
     fn drop(&mut self) {
-        self.spares.put(std::mem::take(&mut self.cur));
+        // A member the walk left on an error that ends the operation (its
+        // source ended inside it, say) is never sealed: the bytes in hand
+        // were decoded and counted, and go to the caller's thread ahead of
+        // the fatal ending, as every byte before them did (spec F 3.7.7
+        // B2: a source that ends inside a clear member delivers every byte
+        // it gave, whatever the means). Not into a slot that already has
+        // its ending, and not past a stopped operation (`hand_over` asks
+        // the budget, which refuses once the operation has ended).
+        if !self.sealed && !self.slot.is_sealed() {
+            let _ = self.hand_over();
+        }
+        self.spares
+            .put(std::mem::take(&mut self.held.borrow_mut().cur));
         // Only a slot with NO ending is given the fatal one. A member the
         // walk refuses is closed with no writer (`Producer::close` seals
         // its slot there) while this writer is still alive, and it is
@@ -647,23 +761,24 @@ impl Write for ChainOut {
         if data.is_empty() {
             return Ok(0);
         }
-        if self.cur.len() == self.cur.capacity() {
-            self.hand_over()?;
+        let mut held = self.held.borrow_mut();
+        if held.cur.len() == held.cur.capacity() {
+            hand_over(&mut held, &self.slot, &self.spares, &self.budget)?;
             // What the member declared it has left, a chunk at most; a
             // member that runs past its declaration takes whole chunks.
-            let want = match self.left {
+            let want = match held.left {
                 0 => CHUNK,
                 left => left.min(CHUNK as u64) as usize,
             };
             self.budget
                 .room_for(1 << (rung_of(want) as u32 + RUNG_LOW), &self.spares);
-            self.cur = self.spares.take(want);
+            held.cur = self.spares.take(want);
         }
-        let room = self.cur.capacity() - self.cur.len();
+        let room = held.cur.capacity() - held.cur.len();
         let take = data.len().min(room);
-        self.cur.extend_from_slice(&data[..take]);
-        if self.cur.len() == self.cur.capacity() {
-            self.hand_over()?;
+        held.cur.extend_from_slice(&data[..take]);
+        if held.cur.len() == held.cur.capacity() {
+            hand_over(&mut held, &self.slot, &self.spares, &self.budget)?;
         }
         Ok(take)
     }
@@ -690,6 +805,9 @@ pub(super) struct Producer {
     /// The member between `open` and `close`, and whether no decoder
     /// claims it (`Driver::note_refused`).
     pub(super) current: Open,
+    /// The open member's bytes in hand, which the [`Relay`] hands over at
+    /// a volume's end.
+    pub(super) pending: Pending,
     pub(super) refused: bool,
     /// The fragment mismatches of the member between `open` and `close`,
     /// carried to the caller's thread in its [`Finish`].
@@ -708,6 +826,15 @@ impl Driver for Producer {
     }
 
     fn open(&mut self, member: &MemberInfo<'_>) -> Result<Disposition<ChainOut>> {
+        // The caller's thread has left (its sink or progress failed, or it
+        // was cancelled): the walk opens nothing more. A member too small
+        // to fill a buffer never meets the stop flag in `Budget::take`, so
+        // without this the walk ran on through every member and volume
+        // after a caller's error (spec F 3.7.7 S10; bug sweep READ-3, 19
+        // Nov 2026).
+        if self.budget.stop.load(Ordering::Relaxed) {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
         let slot = Arc::new(Slot::default());
         if self
             .tx
@@ -722,24 +849,35 @@ impl Driver for Producer {
         *self.current.borrow_mut() = Some(Arc::clone(&slot));
         self.refused = false;
         self.mismatches.clear();
+        let held = std::rc::Rc::new(std::cell::RefCell::new(InHand {
+            cur: Vec::new(),
+            left: member.unpacked_size.unwrap_or(u64::MAX),
+        }));
+        *self.pending.borrow_mut() = Some(std::rc::Rc::clone(&held));
         Ok(Disposition::Write(ChainOut {
             slot,
             spares: Arc::clone(&self.spares),
             budget: Arc::clone(&self.budget),
-            cur: Vec::new(),
-            left: member.unpacked_size.unwrap_or(u64::MAX),
+            held,
             sealed: false,
         }))
     }
 
     fn close(
         &mut self,
-        _member: &MemberInfo<'_>,
+        member: &MemberInfo<'_>,
         out: Option<ChainOut>,
         outcome: &MemberOutcome,
         err: Option<Error>,
     ) -> Result<()> {
+        *self.pending.borrow_mut() = None;
         let finish = Finish {
+            // A split member closes on its LAST fragment's header, as the
+            // walking thread closes it (bug sweep READ-6, 19 Nov 2026); a
+            // member of one fragment closes on the info it opened with.
+            last: member
+                .split_before
+                .then(|| Box::new(Owned::of(member, Vec::new()))),
             bytes: outcome.bytes,
             verdict: None,
             checksum_ok: outcome.checksum_ok,
@@ -990,6 +1128,7 @@ pub(super) fn extract_solid<V: Volumes, K: Sink, P: Progress>(
     // in the caller's: the most the pool keeps alive.
     let spares = Arc::new(Rungs::new(cap.saturating_add(2 * CHUNK as u64)));
     let cancel = ctx.options.cancel.clone();
+    let wait = !ctx.options.volumes_present;
     // Read here, on the caller's thread, where a test's dial is set.
     let stored = stored_wide();
     let (tx, rx) = sync_channel::<Item>(queue_depth());
@@ -1009,11 +1148,13 @@ pub(super) fn extract_solid<V: Volumes, K: Sink, P: Progress>(
                     };
                     let open = Open::default();
                     let _seal = SealOnUnwind(std::rc::Rc::clone(&open));
+                    let pending = Pending::default();
                     let mut producer = Producer {
                         tx: tx.clone(),
-                        spares,
-                        budget,
+                        spares: Arc::clone(&spares),
+                        budget: Arc::clone(&budget),
                         current: std::rc::Rc::clone(&open),
+                        pending: std::rc::Rc::clone(&pending),
                         refused: false,
                         mismatches: Vec::new(),
                         hands: stored.is_some(),
@@ -1021,6 +1162,10 @@ pub(super) fn extract_solid<V: Volumes, K: Sink, P: Progress>(
                     let mut relay = Relay {
                         tx: tx.clone(),
                         open,
+                        pending,
+                        spares,
+                        budget,
+                        wait,
                     };
                     let outcome = extract::extract_driven(volumes, ctx, &mut producer, &mut relay);
                     drop(producer);
@@ -1237,9 +1382,10 @@ pub(super) fn deliver_all<K: Sink, P: Progress>(
                     loop {
                         match rx.recv() {
                             Ok(Item::End(r)) => return Ok((members, failures, deferred, Some(r))),
-                            Ok(Item::Note(note @ (Note::Released(..) | Note::VolumeDone(_)))) => {
-                                note.tell(progress)?
-                            }
+                            Ok(Item::Note(
+                                note
+                                @ (Note::Released(..) | Note::VolumeDone(_) | Note::Reached(_)),
+                            )) => note.tell(progress)?,
                             // A member AFTER a fatal ending: the walk did
                             // not end there after all. Nobody will read
                             // this member, so its slot takes no more and
@@ -1264,8 +1410,12 @@ pub(super) fn deliver_all<K: Sink, P: Progress>(
                     error,
                     writer: gives_writer,
                     mismatches,
+                    last,
                     ..
                 } = finish;
+                // The info the member closes on: its last fragment's.
+                let last = last.as_deref().map(Owned::view);
+                let view = last.unwrap_or(view);
                 members += 1;
                 let outcome = if skip {
                     // What the sequential path counts a SKIPPED solid
@@ -1335,6 +1485,7 @@ mod refused_member_ending {
                 peak: AtomicU64::new(0),
             }),
             current: Open::default(),
+            pending: Pending::default(),
             refused: false,
             mismatches: Vec::new(),
             hands: false,
@@ -1473,6 +1624,7 @@ mod refused_member_ending {
                     spares,
                     budget,
                     current: Open::default(),
+                    pending: Pending::default(),
                     refused: false,
                     mismatches: Vec::new(),
                     hands: false,

@@ -81,6 +81,25 @@ impl Table {
         }
     }
 
+    /// Make this table what [`Table::new`] makes for an alphabet of
+    /// `symbols`, in the same allocations.
+    pub(crate) fn forget(&mut self, symbols: usize) {
+        self.lut.fill(LUT_MISS);
+        self.order.clear();
+        self.first_code = [0; MAX_CODE_LEN + 1];
+        self.end_code = [0; MAX_CODE_LEN + 1];
+        self.first_index = [0; MAX_CODE_LEN + 1];
+        self.used = false;
+        self.listed = symbols as u32;
+        self.owned = 0;
+    }
+
+    /// Where the lookup lives, for a test that it was not allocated anew.
+    #[cfg(test)]
+    pub(crate) fn lut_at(&self) -> *const u8 {
+        self.lut.as_ptr().cast()
+    }
+
     /// Whether the table has any symbol at all (spec D 2.2's "has no
     /// symbols").
     pub(crate) fn is_used(&self) -> bool {

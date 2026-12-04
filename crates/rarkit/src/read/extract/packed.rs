@@ -382,6 +382,14 @@ impl<R: PackedRead> Packed<R> {
 pub(crate) trait Tally {
     /// `n` more decoded bytes have reached this member's output.
     fn output(&mut self, n: usize) -> Result<()>;
+
+    /// Bytes are about to be handed to this member's writer: a member a
+    /// pool may preempt stops here first if it has been (SPEC-API 8.4.1
+    /// item 8 (g) step 3).
+    #[inline]
+    fn before_hand_off(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The sequential path's tally: the operation's byte count, the caller's

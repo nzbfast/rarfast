@@ -73,6 +73,12 @@
 //! this file), where it was built per stream and joined at the stream's
 //! end.
 //!
+//! The work of 6 Nov 2026 changed four more: `ManyLeaves::spawn_shares`,
+//! `run_share`, `pipe_worker` and `relay_worker` run a share of two leaves
+//! through the FEAT_SHA3 kernel ([`xar`]) where the core has it, and the
+//! relay, which ran such a share as two single runs, now pairs them there.
+//! Without SHA3 every one of them runs exactly as before.
+//!
 //! The predecessor's `#[cfg(test)]` panic injector, its live-worker counter
 //! and their fragments inside the carried items are TEST by the census and
 //! are not here; the pool's panic handling itself is, and is untested in
@@ -834,6 +840,326 @@ fn leaf_run(
     withheld
 }
 
+/// Two leaves to one 128-bit vector, every G's xor-rotate one `XAR`: the
+/// two-leaf run of [`leaf_pair_run`] on the FEAT_SHA3 extension.
+///
+/// **The layout.** Leaf P's state and message words sit in BOTH 32-bit
+/// halves of 64-bit lane 0, leaf Q's in both halves of lane 1. A 32-bit
+/// add keeps the halves equal, and rotating a 64-bit lane whose halves
+/// are one word `x` leaves `x` rotated as a 32-bit word in each half, so
+/// `XAR` (`rotr64(a ^ b, n)`) is BLAKE2s's xor-then-rotate for both leaves
+/// in one instruction. A G is then six vector adds and four `XAR`s for
+/// two leaves, where the scalar pair spends twenty-eight instructions. The
+/// chaining state stays in registers across a whole run of non-final
+/// blocks, and the feed-forward is one `EOR3` a word. The leaves come back
+/// out of 32-bit elements 0 and 2.
+///
+/// `K` vectors run interleaved in one stream: one pair (`K = 1`), or two
+/// pairs of four consecutive leaves (`K = 2`), whose chains overlap the
+/// way [`compress_pair`]'s two scalar chains do.
+///
+/// Selected at run time by [`available`], never by vendor: a core without
+/// SHA3 runs the scalar paths exactly as before.
+#[cfg(target_endian = "little")]
+pub(crate) mod xar {
+    use std::arch::aarch64::{
+        uint32x4_t, vaddq_u32, vcombine_u32, vdup_n_u32, vdupq_n_u32, veor3q_u32, vgetq_lane_u32,
+        vld1q_u8, vreinterpretq_u32_u64, vreinterpretq_u32_u8, vreinterpretq_u64_u32, vxarq_u64,
+        vzip1q_u32, vzip2q_u32,
+    };
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use super::compress_scalar;
+    use crate::carry::wiring::blake2sp::{BLOCK_BYTES, GROUP_BYTES, IV};
+
+    type W = uint32x4_t;
+
+    /// Whether this core has FEAT_SHA3, asked once and kept.
+    #[inline]
+    pub(crate) fn available() -> bool {
+        // 0 not asked yet, 1 no, 2 yes.
+        static SEEN: AtomicU8 = AtomicU8::new(0);
+        match SEEN.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let yes = std::arch::is_aarch64_feature_detected!("sha3");
+                SEEN.store(1 + u8::from(yes), Ordering::Relaxed);
+                yes
+            }
+        }
+    }
+
+    /// `rotr64(a ^ b, n)` on each 64-bit lane: a 32-bit rotate right by
+    /// `n` of each half, both halves being one word.
+    macro_rules! xr {
+        ($a:expr, $b:expr, $n:literal) => {
+            vreinterpretq_u32_u64(vxarq_u64::<$n>(
+                vreinterpretq_u64_u32($a),
+                vreinterpretq_u64_u32($b),
+            ))
+        };
+    }
+
+    /// One G on each of the `K` vectors, step by step across them.
+    macro_rules! gx {
+        ($v:ident, $m:ident, $a:literal, $b:literal, $c:literal, $d:literal, $x:literal,
+         $y:literal) => {
+            for k in 0..K {
+                $v[k][$a] = vaddq_u32(vaddq_u32($v[k][$a], $m[k][$x]), $v[k][$b]);
+            }
+            for k in 0..K {
+                $v[k][$d] = xr!($v[k][$d], $v[k][$a], 16);
+            }
+            for k in 0..K {
+                $v[k][$c] = vaddq_u32($v[k][$c], $v[k][$d]);
+            }
+            for k in 0..K {
+                $v[k][$b] = xr!($v[k][$b], $v[k][$c], 12);
+            }
+            for k in 0..K {
+                $v[k][$a] = vaddq_u32(vaddq_u32($v[k][$a], $m[k][$y]), $v[k][$b]);
+            }
+            for k in 0..K {
+                $v[k][$d] = xr!($v[k][$d], $v[k][$a], 8);
+            }
+            for k in 0..K {
+                $v[k][$c] = vaddq_u32($v[k][$c], $v[k][$d]);
+            }
+            for k in 0..K {
+                $v[k][$b] = xr!($v[k][$b], $v[k][$c], 7);
+            }
+        };
+    }
+
+    /// One round: the sigma literals of `round_s`, each G on every vector.
+    macro_rules! round_x {
+        ($v:ident, $m:ident, $s0:literal, $s1:literal, $s2:literal, $s3:literal,
+         $s4:literal, $s5:literal, $s6:literal, $s7:literal, $s8:literal, $s9:literal,
+         $s10:literal, $s11:literal, $s12:literal, $s13:literal, $s14:literal,
+         $s15:literal) => {
+            gx!($v, $m, 0, 4, 8, 12, $s0, $s1);
+            gx!($v, $m, 1, 5, 9, 13, $s2, $s3);
+            gx!($v, $m, 2, 6, 10, 14, $s4, $s5);
+            gx!($v, $m, 3, 7, 11, 15, $s6, $s7);
+            gx!($v, $m, 0, 5, 10, 15, $s8, $s9);
+            gx!($v, $m, 1, 6, 11, 12, $s10, $s11);
+            gx!($v, $m, 2, 7, 8, 13, $s12, $s13);
+            gx!($v, $m, 3, 4, 9, 14, $s14, $s15);
+        };
+    }
+
+    /// The sixteen message words of one block of P and one of Q, each word
+    /// as `[p, p, q, q]`.
+    #[inline]
+    #[target_feature(enable = "sha3")]
+    fn message(a: &[u8; BLOCK_BYTES], b: &[u8; BLOCK_BYTES]) -> [W; 16] {
+        let mut m = [vdupq_n_u32(0); 16];
+        for q in 0..4 {
+            // SAFETY: each load reads the 16 bytes at `16 * q` of a
+            // 64-byte array, and `vld1q_u8` asks no alignment.
+            let (p, r) = unsafe {
+                (
+                    vreinterpretq_u32_u8(vld1q_u8(a.as_ptr().add(16 * q))),
+                    vreinterpretq_u32_u8(vld1q_u8(b.as_ptr().add(16 * q))),
+                )
+            };
+            // [p0 q0 p1 q1] and [p2 q2 p3 q3], then each word doubled.
+            let low = vzip1q_u32(p, r);
+            let high = vzip2q_u32(p, r);
+            m[4 * q] = vzip1q_u32(low, low);
+            m[4 * q + 1] = vzip2q_u32(low, low);
+            m[4 * q + 2] = vzip1q_u32(high, high);
+            m[4 * q + 3] = vzip2q_u32(high, high);
+        }
+        m
+    }
+
+    /// One non-final compression of every vector at counter `t`.
+    #[inline]
+    #[target_feature(enable = "sha3")]
+    fn compress<const K: usize>(h: &mut [[W; 8]; K], m: &[[W; 16]; K], t: u64) {
+        let low = vdupq_n_u32(IV[4] ^ t as u32);
+        let high = vdupq_n_u32(IV[5] ^ (t >> 32) as u32);
+        let zero = vdupq_n_u32(0);
+        let mut v = [[zero; 16]; K];
+        for k in 0..K {
+            v[k][..8].copy_from_slice(&h[k]);
+            v[k][8] = vdupq_n_u32(IV[0]);
+            v[k][9] = vdupq_n_u32(IV[1]);
+            v[k][10] = vdupq_n_u32(IV[2]);
+            v[k][11] = vdupq_n_u32(IV[3]);
+            v[k][12] = low;
+            v[k][13] = high;
+            v[k][14] = vdupq_n_u32(IV[6]);
+            v[k][15] = vdupq_n_u32(IV[7]);
+        }
+        round_x!(v, m, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        round_x!(v, m, 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3);
+        round_x!(v, m, 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4);
+        round_x!(v, m, 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8);
+        round_x!(v, m, 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13);
+        round_x!(v, m, 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9);
+        round_x!(v, m, 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11);
+        round_x!(v, m, 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10);
+        round_x!(v, m, 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5);
+        round_x!(v, m, 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0);
+        for k in 0..K {
+            for i in 0..8 {
+                h[k][i] = veor3q_u32(h[k][i], v[k][i], v[k][i + 8]);
+            }
+        }
+    }
+
+    /// `2 * K` consecutive leaves from `leaf` over a batch, as that many
+    /// calls of [`super::leaf_run`] give: each pending block, then every
+    /// block of these leaves but the batch's last, which goes to
+    /// `withheld`.
+    ///
+    /// # Safety
+    ///
+    /// The core must have FEAT_SHA3 ([`available`]).
+    #[target_feature(enable = "sha3")]
+    unsafe fn run<const K: usize>(
+        states: &mut [[u32; 8]],
+        pendings: &[Option<[u8; BLOCK_BYTES]>],
+        fed: u64,
+        pieces: &[&[u8]],
+        leaf: usize,
+        withheld: &mut [[u8; BLOCK_BYTES]],
+    ) {
+        let n = 2 * K;
+        assert!(states.len() == n && pendings.len() == n && withheld.len() == n);
+        assert!(!pieces.is_empty() && (leaf + n) * BLOCK_BYTES <= GROUP_BYTES);
+        let mut t = fed;
+        // A stream's first batch has no pending block for any leaf; every
+        // later one has one for every leaf. Should the two ever mix, the
+        // ones there are compressed one at a time.
+        let all = pendings.iter().all(Option::is_some);
+        if !all {
+            for (state, block) in states.iter_mut().zip(pendings) {
+                if let Some(block) = block {
+                    compress_scalar(state, block, t);
+                }
+            }
+        }
+        let mut h = [[vdupq_n_u32(0); 8]; K];
+        let mut m = [[vdupq_n_u32(0); 16]; K];
+        for k in 0..K {
+            let (p, q) = (&states[2 * k], &states[2 * k + 1]);
+            for i in 0..8 {
+                h[k][i] = vcombine_u32(vdup_n_u32(p[i]), vdup_n_u32(q[i]));
+            }
+        }
+        if all {
+            for k in 0..K {
+                if let (Some(a), Some(b)) = (&pendings[2 * k], &pendings[2 * k + 1]) {
+                    m[k] = message(a, b);
+                }
+            }
+            compress(&mut h, &m, t);
+        }
+        let slot = leaf * BLOCK_BYTES;
+        let last_piece = pieces.len() - 1;
+        for (index, piece) in pieces.iter().enumerate() {
+            let groups = piece.len() / GROUP_BYTES;
+            let lead = if index == last_piece {
+                groups - 1
+            } else {
+                groups
+            };
+            for group in piece.chunks_exact(GROUP_BYTES).take(lead) {
+                t += BLOCK_BYTES as u64;
+                let mine = &group[slot..slot + n * BLOCK_BYTES];
+                for (k, two) in m.iter_mut().zip(mine.chunks_exact(2 * BLOCK_BYTES)) {
+                    let (a, b) = two.split_at(BLOCK_BYTES);
+                    *k = message(
+                        a.try_into().unwrap_or_else(|_| unreachable!()),
+                        b.try_into().unwrap_or_else(|_| unreachable!()),
+                    );
+                }
+                compress(&mut h, &m, t);
+            }
+            if index == last_piece {
+                let at = lead * GROUP_BYTES + slot;
+                for (i, block) in withheld.iter_mut().enumerate() {
+                    block.copy_from_slice(&piece[at + i * BLOCK_BYTES..at + (i + 1) * BLOCK_BYTES]);
+                }
+            }
+        }
+        for k in 0..K {
+            for i in 0..8 {
+                states[2 * k][i] = vgetq_lane_u32::<0>(h[k][i]);
+                states[2 * k + 1][i] = vgetq_lane_u32::<2>(h[k][i]);
+            }
+        }
+    }
+
+    /// [`super::leaf_pair_run`] for leaves `leaf` and `leaf + 1`, in one
+    /// vector. Panics where [`available`] is false.
+    pub(crate) fn pair_run(
+        states: &mut [[u32; 8]],
+        pendings: &[Option<[u8; BLOCK_BYTES]>],
+        fed: u64,
+        pieces: &[&[u8]],
+        leaf: usize,
+        withheld: &mut [[u8; BLOCK_BYTES]],
+    ) {
+        assert!(available(), "the XAR kernel needs FEAT_SHA3");
+        // SAFETY: FEAT_SHA3 is present, asserted above.
+        unsafe { run::<1>(states, pendings, fed, pieces, leaf, withheld) }
+    }
+
+    /// Leaves `leaf` to `leaf + 3` as two vectors interleaved in one
+    /// stream. Panics where [`available`] is false.
+    #[cfg(test)]
+    pub(crate) fn quad_run(
+        states: &mut [[u32; 8]],
+        pendings: &[Option<[u8; BLOCK_BYTES]>],
+        fed: u64,
+        pieces: &[&[u8]],
+        leaf: usize,
+        withheld: &mut [[u8; BLOCK_BYTES]],
+    ) {
+        assert!(available(), "the XAR kernel needs FEAT_SHA3");
+        // SAFETY: FEAT_SHA3 is present, asserted above.
+        unsafe { run::<2>(states, pendings, fed, pieces, leaf, withheld) }
+    }
+
+    /// One compression of one pair at counter `t`, for the differential
+    /// tests: `h` and `g` from `a` and `b`.
+    #[cfg(test)]
+    pub(crate) fn compress_one(
+        h: &mut [u32; 8],
+        g: &mut [u32; 8],
+        a: &[u8; BLOCK_BYTES],
+        b: &[u8; BLOCK_BYTES],
+        t: u64,
+    ) {
+        assert!(available());
+        #[target_feature(enable = "sha3")]
+        fn inner(
+            h: &mut [u32; 8],
+            g: &mut [u32; 8],
+            a: &[u8; BLOCK_BYTES],
+            b: &[u8; BLOCK_BYTES],
+            t: u64,
+        ) {
+            let mut v = [[vdupq_n_u32(0); 8]; 1];
+            for i in 0..8 {
+                v[0][i] = vcombine_u32(vdup_n_u32(h[i]), vdup_n_u32(g[i]));
+            }
+            compress(&mut v, &[message(a, b)], t);
+            for i in 0..8 {
+                h[i] = vgetq_lane_u32::<0>(v[0][i]);
+                g[i] = vgetq_lane_u32::<2>(v[0][i]);
+            }
+        }
+        // SAFETY: FEAT_SHA3 is present, asserted above.
+        unsafe { inner(h, g, a, b, t) }
+    }
+}
+
 impl ManyLeaves {
     /// Every piece is a non-empty whole number of groups. `threads` is 1
     /// (the NEON halves, both on this thread), 2 (the NEON halves, the
@@ -966,6 +1292,11 @@ impl ManyLeaves {
                 rest_w = tail_w;
                 let pendings = &pendings;
                 let mut work = move || {
+                    if per == 2 && pair_xar() {
+                        let leaf = team * 2;
+                        xar::pair_run(s, &pendings[leaf..leaf + 2], fed, pieces, leaf, w);
+                        return;
+                    }
                     if let ([h, g], [a, b]) = (&mut *s, &mut *w) {
                         let leaf = team * 2;
                         [*a, *b] = leaf_pair_run(
@@ -1089,13 +1420,62 @@ pub(crate) struct ScalarLeafTeam<const THREADS: usize, const POOLED: bool> {
 /// not divide [`PARALLELISM`] would leave a share short or a leaf
 /// unclaimed, so the allowance is rounded DOWN to one that does rather
 /// than refused.
+///
+/// **Where the core has FEAT_SHA3** a share of two runs [`xar::pair_run`],
+/// about 1.2 to 1.4 times the scalar pair's speed on one thread and much
+/// less CPU, so four XAR workers might do the work of eight scalar ones.
+/// They do not take an allowance of eight here, and that is a measured
+/// refusal: in a timed hold on an M3 Ultra (7 Nov 2026, 1 GiB stored,
+/// warm) four XAR workers spent 0.64x to 0.67x the CPU of eight scalar
+/// ones on create, extract and test, and 1.21x to 1.26x the wall. At an
+/// allowance of four to seven the same kernel took the wall to 0.65x to
+/// 0.75x of the scalar pairs' and the CPU to 0.67x to 0.78x.
+/// `RARKIT_BLAKE_XAR=wide4` (behind `test-support`) is the refused arm.
 fn team_width(workers: usize) -> usize {
     match workers {
         0 | 1 => 1,
         2 | 3 => 2,
         4..=7 => 4,
+        _ if xar_word() == XarWord::Wide4 && xar::available() => 4,
         _ => PARALLELISM,
     }
+}
+
+/// Whether a share of two leaves runs [`xar::pair_run`] rather than the
+/// scalar kernels: wherever the core has FEAT_SHA3.
+#[inline]
+fn pair_xar() -> bool {
+    xar::available() && xar_word() != XarWord::Off
+}
+
+/// What `RARKIT_BLAKE_XAR` asks of a `test-support` build: nothing
+/// (`Shipped`), `off` (the scalar kernels on a SHA3 core: the BEFORE arm
+/// of a before-and-after in ONE binary, and the fallback paths under test
+/// on a box that has SHA3), or `wide4` (an allowance of eight buys four
+/// XAR workers, the research arm [`team_width`] names).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+enum XarWord {
+    Shipped,
+    Off,
+    Wide4,
+}
+
+/// Read once a process; behind `test-support`, as [`resident_is_off`] is.
+#[cfg(feature = "test-support")]
+fn xar_word() -> XarWord {
+    static WORD: std::sync::OnceLock<XarWord> = std::sync::OnceLock::new();
+    *WORD.get_or_init(|| match std::env::var("RARKIT_BLAKE_XAR").as_deref() {
+        Ok("off") => XarWord::Off,
+        Ok("wide4") => XarWord::Wide4,
+        _ => XarWord::Shipped,
+    })
+}
+
+#[cfg(not(feature = "test-support"))]
+#[inline]
+fn xar_word() -> XarWord {
+    XarWord::Shipped
 }
 
 /// A clone starts with no team of its own. The hasher holding this is
@@ -1561,6 +1941,19 @@ unsafe fn run_share(job: &Job, share: usize) {
     // `unsafe impl Send` argument above.
     unsafe {
         let pieces = std::slice::from_raw_parts(job.pieces, job.pieces_len);
+        if job.per == 2 && pair_xar() {
+            // A share of two leaves in one vector (`xar`).
+            let leaf = share * 2;
+            xar::pair_run(
+                std::slice::from_raw_parts_mut(job.states.add(leaf), 2),
+                std::slice::from_raw_parts(job.pendings.add(leaf), 2),
+                job.fed,
+                pieces,
+                leaf,
+                std::slice::from_raw_parts_mut(job.withheld.add(leaf), 2),
+            );
+            return;
+        }
         if job.per == 2 {
             // A share of two leaves: both in one stream (`leaf_pair_run`).
             // Two references into `states`, one per leaf of this share.
@@ -2032,6 +2425,15 @@ fn pipe_worker(shared: &PipeShared, share: usize, shares: usize) {
             let pieces = [&bytes[..len]];
             if let [one, two] = &mut tasks[share * per..(share + 1) * per] {
                 let leaf = share * 2;
+                if pair_xar() {
+                    let mut states = [one.state, two.state];
+                    let mut withheld = [[0; BLOCK_BYTES]; 2];
+                    let pendings = [one.pending, two.pending];
+                    xar::pair_run(&mut states, &pendings, fed, &pieces, leaf, &mut withheld);
+                    [one.state, two.state] = states;
+                    [one.withheld, two.withheld] = withheld;
+                    return;
+                }
                 [one.withheld, two.withheld] = leaf_pair_run(
                     &mut one.state,
                     &mut two.state,
@@ -2336,6 +2738,21 @@ fn relay_worker(shared: &RelayShared, share: usize, shares: usize) {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let bytes: &[u8] = &stage;
             let pieces = [&bytes[..len]];
+            if let [one, two] = &mut tasks[mine.clone()] {
+                if pair_xar() {
+                    let leaf = share * 2;
+                    let mut states = [one.state, two.state];
+                    let mut withheld = [[0; BLOCK_BYTES]; 2];
+                    let pendings = [one.pending, two.pending];
+                    xar::pair_run(&mut states, &pendings, fed, &pieces, leaf, &mut withheld);
+                    [one.state, two.state] = states;
+                    [one.withheld, two.withheld] = withheld;
+                    // The next feed starts from the blocks this one withheld.
+                    one.pending = Some(one.withheld);
+                    two.pending = Some(two.withheld);
+                    return;
+                }
+            }
             for leaf in mine.clone() {
                 let task = &mut tasks[leaf];
                 task.withheld = leaf_run(&mut task.state, task.pending, fed, &pieces, leaf);
@@ -2957,6 +3374,181 @@ mod tests {
                     assert_eq!(two, one, "leaf {leaf}, {shape:?}: states");
                 }
             }
+        }
+    }
+
+    /// Counters a differential must cross: zero, the 32-bit carry, the top.
+    const EDGE_COUNTERS: [u64; 9] = [
+        0,
+        64,
+        u32::MAX as u64 - 63,
+        u32::MAX as u64,
+        1 << 32,
+        0x1234_5678_9abc_def0,
+        u64::MAX - 127,
+        u64::MAX - 63,
+        u64::MAX,
+    ];
+
+    /// One XAR compression of a pair is two [`compress_scalar`]s, over
+    /// random states and blocks at every edge counter. One thread.
+    #[test]
+    fn an_xar_compression_is_two_scalar_ones() {
+        if !xar::available() {
+            eprintln!("no FEAT_SHA3 here: the XAR kernel is not reached");
+            return;
+        }
+        for seed in 0..64u64 {
+            let words = noise(seed * 3 + 1, 64);
+            let start: [[u32; 8]; 2] = std::array::from_fn(|leaf| {
+                std::array::from_fn(|i| {
+                    let at = (leaf * 8 + i) * 4;
+                    u32::from_le_bytes(words[at..at + 4].try_into().unwrap())
+                })
+            });
+            let a: [u8; BLOCK_BYTES] = noise(seed * 3 + 2, BLOCK_BYTES).try_into().unwrap();
+            let b: [u8; BLOCK_BYTES] = noise(seed * 3 + 3, BLOCK_BYTES).try_into().unwrap();
+            let picked = noise(seed + 900, 8);
+            let random = u64::from_le_bytes(picked.try_into().unwrap());
+            for t in EDGE_COUNTERS.into_iter().chain([random]) {
+                let mut want = start;
+                compress_scalar(&mut want[0], &a, t);
+                compress_scalar(&mut want[1], &b, t);
+                let mut got = start;
+                let [h, g] = &mut got;
+                xar::compress_one(h, g, &a, &b, t);
+                assert_eq!(got, want, "seed {seed}, counter {t:#x}");
+            }
+        }
+    }
+
+    /// The XAR runs of two and of four leaves are that many single runs
+    /// exactly: every placement in the group, batches giving each leaf 0,
+    /// 1 and many blocks over one piece and several, with every leaf, no
+    /// leaf or some leaves carrying a withheld block in, at counters that
+    /// cross the 32-bit carry and end at the top of the counter. One
+    /// thread; under a megabyte.
+    #[test]
+    fn xar_runs_are_single_runs() {
+        if !xar::available() {
+            eprintln!("no FEAT_SHA3 here: the XAR kernel is not reached");
+            return;
+        }
+        let data = noise(11, 40 * GROUP_BYTES);
+        let shapes: [&[usize]; 5] = [&[1], &[2], &[5], &[1, 3, 4], &[37]];
+        let block =
+            |seed: u64| -> [u8; BLOCK_BYTES] { noise(seed, BLOCK_BYTES).try_into().unwrap() };
+        for width in [2usize, 4] {
+            for leaf in (0..PARALLELISM).step_by(width) {
+                for shape in shapes {
+                    let mut pieces = Vec::new();
+                    let mut at = 0;
+                    for groups in shape {
+                        pieces.push(&data[at..at + groups * GROUP_BYTES]);
+                        at += groups * GROUP_BYTES;
+                    }
+                    let blocks = (at / GROUP_BYTES) as u64;
+                    let pendings: [Vec<Option<[u8; BLOCK_BYTES]>>; 3] = [
+                        (0..width).map(|i| Some(block(20 + i as u64))).collect(),
+                        vec![None; width],
+                        (0..width)
+                            .map(|i| (i % 2 == 1).then(|| block(30 + i as u64)))
+                            .collect(),
+                    ];
+                    // The last counter a run reaches is `fed + 64 * (blocks - 1)`.
+                    let top = u64::MAX - BLOCK_BYTES as u64 * (blocks - 1);
+                    for fed in [0, (1u64 << 32) - 3 * 64, top - 64 * 5, top] {
+                        for pending in &pendings {
+                            let start: Vec<[u32; 8]> = (0..width)
+                                .map(|i| std::array::from_fn(|w| IV[w] ^ ((leaf + i) as u32) << w))
+                                .collect();
+                            let mut want_states = start.clone();
+                            let want: Vec<[u8; BLOCK_BYTES]> = (0..width)
+                                .map(|i| {
+                                    leaf_run(
+                                        &mut want_states[i],
+                                        pending[i],
+                                        fed,
+                                        &pieces,
+                                        leaf + i,
+                                    )
+                                })
+                                .collect();
+                            let mut states = start.clone();
+                            let mut got = vec![[0u8; BLOCK_BYTES]; width];
+                            let run = if width == 2 {
+                                xar::pair_run
+                            } else {
+                                xar::quad_run
+                            };
+                            run(&mut states, pending, fed, &pieces, leaf, &mut got);
+                            let what = format!("{width} from leaf {leaf}, {shape:?}, fed {fed:#x}");
+                            assert_eq!(got, want, "{what}: withheld");
+                            assert_eq!(states, want_states, "{what}: states");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The XAR runs read nothing past their input: the batch ends on the
+    /// first byte of a page that faults on any access, and the last leaves
+    /// of the group (whose withheld blocks end exactly there) run through
+    /// both kernels. One thread; three pages mapped.
+    #[test]
+    fn xar_runs_read_nothing_past_the_input() {
+        if !xar::available() {
+            eprintln!("no FEAT_SHA3 here: the XAR kernel is not reached");
+            return;
+        }
+        // SAFETY: plain anonymous mapping, unmapped below; the guard page
+        // is never touched unless the kernel reads past its slice, which
+        // is what this test is for.
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let len = 3 * page;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            let base = base.cast::<u8>();
+            assert_eq!(
+                libc::mprotect(base.add(2 * page).cast(), page, libc::PROT_NONE),
+                0
+            );
+            let fill = noise(5, 2 * page);
+            std::ptr::copy_nonoverlapping(fill.as_ptr(), base, 2 * page);
+            for groups in [1usize, 2, 9] {
+                let bytes = groups * GROUP_BYTES;
+                let input = std::slice::from_raw_parts(base.add(2 * page - bytes), bytes);
+                let pieces = [input];
+                for (width, leaf) in [(2usize, 6usize), (4, 4)] {
+                    let mut want_states = vec![IV; width];
+                    let want: Vec<[u8; BLOCK_BYTES]> = (0..width)
+                        .map(|i| leaf_run(&mut want_states[i], None, 0, &pieces, leaf + i))
+                        .collect();
+                    let mut states = vec![IV; width];
+                    let mut got = vec![[0u8; BLOCK_BYTES]; width];
+                    let pending = vec![None; width];
+                    if width == 2 {
+                        xar::pair_run(&mut states, &pending, 0, &pieces, leaf, &mut got);
+                    } else {
+                        xar::quad_run(&mut states, &pending, 0, &pieces, leaf, &mut got);
+                    }
+                    assert_eq!(
+                        (got, states),
+                        (want, want_states),
+                        "{groups} groups, {width}"
+                    );
+                }
+            }
+            assert_eq!(libc::munmap(base.cast(), len), 0);
         }
     }
 

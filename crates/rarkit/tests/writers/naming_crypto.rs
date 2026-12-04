@@ -218,10 +218,12 @@ fn a_password_longer_than_127_characters_agrees_with_the_reference() {
 }
 
 /// Spec B 3.2: a character outside the basic plane enters the RAR 3 seed
-/// as the low 16 bits of its code point, which is what the reference
-/// programs for Linux and macOS derive from; this writer writes that, and
-/// reads it back. What a Windows build writes is not established, so the
-/// specification's stated rule stands for every host.
+/// as the low 16 bits of its code point, the reading of the reference
+/// programs for Linux and macOS; this writer writes that on every system,
+/// and reads it back. The reference's Windows build reads the surrogate
+/// pair instead, and 3.2 states the consequence: it does not open such an
+/// archive with that password, and refuses it with exit 3. So on Windows
+/// the reference's refusal is what is pinned.
 ///
 /// One thread; the archives are a few hundred bytes.
 #[test]
@@ -258,11 +260,19 @@ fn a_rar4_password_outside_the_basic_plane_opens_in_the_reference() {
                 .arg(&path)
                 .output()
                 .expect("unrar t");
-            assert!(
-                out.status.success(),
-                "{label}: unrar t exited {:?}",
-                out.status.code()
-            );
+            if cfg!(windows) {
+                assert_eq!(
+                    out.status.code(),
+                    Some(3),
+                    "{label}: the Windows reference reads the surrogate pair and must refuse (spec B 3.2)"
+                );
+            } else {
+                assert!(
+                    out.status.success(),
+                    "{label}: unrar t exited {:?}",
+                    out.status.code()
+                );
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

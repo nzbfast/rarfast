@@ -305,7 +305,9 @@ impl Engine {
                     return;
                 }
                 if let Some(tree) = &self.tree {
-                    if span.len() * FORGET_SPAN_PER_HEAD <= tree.newest.len() && tree.forget(span) {
+                    if span.len().saturating_mul(FORGET_SPAN_PER_HEAD) <= tree.newest.len()
+                        && tree.forget(span)
+                    {
                         self.tree_clean = true;
                     }
                 }
@@ -315,7 +317,7 @@ impl Engine {
                     return;
                 }
                 if let Some(chains) = &mut self.chains {
-                    if span.len() * FORGET_SPAN_PER_HEAD <= chains.heads.len() {
+                    if span.len().saturating_mul(FORGET_SPAN_PER_HEAD) <= chains.heads.len() {
                         chains.forget(span);
                         self.chains_clean = true;
                     }

@@ -1028,7 +1028,9 @@ fn headers_decipher_one_chain_on_the_schedule_the_cache_holds() {
         let mut src = iv.to_vec();
         src.extend_from_slice(&ct);
         let mut from: &dyn crate::source::RangeSource = &src;
-        let span = r.rar5_from(&mut from, 0, &keys).unwrap();
+        let span = r
+            .rar5_from(&mut from, 0, &keys, super::RAR5_MAX_HEADER)
+            .unwrap();
         assert_eq!(r.plain(), &plain[..], "rar5, size {size}");
         assert_eq!(span.end, 16 + ct.len() as u64);
         // The member cipher on the cache's schedule.
@@ -1052,11 +1054,82 @@ fn headers_decipher_one_chain_on_the_schedule_the_cache_holds() {
         let mut src4 = vec![7u8; 8];
         src4.extend_from_slice(&ct4);
         let mut from4: &dyn crate::source::RangeSource = &src4;
-        let span = r.rar4_from(&mut from4, 0, &pw, &mut cache).unwrap();
+        let span = r
+            .rar4_from(&mut from4, 0, &pw, &mut cache, u64::MAX)
+            .unwrap();
         assert_eq!(r.plain(), &plain4[..], "rar4, size {size4}");
         assert_eq!(span.end, 8 + ct4.len() as u64);
     }
     assert_eq!(cache.derivations(), 2, "a header derived again");
+}
+
+/// A RAR 4 encrypted header past the caller's `max_header` is not read
+/// into a buffer of its size (19 Nov sweep, CRYPTO-1: up to 64 KiB was
+/// held before the reader judged the limit). Its CRC16 is still judged,
+/// as the bytes pass, so a sound header is refused by the limit and one
+/// that fails, which is how a wrong password shows (spec K 3.6.4), is
+/// `HeaderChecksum` as it always was.
+#[test]
+fn header_reader_rar4_past_max_header_holds_nothing_and_judges_the_checksum() {
+    let pw = Password::from("Secret");
+    let salt = [3u8; 8];
+    let key = Rar4Key::derive(b"Secret", Some(salt)).unwrap();
+    let size = 1000usize;
+    let header = |damage: bool| {
+        let mut plain = vec![0u8, 0, 0x74, 0x00, 0x80];
+        plain.extend_from_slice(&(size as u16).to_le_bytes());
+        plain.extend((7..size).map(|i| (i * 7) as u8));
+        let crc = crc32fast::hash(&plain[2..]) as u16;
+        plain[..2].copy_from_slice(&crc.to_le_bytes());
+        if damage {
+            plain[size - 3] ^= 0x40;
+        }
+        let mut padded = plain.clone();
+        padded.resize(size.next_multiple_of(16), 0);
+        rar4_encrypt_header(&key, &mut padded).unwrap();
+        let mut src = salt.to_vec();
+        src.extend_from_slice(&padded);
+        (plain, src)
+    };
+    let mut cache = KeyCache::new(None);
+
+    let (plain, sound) = header(false);
+    let mut r = HeaderReader::new();
+    let mut from: &dyn crate::source::RangeSource = &sound;
+    let err = r.rar4_from(&mut from, 0, &pw, &mut cache, 128).unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            ErrorKind::LimitExceeded {
+                resource: crate::error::Resource::HeaderSize,
+                needed: 1000,
+                limit: 128,
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(r.held(), 0, "a header past the limit was held");
+
+    let (_, damaged) = header(true);
+    let mut from: &dyn crate::source::RangeSource = &damaged;
+    let err = r.rar4_from(&mut from, 0, &pw, &mut cache, 128).unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::HeaderChecksum), "{err:?}");
+    assert_eq!(r.held(), 0);
+
+    // Cut inside the header: the same verdict as the whole read's.
+    let cut = sound[..sound.len() - 20].to_vec();
+    let mut from: &dyn crate::source::RangeSource = &cut;
+    let err = r.rar4_from(&mut from, 0, &pw, &mut cache, 128).unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::Truncated), "{err:?}");
+    assert_eq!(r.held(), 0);
+
+    // At the limit the header is read as ever.
+    let mut from: &dyn crate::source::RangeSource = &sound;
+    let span = r
+        .rar4_from(&mut from, 0, &pw, &mut cache, size as u64)
+        .unwrap();
+    assert_eq!(span.size as usize, size);
+    assert_eq!(r.plain(), &plain[..]);
 }
 
 #[test]

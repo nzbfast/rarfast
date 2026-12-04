@@ -139,6 +139,8 @@ pub(crate) struct Parsed {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Options {
     // --- messaging -------------------------------------------------
+    /// `-iver`: print the version and nothing else ([`super::dispatch`]).
+    pub(crate) print_version: bool,
     /// `-inul`: no messages at all.
     pub(crate) silent: bool,
     /// `-ierr`: every message to stderr.
@@ -346,6 +348,40 @@ fn is_lenient(rest: &str) -> bool {
         .is_some_and(|c| LENIENT_FIRST_LETTERS.contains(&c.to_ascii_lowercase()))
 }
 
+/// Which password switch [`password_switch`] reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasswordSwitch {
+    /// `-p`.
+    Plain,
+    /// `-hp`.
+    Header,
+}
+
+/// `-p[<pwd>|-]` and `-hp[<pwd>|-]` on a read, `value` the text after the
+/// switch's letters.
+///
+/// A password (`-psecret`) or `-p-` is the last word on the password and
+/// the later one wins. A BARE switch is decided as the reference decides
+/// when to ask (SPEC-CLI 15.1 W3a, W5), not by the line's final state: a
+/// bare `-p` asks wherever it stands, and a bare `-hp` asks only when no
+/// password and no `-p-` came before it. Measured on reads against unrar
+/// 7.23 on 19 Nov 2026, standard input at its end: `x -p -psecret`, `x
+/// -hp -psecret` and `x -hp -hpsecret` ask and exit 12, `x -psecret -hp`
+/// extracts, and `x -p- -hp` is a wrong password, not a question. The
+/// read side honours no question, so a line that would ask keeps
+/// `prompt_password` set and is refused by name ([`super::dispatch`]).
+/// Until then a later password cleared the flag and `x -p -psecret` ran.
+fn password_switch(value: &str, switch: PasswordSwitch, opts: &mut Options) {
+    if value.is_empty() {
+        if switch == PasswordSwitch::Plain || (opts.password.is_none() && !opts.no_password) {
+            opts.prompt_password = true;
+        }
+        return;
+    }
+    opts.no_password = value == "-";
+    opts.password = (value != "-").then(|| value.to_owned());
+}
+
 fn unknown_option(rest: &str) -> Refusal {
     Refusal {
         // The reference prints the switch text with the leading dash
@@ -540,7 +576,7 @@ fn time_field(suffix: u8) -> Option<TimeField> {
 
 /// A mask no member's name matches: what a positional list that holds no
 /// name selects. A name never holds a NUL.
-const NO_NAME: &str = "\0";
+pub(crate) const NO_NAME: &str = "\0";
 
 /// Reads a list file (`@<list>`, `-n@<list>`, `-x@<list>`), or standard
 /// input for the bare `@` form, into its masks.
@@ -552,7 +588,10 @@ const NO_NAME: &str = "\0";
 /// list that was not there, or was not UTF-8, extracted the whole archive.
 /// Reference unrar 7.23 (measured that day, macOS arm64, all three forms):
 /// `Cannot open <list>` and the reason, `Program aborted`, exit 6.
-fn read_mask_list(source: &str, unreadable: &mut Option<(String, String)>) -> Vec<String> {
+pub(crate) fn read_mask_list(
+    source: &str,
+    unreadable: &mut Option<(String, String)>,
+) -> Vec<String> {
     let read = if source.is_empty() {
         let mut bytes = Vec::new();
         use std::io::Read;
@@ -681,11 +720,28 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
     // refused there.
     let first = rest.chars().next().map_or(0, char::len_utf8);
     let (head, tail) = rest.split_at(first);
-    match head {
-        "a" => match tail {
+    // Every switch's LETTERS are read in either case, its value as typed.
+    // Measured against unrar 7.23 on 19 Nov 2026, each switch below in
+    // lower, upper and mixed case on `x` (`-O-`, `-oR`, `-OL-`, `-oLa`,
+    // `-OPsub`, `-X*.txt`, `-N*.TXT`, `-Psecret`, `-HPsecret`, `-vEr1`,
+    // `-Y`, `-AD`, `-CL`, `-EP4sub`, `-IDQ`, `-iErr`, `-KB`, `-MT4`,
+    // `-R`, `-TS-` and the rest of the help screen): every spelling did
+    // what its lower case does, byte for byte in the files written and the
+    // lines printed, while `-OPsub` wrote into `sub` and `-hpSECRET` was a
+    // wrong password, so a value keeps its case. Until then a letter in
+    // upper case missed its arm and a lenient first letter swallowed it:
+    // `x -O-` replaced files it was told to keep, `x -OL-` wrote links and
+    // `x -X<mask>` excluded nothing (sweep of 19 Nov 2026, CLI-1).
+    // `key` is the tail in lower case, matched for the letters; ASCII
+    // lower-casing moves no byte, so a value is cut from `tail` at the
+    // same offset.
+    let head = head.to_ascii_lowercase();
+    let key = tail.to_ascii_lowercase();
+    match head.as_str() {
+        "a" => match key.as_str() {
             "c" => Ok(()), // Windows: `-ac`, reset the Archive flag.
             "d" | "d1" | "d2" => {
-                opts.append_archive_dir = Some(match tail {
+                opts.append_archive_dir = Some(match key.as_str() {
                     "d1" => 1,
                     "d2" => 2,
                     _ => 0,
@@ -696,17 +752,24 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
                 opts.ignore_attributes = true;
                 Ok(())
             }
-            _ if tail.starts_with('g') => {
-                opts.generate_name = Some(tail[1..].to_owned());
+            // `-ag[format]`: a bare `-ag` stamps the name in the form a
+            // create's bare `-ag` uses, and that name is the one opened
+            // (SPEC-CLI 15.3 G1). Until 9 Nov 2026 the bare switch stamped
+            // nothing here and the unstamped name was read.
+            _ if key.starts_with('g') => {
+                opts.generate_name = Some(match &tail[1..] {
+                    "" => crate::dialect::rar::args::DEFAULT_NAME_FORM.to_owned(),
+                    form => form.to_owned(),
+                });
                 Ok(())
             }
-            _ if tail.starts_with('p') => {
+            _ if key.starts_with('p') => {
                 opts.archive_path = Some(tail[1..].to_owned());
                 Ok(())
             }
             _ => Err(unknown_option(rest)),
         },
-        "c" => match tail {
+        "c" => match key.as_str() {
             "-" => {
                 opts.hide_comments = true;
                 Ok(())
@@ -724,11 +787,11 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
             }
             _ => Err(unknown_option(rest)),
         },
-        "d" => match tail {
+        "d" => match key.as_str() {
             "h" => Ok(()), // `-dh`; ours are opened read-only anyway.
             _ => Err(unknown_option(rest)),
         },
-        "e" => match tail {
+        "e" => match key.as_str() {
             "p" => {
                 opts.exclude_paths = true;
                 Ok(())
@@ -744,7 +807,7 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
                 opts.expand_paths = true;
                 Ok(())
             }
-            _ if tail.starts_with("p4") => {
+            _ if key.starts_with("p4") => {
                 opts.strip_prefix = Some(tail[2..].to_owned());
                 Ok(())
             }
@@ -756,7 +819,7 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
             }
             Ok(())
         }
-        "i" => match tail {
+        "i" => match key.as_str() {
             // `-ierr` and `-idq` share one destination, not two independent
             // flags: measured against `rar`/`unrar` 7.23 on 20 Sep 2026,
             // `unrar p -idq -ierr good.rar` puts the whole progress on
@@ -776,14 +839,24 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
                 opts.silent = false;
                 Ok(())
             }
+            // `-iver` prints the version and does nothing else, on every
+            // command and before the archive is opened; `-ivers` and
+            // `-iverx` are swallowed (reference unrar 7.23, measured 19
+            // Nov 2026: `l -iver`, `x -iver`, `l -IVER` and `l -iver
+            // nosuch.rar` print `7.23`, exit 0). Until then a lenient
+            // `-i` arm swallowed it and the command ran.
+            "ver" => {
+                opts.print_version = true;
+                Ok(())
+            }
             "nul" => {
                 opts.silent = true;
                 opts.all_to_stderr = false;
                 opts.quiet = false;
                 Ok(())
             }
-            _ if tail.starts_with('d') => {
-                for flag in tail[1..].bytes() {
+            _ if key.starts_with('d') => {
+                for flag in key[1..].bytes() {
                     match flag {
                         // `-idc` is the COPYRIGHT string, not the
                         // comment: measured 17 Sep 2026, `rar l -idc`
@@ -812,26 +885,47 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
             // Windows: `-ioff[n]` powers the machine down afterwards. It
             // parses here and is declined at the act, which is also why
             // the harness declines to sweep it.
-            _ if tail.starts_with("off") => Ok(()),
+            _ if key.starts_with("off") => Ok(()),
             _ => Ok(()),
         },
         "k" => {
-            if tail == "b" {
+            if key == "b" {
                 opts.keep_broken = true;
             }
             Ok(())
         }
-        "m" => match tail {
-            "lp" => Ok(()),                       // Windows: large-page memory.
-            _ if tail.starts_with('e') => Ok(()), // `-me[par]`: encryption parameters.
+        "m" => match key.as_str() {
+            "lp" => Ok(()),                      // Windows: large-page memory.
+            _ if key.starts_with('e') => Ok(()), // `-me[par]`: encryption parameters.
             // `-mt<n>` is not on `unrar`'s help screen, and it is accepted
             // all the same: measured against unrar 7.23 on an Apple Silicon Mac on
             // 19 Sep 2026, `-mt1` through `-mt64` exit 0 and `-mt`,
             // `-mt0`, `-mt00`, `-mt65`, `-mt+4` and `-mt4294967296` exit 7,
             // which is `rar`'s rule to the letter.
-            _ if tail.starts_with('t') => match reference_threads(&tail[1..]) {
+            _ if key.starts_with('t') => match reference_threads(&tail[1..]) {
                 Some(threads) => {
                     opts.threads = Some(threads);
+                    Ok(())
+                }
+                None => Err(unknown_option(rest)),
+            },
+            // rarfast's own memory ceiling on a read, under its own name
+            // only: a binary called `unrar` takes the whole `-mm` family as
+            // the reference does, and swallows it before this
+            // ([`m_family_as_reference`]). Read as the `rar` dialect reads
+            // it on a create ([`crate::dialect::rar::args::memory_cap`]),
+            // and `-mm+` / `-mm-` name no ceiling. Until 11 Nov 2026 every
+            // `-mm` here was refused, so `rarfast x -mm256m ...` was read
+            // by the creator's parser instead, which honours none of `-ol-`,
+            // an empty list file, `-ep1`, a bare destination directory or a
+            // UTF-16 list file on a read.
+            "m+" | "m-" => {
+                opts.memory_cap = None;
+                Ok(())
+            }
+            _ if key.starts_with('m') => match crate::dialect::rar::args::memory_cap(&tail[1..]) {
+                Some(bytes) => {
+                    opts.memory_cap = Some(bytes);
                     Ok(())
                 }
                 None => Err(unknown_option(rest)),
@@ -847,7 +941,7 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
             }
             Ok(())
         }
-        "o" => match tail {
+        "o" => match key.as_str() {
             "" => {
                 opts.overwrite = Overwrite::Ask;
                 Ok(())
@@ -877,45 +971,55 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
                 opts.overwrite = Overwrite::Rename;
                 Ok(())
             }
-            "w" => Ok(()),                        // Who owns each file.
-            _ if tail.starts_with('m') => Ok(()), // Mark of the Web.
-            _ if tail.starts_with('p') => {
+            "w" => Ok(()),                       // Who owns each file.
+            _ if key.starts_with('m') => Ok(()), // Mark of the Web.
+            _ if key.starts_with('p') => {
                 opts.output_path = Some(tail[1..].to_owned());
                 Ok(())
             }
             _ => Ok(()),
         },
         "p" => {
-            opts.no_password = tail == "-";
-            if tail == "-" {
-                opts.password = None;
-                opts.prompt_password = false;
-            } else if tail.is_empty() {
-                opts.prompt_password = true;
-            } else {
-                opts.password = Some(tail.to_owned());
-                opts.prompt_password = false;
-            }
+            password_switch(tail, PasswordSwitch::Plain, opts);
+            Ok(())
+        }
+        // `-hp<pwd>`: on a read the password, as `-p<pwd>` gives it
+        // (reference unrar 7.23, measured 19 Nov 2026: `x -hpsecret`
+        // opens an archive written with `-hp` and one written with `-p`
+        // alike, the later of `-hp<pwd>` and `-p<pwd>` wins, and `-hp-`
+        // does what `-p-` does). Until then the arm was missing: a binary
+        // called `unrar` refused the line, exit 7, and rarfast's own name
+        // handed it to the creator's parser, which honours none of `-ol-`,
+        // `-ver`, an empty list file or `-ep1` on a read (CLI-3). `-h`
+        // with any other letter after it is refused, as the reference
+        // refuses `-h` and `-hx`.
+        "h" if key.starts_with('p') => {
+            password_switch(&tail[1..], PasswordSwitch::Header, opts);
             Ok(())
         }
         "r" => {
-            match tail {
+            match key.as_str() {
                 "" => opts.recurse = true,
                 // Windows: `-ri<P>[:<S>]`, priority and sleep.
-                _ if tail.starts_with('i') => {}
+                _ if key.starts_with('i') => {}
                 _ => {}
             }
             Ok(())
         }
-        "s" | "S" => match tail {
-            _ if tail.starts_with('c') => Ok(()), // Character set.
-            _ if tail.starts_with('i') => {
+        "s" => match key.as_str() {
+            // `-sc<chr>[obj]`, a character set; a bare `-sc` names none
+            // and the reference refuses it (unrar 7.23, measured 19 Nov
+            // 2026: `-sc` and `-SC` exit 7, `-scu` exit 0). Until then it
+            // was taken.
+            "c" => Err(unknown_option(rest)),
+            _ if key.starts_with('c') => Ok(()),
+            _ if key.starts_with('i') => {
                 opts.from_stdin = true;
                 Ok(())
             }
             // `-sl<size>` and `-sm<size>`, in either case. A text that is
             // no size leaves an earlier one standing ([`size_limit`]).
-            _ if tail.starts_with(['l', 'L']) => {
+            _ if key.starts_with('l') => {
                 if let Some(limit) = size_limit(&tail[1..]) {
                     // Nothing is smaller than a size that wrapped below
                     // zero.
@@ -923,7 +1027,7 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
                 }
                 Ok(())
             }
-            _ if tail.starts_with(['m', 'M']) => {
+            _ if key.starts_with('m') => {
                 if let Some(limit) = size_limit(&tail[1..]) {
                     // Everything is larger than one that did.
                     opts.size_more = u64::try_from(limit).ok();
@@ -932,7 +1036,7 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
             }
             _ => Ok(()),
         },
-        "t" | "T" => {
+        "t" => {
             let Some(kind) = tail.as_bytes().first().copied() else {
                 return Ok(());
             };
@@ -1008,7 +1112,7 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
             Ok(())
         }
         "v" => {
-            match tail {
+            match key.as_str() {
                 "" => opts.all_volumes = true,
                 "p" => {}
                 // Plain `-ver` selects the older versions of files, and
@@ -1017,7 +1121,7 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
                 // sweep 2 item 34): `-ver01` and `-ver1x` are 1; `-ver0`
                 // and `-verx` are plain `-ver`; `-ver-1` changes nothing.
                 // Until then every numbered form was read and dropped.
-                _ if tail.starts_with("er") => {
+                _ if key.starts_with("er") => {
                     let number = &tail[2..];
                     let digits = number.bytes().take_while(u8::is_ascii_digit).count();
                     match number[..digits].parse::<u32>() {
@@ -1202,7 +1306,23 @@ fn place(text: String, positional: &mut Vec<String>, destination: &mut Option<Op
 
 /// Parses a whole command line, `argv[0]` already removed.
 pub(crate) fn parse(argv: &[OsString]) -> Result<Parsed, Refusal> {
-    parse_with(argv, false)
+    parse_with(argv, false, false)
+}
+
+/// [`parse`] for a READ command line that the `rar` dialect's parser has
+/// accepted whole and this one refused: every switch this parser reads is
+/// read as it reads it, and each switch it refuses (the creator's own,
+/// `-m3`, `-ht`, `-tk`, which change nothing on a read) is passed over.
+///
+/// So a read means the same with or without a creator's switch beside
+/// it. Until 19 Nov 2026 one such switch handed the whole line to the
+/// creator's parser, which honours none of `-ol-`, `-ver`, an empty list
+/// file, a bare destination directory or `-ep1` on a read: `rarfast x
+/// -m3 -ol- arc.rar` wrote the links (CLI-3).
+///
+/// It refuses nothing: the `Result` is [`parse`]'s.
+pub(crate) fn parse_beside_creator(argv: &[OsString]) -> Result<Parsed, Refusal> {
+    parse_with(argv, false, true)
 }
 
 /// [`parse`] for a binary called `unrar`: the same reading, and the `-m`
@@ -1212,7 +1332,7 @@ pub(crate) fn parse(argv: &[OsString]) -> Result<Parsed, Refusal> {
 /// spelling it refuses is handed to the `rar` dialect's parser, which owns
 /// that family there (`rar::run_shared_command`).
 pub(crate) fn parse_as_unrar(argv: &[OsString]) -> Result<Parsed, Refusal> {
-    parse_with(argv, true)
+    parse_with(argv, true, false)
 }
 
 /// The `-m` family as the reference `unrar` 7.23 reads it on a READ
@@ -1294,7 +1414,7 @@ fn dictionary_spelling(text: &str) -> bool {
     bytes > 4 << 30 || (bytes - power) < power / 32
 }
 
-fn parse_with(argv: &[OsString], as_unrar: bool) -> Result<Parsed, Refusal> {
+fn parse_with(argv: &[OsString], as_unrar: bool, pass_refused: bool) -> Result<Parsed, Refusal> {
     let mut opts = Options::new();
     let mut positional: Vec<String> = Vec::new();
     // The first `--` ends the switches wherever it stands - before the
@@ -1321,8 +1441,17 @@ fn parse_with(argv: &[OsString], as_unrar: bool) -> Result<Parsed, Refusal> {
             } else {
                 None
             };
-            family.unwrap_or_else(|| switch(rest, &mut opts))?;
-            if rest.strip_prefix("op").is_some_and(|path| !path.is_empty()) {
+            match family.unwrap_or_else(|| switch(rest, &mut opts)) {
+                Ok(()) => {}
+                Err(_) if pass_refused => continue,
+                Err(refusal) => return Err(refusal),
+            }
+            // `-op<path>` in either case, as [`switch`] reads it.
+            if rest.len() > 2
+                && rest
+                    .get(..2)
+                    .is_some_and(|op| op.eq_ignore_ascii_case("op"))
+            {
                 destination = Some(None);
             }
         } else {
@@ -1661,14 +1790,34 @@ mod tests {
 
     /// Under rarfast's OWN name the plain parse stands: it refuses the
     /// family, so the line is handed to the `rar` dialect's parser, which
-    /// owns `-m` there (`rar::run_shared_command`).
+    /// owns `-m` there (`rar::run_shared_command`). All but `-mt<n>` and
+    /// rarfast's own `-mm<size>`, `-mm+` and `-mm-`, which it reads itself
+    /// since 11 Nov 2026: a read line carrying a memory ceiling stays the
+    /// decoder's, and every other switch on it keeps the decoder's reading.
     #[test]
     fn the_plain_parse_still_refuses_the_m_family() {
-        for spell in ["m5", "mm128m", "mm", "md64m", "ms", "mc", "MT4"] {
+        for spell in ["m5", "mm", "mm0", "mmx", "md64m", "ms", "mc"] {
             let err = parse_str(&["t", &format!("-{spell}"), "arc.rar"]).expect_err("refused");
             assert_eq!(err.exit, Exit::BadCommandLine, "-{spell}");
         }
-        assert!(parse_str(&["t", "-mt4", "arc.rar"]).is_ok());
+        // `-mt<n>` in either case, as every switch's letters are read
+        // (19 Nov 2026; until then `-MT4` was refused here).
+        for spell in ["-mt4", "-MT4", "-mT4"] {
+            let opts = parse_str(&["t", spell, "arc.rar"]).expect("accepted").opts;
+            assert_eq!(opts.threads, Some(4), "{spell}");
+        }
+        let cap = |spell: &str| {
+            parse_str(&["t", spell, "arc.rar"])
+                .expect("accepted")
+                .opts
+                .memory_cap
+        };
+        assert_eq!(cap("-mm128m"), Some(128 << 20));
+        assert_eq!(cap("-mm1g"), Some(1 << 30));
+        assert_eq!(cap("-mm512k"), Some(512 << 10));
+        assert_eq!(cap("-mm64"), Some(64 << 20));
+        assert_eq!(cap("-mm+"), None);
+        assert_eq!(cap("-mm-"), None);
     }
 
     /// The sizes `-sl` and `-sm` take, the rows no small file can show:
@@ -2590,6 +2739,218 @@ mod tests {
         let parsed = parse_str(&["x", "-y", "arc.rar", "out/"]).expect("accepted");
         assert_eq!(parsed.archive.as_deref(), Some("arc.rar"));
         assert!(parsed.masks.is_empty());
+        assert_eq!(parsed.extract_path.as_deref(), Some("out/"));
+    }
+
+    /// Every switch's letters in upper and mixed case, against its lower
+    /// case: the same options, the value kept as typed (CLI-1, measured
+    /// against unrar 7.23 on 19 Nov 2026). Each pair is the switch's
+    /// letters and the value typed after them.
+    #[test]
+    fn a_switch_s_letters_are_read_in_either_case() {
+        let spellings: [(&str, &str); 52] = [
+            ("o", "-"),
+            ("o", "+"),
+            ("o", ""),
+            ("or", ""),
+            ("ol", ""),
+            ("ol", "-"),
+            ("ola", ""),
+            ("oc", ""),
+            ("ow", ""),
+            ("op", "Sub/Dir"),
+            ("x", "Keep.txt"),
+            ("x@", "nosuch.lst"),
+            ("n", "Keep.txt"),
+            ("p", "SeCret"),
+            ("p", "-"),
+            ("hp", "SeCret"),
+            ("hp", "-"),
+            ("ver", "1"),
+            ("ver", ""),
+            ("v", ""),
+            ("vp", ""),
+            ("y", ""),
+            ("ad", ""),
+            ("ad", "1"),
+            ("ai", ""),
+            ("ac", ""),
+            ("ap", "In/Side"),
+            ("ag", "YYYY-MM"),
+            ("c", "-"),
+            ("cfg", "-"),
+            ("cl", ""),
+            ("cu", ""),
+            ("dh", ""),
+            ("ep", ""),
+            ("ep", "1"),
+            ("ep", "3"),
+            ("ep4", "Sub"),
+            ("f", ""),
+            ("u", ""),
+            ("idq", ""),
+            ("idpd", ""),
+            ("inul", ""),
+            ("ierr", ""),
+            ("iver", ""),
+            ("kb", ""),
+            ("mt", "4"),
+            ("mm", "256M"),
+            ("r", ""),
+            ("sl", "10K"),
+            ("sm", "10k"),
+            ("ta", "20200101"),
+            ("ts", "-"),
+        ];
+        for (letters, value) in spellings {
+            let lower = format!("-{letters}{value}");
+            let want = format!("{:?}", parse_str(&["x", &lower, "arc.rar"]).map(|p| p.opts));
+            let upper = format!("-{}{value}", letters.to_ascii_uppercase());
+            let mut mixed = String::from("-");
+            for (at, c) in letters.chars().enumerate() {
+                mixed.push(if at % 2 == 1 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                });
+            }
+            mixed.push_str(value);
+            for typed in [upper, mixed] {
+                let got = format!("{:?}", parse_str(&["x", &typed, "arc.rar"]).map(|p| p.opts));
+                assert_eq!(got, want, "{typed} against {lower}");
+            }
+        }
+        // The value keeps its case: a path, a mask and a password.
+        let opts = parse_str(&["x", "-OPSub", "-XKeep.txt", "-PSeCret", "arc.rar"])
+            .expect("accepted")
+            .opts;
+        assert_eq!(opts.output_path.as_deref(), Some("Sub"));
+        assert_eq!(opts.exclude, ["Keep.txt"]);
+        assert_eq!(opts.password.as_deref(), Some("SeCret"));
+        // And `-OP<path>` is where the files go, after a destination
+        // argument as `-op<path>` is.
+        let parsed = parse_str(&["x", "arc.rar", "out/", "-OPsub"]).expect("accepted");
+        assert_eq!(parsed.extract_path, None);
+        assert_eq!(parsed.opts.output_path.as_deref(), Some("sub"));
+        // The switches the swallowing hid, by what they set.
+        let opts = parse_str(&["x", "-O-", "-OL-", "-VER1", "-Y", "arc.rar"])
+            .expect("accepted")
+            .opts;
+        assert_eq!(opts.overwrite, Overwrite::Never);
+        assert_eq!(opts.links, Links::Skip);
+        assert_eq!(opts.only_version, Some(1));
+        assert!(opts.assume_yes);
+        assert_eq!(
+            parse_str(&["x", "-oR", "arc.rar"])
+                .expect("accepted")
+                .opts
+                .overwrite,
+            Overwrite::Rename
+        );
+    }
+
+    /// A bare `-sc` names no character set and is refused, in either case.
+    #[test]
+    fn a_bare_sc_is_refused() {
+        for spell in ["-sc", "-SC"] {
+            assert!(parse_str(&["l", spell, "arc.rar"]).is_err(), "{spell}");
+        }
+        assert!(parse_str(&["l", "-scu", "arc.rar"]).is_ok());
+    }
+
+    /// `-hp<pwd>` on a read is the password; `-h` with anything else is
+    /// refused, as the reference refuses `-h` and `-hx` (CLI-3).
+    #[test]
+    fn hp_gives_the_password_on_a_read() {
+        let opts = parse_str(&["x", "-hpsecret", "arc.rar"])
+            .expect("accepted")
+            .opts;
+        assert_eq!(opts.password.as_deref(), Some("secret"));
+        assert!(!opts.prompt_password);
+        let opts = as_unrar(&["x", "-HPsecret", "arc.rar"])
+            .expect("accepted")
+            .opts;
+        assert_eq!(opts.password.as_deref(), Some("secret"));
+        for refused in ["-h", "-hx", "-H", "-ht"] {
+            assert!(parse_str(&["x", refused, "arc.rar"]).is_err(), "{refused}");
+        }
+    }
+
+    /// A bare `-p` or `-hp` is refused exactly where the reference ASKS
+    /// (SPEC-CLI 15.1 W3a, measured on reads 19 Nov 2026), whatever the
+    /// line's final state: `(line, refused, password)`.
+    #[test]
+    fn a_bare_password_switch_is_judged_where_it_stands() {
+        let rows: [(&[&str], bool, Option<&str>); 14] = [
+            (&["-p"], true, None),
+            (&["-hp"], true, None),
+            (&["-p", "-psecret"], true, Some("secret")),
+            (&["-psecret", "-p"], true, Some("secret")),
+            (&["-p", "-hpsecret"], true, Some("secret")),
+            (&["-hp", "-psecret"], true, Some("secret")),
+            (&["-hp", "-hpsecret"], true, Some("secret")),
+            (&["-hp", "-p-"], true, None),
+            (&["-psecret", "-hp"], false, Some("secret")),
+            (&["-hpsecret", "-hp"], false, Some("secret")),
+            (&["-p-", "-hp"], false, None),
+            (&["-hp-", "-hp"], false, None),
+            (&["-hpwrong", "-psecret"], false, Some("secret")),
+            (&["-psecret", "-hp-"], false, None),
+        ];
+        for (switches, refused, password) in rows {
+            let mut line = vec!["x"];
+            line.extend_from_slice(switches);
+            line.push("arc.rar");
+            let opts = parse_str(&line).expect("accepted").opts;
+            assert_eq!(opts.prompt_password, refused, "{switches:?}");
+            assert_eq!(opts.password.as_deref(), password, "{switches:?}");
+        }
+    }
+
+    /// `-iver` is read in either case and exactly: `-ivers` is swallowed.
+    #[test]
+    fn iver_asks_for_the_version() {
+        for spell in ["-iver", "-IVER", "-iVer"] {
+            assert!(
+                parse_str(&["l", spell, "arc.rar"])
+                    .expect("accepted")
+                    .opts
+                    .print_version
+            );
+        }
+        for spell in ["-ivers", "-iverx", "-iv"] {
+            assert!(
+                !parse_str(&["l", spell, "arc.rar"])
+                    .expect("accepted")
+                    .opts
+                    .print_version
+            );
+        }
+    }
+
+    /// Beside a creator's switch this parser refuses, a read line keeps
+    /// every switch this parser reads (CLI-3: `x -m3 -ol-`).
+    #[test]
+    fn a_creator_s_switch_is_passed_over_and_the_rest_is_read() {
+        let line: Vec<OsString> = [
+            "x",
+            "-m3",
+            "-ol-",
+            "-ver1",
+            "-htb",
+            "-hpsecret",
+            "arc.rar",
+            "out/",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert!(parse(&line).is_err());
+        let parsed = parse_beside_creator(&line).expect("passes over");
+        assert_eq!(parsed.opts.links, Links::Skip);
+        assert_eq!(parsed.opts.only_version, Some(1));
+        assert_eq!(parsed.opts.password.as_deref(), Some("secret"));
+        assert_eq!(parsed.archive.as_deref(), Some("arc.rar"));
         assert_eq!(parsed.extract_path.as_deref(), Some("out/"));
     }
 

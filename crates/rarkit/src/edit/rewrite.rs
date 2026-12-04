@@ -40,6 +40,10 @@ const RAR4_MARKER_TYPE: u64 = 0x72;
 /// The RAR 2.x old sub block's type byte, as the reader reports it.
 const RAR4_OLD_SUB_TYPE: u64 = 0x77;
 
+/// The RAR 1.5 to 2.x main header flag that says it embeds the archive
+/// comment (spec F 3.3.9).
+const RAR4_MAIN_COMMENT: u16 = 0x0002;
+
 /// Data larger than this earns a cached header in the quick-open block
 /// (spec G 3.6.6, measured per member: 4,096 earns none and 4,097 does).
 const QUICK_OPEN_MIN_DATA: u64 =
@@ -63,6 +67,9 @@ pub(crate) struct Edit<'a> {
     /// The system the rewrite is made on, which the service headers it
     /// builds carry (spec G 3.3.4); `None` is the build's own.
     pub(crate) host: Option<crate::HostOs>,
+    /// Write no quick-open index and no locator claim for one, whatever
+    /// the source carried ([`super::EditOptions::drop_quick_open`]).
+    pub(crate) drop_quick_open: bool,
 }
 
 /// What a rewrite did.
@@ -196,6 +203,8 @@ pub(crate) fn rewrite(src: &Archive, edit: &Edit<'_>, mut out: impl Write) -> Re
         && src
             .services()
             .any(|svc| svc.header.name == SERVICE_QUICK_OPEN);
+    // Whether the source is in the reference layout is settled once the
+    // main header has been read (`reference_layout` below).
 
     // What goes between the archive head and the first block of the
     // body: the source's own comment block, when this edit keeps it.
@@ -209,16 +218,41 @@ pub(crate) fn rewrite(src: &Archive, edit: &Edit<'_>, mut out: impl Write) -> Re
     // it would sit after a different member and a reader would give that
     // one the removed member's stream or access list.
     let mut after_removed = false;
+    // Whether the archive comment has been met: the reader's rule (spec F
+    // 3.2.9 S3, 3.3.3 B3 and 3.3.9), in both families, is that the
+    // comment is the FIRST met, the old one embedded in a RAR 1.5 to 2.x
+    // main header or a `CMT` block before any file header. One after a
+    // member, or after the comment, is not the comment, so it is not
+    // moved to the comment's place: it is copied where it lies, as any
+    // other service block is.
+    let mut comment_met = false;
+    // RAR 1.5 to 2.x: the main header holds the archive comment itself
+    // (flag 0x0002, an embedded old comment block, spec F 3.3.4).
+    let mut main_holds_comment = false;
+    // RAR 5: the main header's locator names a quick-open offset, zero
+    // included (spec G 3.6.2: the reference layout writes one, zero when
+    // no member earns an entry and no block is written).
+    let mut locator_names_quick_open = false;
 
     for block in src.blocks() {
         match block.kind {
             // Rebuilt below, in this rewrite's own order.
-            BlockKind::Main => continue,
-            // Spec F 3.2.9 S3: in RAR 5 the comment is a `CMT` block met
-            // before any file header. One after a member is not the
-            // comment, so it is not moved to the comment's place: it is
-            // copied where it lies, as any other service block is.
-            BlockKind::Service(ServiceKind::Comment) if !(rar5_family && member > 0) => {
+            BlockKind::Main => {
+                if rar5_family {
+                    locator_names_quick_open |=
+                        rar5_locator_names_quick_open(&read_head(src, &block.range)?);
+                } else {
+                    let head = read_head(src, &block.range)?;
+                    let holds = head
+                        .get(3..5)
+                        .is_some_and(|f| u16::from_le_bytes([f[0], f[1]]) & RAR4_MAIN_COMMENT != 0);
+                    comment_met |= holds;
+                    main_holds_comment |= holds;
+                }
+                continue;
+            }
+            BlockKind::Service(ServiceKind::Comment) if member == 0 && !comment_met => {
+                comment_met = true;
                 if edit.comment.is_none() {
                     lead.push(Piece::Copy(block.range.clone()));
                     kept_comment = true;
@@ -281,7 +315,7 @@ pub(crate) fn rewrite(src: &Archive, edit: &Edit<'_>, mut out: impl Write) -> Re
         }
         report.members += 1;
 
-        let packed = src.members().nth(index).map(|m| m.packed_size).unwrap_or(0);
+        let packed = packed_sizes.get(index).copied().unwrap_or(0);
         // Saturating, because `packed` comes from a header the READER
         // parsed and a block that says it holds more data than it is long
         // must not make this slice backwards.
@@ -328,10 +362,11 @@ pub(crate) fn rewrite(src: &Archive, edit: &Edit<'_>, mut out: impl Write) -> Re
                 // this output and the reference's own. A header this
                 // crate cannot parse is copied verbatim instead, so
                 // nothing is ever lost by trying.
+                // A header that does not parse is copied; a read that
+                // fails is the edit's failure, here, before a byte is
+                // written.
                 let rewritten = if rar5_family {
-                    read_range(src, &(block.range.start..header_end))
-                        .ok()
-                        .and_then(|image| header::rar5_rewritten(&image))
+                    header::rar5_rewritten(&read_range(src, &(block.range.start..header_end))?)
                 } else {
                     None
                 };
@@ -344,7 +379,9 @@ pub(crate) fn rewrite(src: &Archive, edit: &Edit<'_>, mut out: impl Write) -> Re
         }
         // The cached header the quick-open index will carry, if this
         // member earns one (spec G 3.6.6).
-        if source_had_quick_open && packed > QUICK_OPEN_MIN_DATA {
+        if reference_layout(source_had_quick_open, locator_names_quick_open)
+            && packed > QUICK_OPEN_MIN_DATA
+        {
             let image = match body.last() {
                 Some(Piece::Bytes(bytes)) => bytes.clone(),
                 _ => read_range(src, &(block.range.start..header_end))?,
@@ -356,12 +393,37 @@ pub(crate) fn rewrite(src: &Archive, edit: &Edit<'_>, mut out: impl Write) -> Re
 
     // An index with no entry in it is no index: the block is not written
     // and the locator does not claim one.
-    let want_quick_open = source_had_quick_open && !cached.is_empty();
+    let reference = reference_layout(source_had_quick_open, locator_names_quick_open);
+    // `-qo-` on an edit (`drop_quick_open`): measured against rar 7.23 on
+    // 1 Dec 2026, `k`, `rn`, `ch`, `d` and `c` with `-qo-` over an archive
+    // that holds an index write the archive without it and without the
+    // locator's claim to one, the same bytes `a -qo-` writes. The service
+    // headers keep the form the source's layout gives them.
+    let want_quick_open = reference && !edit.drop_quick_open && !cached.is_empty();
     // A comment that lives in no block of its own - the old form, inside
     // the main header of a RAR 1.5 to 2.x archive - has nothing to copy
     // and is rebuilt from what the read decoded, as it always was.
+    //
+    // **One the read did not decode is not dropped.** `Archive::comment`
+    // is `None` for a comment above the read's `max_comment` or in a
+    // codec this build lacks, and a rewrite that took that for "no
+    // comment" wrote the archive without it and returned Ok: what an
+    // edit keeps must not depend on a cap the caller set for READING. It
+    // is refused instead, before a byte is written, and the caller can
+    // open the archive under a `max_comment` that admits it or name the
+    // comment it wants.
     let comment = match (edit.comment, kept_comment) {
-        (None, false) => src.comment().map(|bytes| bytes.to_vec()),
+        (None, false) => match src.comment() {
+            Some(bytes) => Some(bytes.to_vec()),
+            None if main_holds_comment => {
+                return Err(crate::write::options::refuse(
+                    "keeping an archive comment the read did not decode (above \
+                     MemoryPolicy::max_comment, or in a codec this build lacks): \
+                     open the archive with a max_comment that admits it, or name the comment",
+                ))
+            }
+            None => None,
+        },
         _ => comment,
     };
     let plan = Plan {
@@ -371,11 +433,13 @@ pub(crate) fn rewrite(src: &Archive, edit: &Edit<'_>, mut out: impl Write) -> Re
         volume_set: volume.is_volume,
         first_volume: volume.is_first,
         volume_number: volume.number.unwrap_or(0),
+        numbered_volumes: rar4_numbered_volumes(src)?,
         comment: comment.as_deref(),
         recovery_percent,
         want_quick_open,
+        locate_quick_open: reference && !edit.drop_quick_open,
         host: edit.host.unwrap_or(BUILD_HOST),
-        service_form: if source_had_quick_open {
+        service_form: if reference {
             Reserve::Reference
         } else {
             Reserve::Natural
@@ -467,9 +531,9 @@ pub(crate) fn rewrite(src: &Archive, edit: &Edit<'_>, mut out: impl Write) -> Re
     // settled how many that is, so what builds the record is chosen
     // before a byte is written (`Recorder::new`).
     let protected_len = signature.len() as u64 + recovery_at;
-    let mut recorder = match recovery_percent {
+    let (mut recorder, _record_charge) = match recovery_percent {
         Some(percent) => Recorder::new(rar5_family, protected_len, percent, src.memory())?,
-        None => Recorder::None,
+        None => (Recorder::None, crate::memory::Held::default()),
     };
     let mut sink = Tee {
         out: &mut out,
@@ -500,7 +564,13 @@ pub(crate) fn rewrite(src: &Archive, edit: &Edit<'_>, mut out: impl Write) -> Re
             report.recovery_shards =
                 u32::from(crate::recovery::rr5::Rr5Plan::new(protected_len, percent)?.k);
             let record = match recorder {
-                Recorder::Held(protected) => crate::recovery::rr5::encode(&protected, percent)?,
+                // The fold's width is the policy's `max_workers` against
+                // the pool, as the Writer's own record is (SPEC-API 8.2).
+                Recorder::Held(protected) => crate::recovery::rr5::encode_with_workers(
+                    &protected,
+                    percent,
+                    src.memory().max_workers,
+                )?,
                 Recorder::Rr5(encoder) => encoder.finish()?,
                 _ => unreachable!("a RAR 5 rewrite records for a RAR 5 record"),
             };
@@ -635,6 +705,22 @@ fn carried_recovery_percent(src: &Archive) -> Result<Option<u32>> {
     Ok(Some(percent as u32))
 }
 
+/// RAR 4 family: whether the source's main header carries flag 0x0010,
+/// which says the set is named in the numbered form (spec F's main header
+/// flags; spec G 3.14). A rewrite always set it, so an old-named set came
+/// back claiming the numbered names. `false` for RAR 5, where the plan
+/// does not read it.
+fn rar4_numbered_volumes(src: &Archive) -> Result<bool> {
+    if src.format() == Format::Rar5 {
+        return Ok(false);
+    }
+    let Some(main) = src.blocks().find(|block| block.kind == BlockKind::Main) else {
+        return Ok(false);
+    };
+    let head = read_head(src, &main.range)?;
+    Ok(head.len() >= 5 && u16::from_le_bytes([head[3], head[4]]) & R4_MAIN_NUMBERED_VOLUMES != 0)
+}
+
 /// Everything a rewrite refuses, before a byte of output.
 fn refuse_what_is_not_built(src: &Archive, edit: &Edit<'_>) -> Result<()> {
     let member_level = !edit.remove.is_empty() || !edit.rename.is_empty();
@@ -659,6 +745,22 @@ fn refuse_what_is_not_built(src: &Archive, edit: &Edit<'_>) -> Result<()> {
         return Err(crate::write::options::refuse(
             "editing an archive whose read stopped at damage: repair it first",
         ));
+    }
+    // **A header that failed its own checksum is never re-sealed** (spec
+    // G 4.1: an edit reads under every bound of spec F and never mends a
+    // header on the way through). An archive opened with
+    // `ReadOptions::read_damaged` reads on past such a header and reports
+    // it; a rewrite re-emitted its image under a fresh checksum, so the
+    // output read clean and stored what the damage made of the header (a
+    // flipped name bit became the member's name). Refused, naming the
+    // first such header, before a byte of output.
+    if let Some(damaged) = src.damaged_headers().first() {
+        let mut error =
+            Error::new(crate::ErrorKind::HeaderChecksum).with_offset(damaged.range.start);
+        if let Some(member) = damaged.member.and_then(|index| src.members().nth(index)) {
+            error = error.with_member(member.name);
+        }
+        return Err(error);
     }
     // Every block after the archive encryption header is encrypted as a
     // whole, so a rewrite that rebuilds the main header in clear and
@@ -728,9 +830,18 @@ struct Plan<'a> {
     volume_set: bool,
     first_volume: bool,
     volume_number: u32,
+    /// RAR 4 family: the source's main header flag 0x0010, the numbered
+    /// volume names, kept as it was (an edit changes only what it was
+    /// asked to).
+    numbered_volumes: bool,
     comment: Option<&'a [u8]>,
     recovery_percent: Option<u32>,
     want_quick_open: bool,
+    /// RAR 5: the main header carries a locator naming a quick-open
+    /// offset, the block's or zero when none is written. The reference
+    /// layout's main header always does (spec G 3.6.2), and an archive
+    /// that came in that layout goes out in it (3.15).
+    locate_quick_open: bool,
     /// The form of the service headers this rewrite builds (spec G 3.15):
     /// an archive that came in the reference layout goes out in it. Its
     /// mark is a quick-open block, which that layout writes and the
@@ -780,11 +891,10 @@ impl Plan<'_> {
         let recovery = recovery.into();
         let mut out = Vec::new();
         if self.rar5_family {
-            let locator = if self.want_quick_open || self.recovery_percent.is_some() {
+            let locate_quick_open = self.want_quick_open || self.locate_quick_open;
+            let locator = if locate_quick_open || self.recovery_percent.is_some() {
                 Some(rar5::Locator {
-                    quick_open: self
-                        .want_quick_open
-                        .then(|| (quick_open.unwrap_or(0), width)),
+                    quick_open: locate_quick_open.then(|| (quick_open.unwrap_or(0), width)),
                     recovery: self
                         .recovery_percent
                         .map(|_| (recovery.unwrap_or(0), width)),
@@ -816,7 +926,7 @@ impl Plan<'_> {
             out.extend_from_slice(&rar4::main_header(&rar4::MainPlan {
                 volume_set: self.volume_set,
                 first_volume: self.first_volume,
-                numbered_volumes: true,
+                numbered_volumes: self.numbered_volumes,
                 locked: self.locked,
                 solid: self.solid,
                 recovery: self.recovery_percent.is_some(),
@@ -879,16 +989,48 @@ enum Recorder {
 }
 
 impl Recorder {
+    /// The recorder, and the charge of what it holds, counted in the
+    /// process counters (spec API 8) for as long as the guard lives.
+    ///
+    /// What it holds is sized by the archive's length, so it is checked
+    /// against the policy the archive was opened under before anything is
+    /// allocated (spec API 2, promise 3): past a NAMED limit, or past the
+    /// memory cap of the environment that policy states, the edit is
+    /// refused, `LimitExceeded` over `WorkingMemory` as a create past that
+    /// cap is (spec API 8.4.1), and nothing is written.
     fn new(
         rar5_family: bool,
         protected: u64,
         percent: u32,
         opened_under: &crate::MemoryPolicy,
-    ) -> Result<Recorder> {
-        let limit = if opened_under.limit_named {
-            opened_under.working_limit
+    ) -> Result<(Recorder, crate::memory::Held)> {
+        // The one figure a refusal names: the caller's named limit, else
+        // the environment's cap where the policy states one.
+        let bound = if opened_under.limit_named {
+            Some(opened_under.working_limit)
+        } else if opened_under.environment_cap > 0 {
+            Some(opened_under.environment_cap)
         } else {
-            crate::MemoryPolicy::process_default(0).working_limit
+            None
+        };
+        let limit = match bound {
+            Some(bound) => bound,
+            None => crate::MemoryPolicy::process_default(0).working_limit,
+        };
+        let refuse = |needed: u64| -> Result<()> {
+            match bound {
+                Some(bound) if needed > bound => Err(Error::new(crate::ErrorKind::LimitExceeded {
+                    resource: crate::Resource::WorkingMemory,
+                    needed,
+                    limit: bound,
+                })),
+                _ => Ok(()),
+            }
+        };
+        let charged = |bytes: u64| {
+            let mut held = crate::memory::Held::default();
+            held.set(bytes);
+            held
         };
         let most = isize::MAX as u64;
         // The copy is the RAR 5 record's alone. The RAR 4 family's is
@@ -896,22 +1038,35 @@ impl Recorder {
         // and one tag a sector, with nothing for a whole slice to buy,
         // and the copy only cost it (counted on x86-64 and on arm64).
         //
-        // Above 100 percent the record is the larger part (spec L 3.5.1
-        // takes percentages to 1,000): the copy is then kept only while
-        // it and what the encode holds beside it fit the limit, and the
-        // record is otherwise built as the bytes pass, which holds its
-        // rows and its data area and no copy, about 20 times the
-        // protected length at 1,000 percent. An output that is only
-        // written to gives no cheaper way: every record carries a tag
-        // taken over the whole of row 0.
-        let beside = if rar5_family && percent > 100 {
+        // The copy is kept only while it AND what the encode holds beside
+        // it fit the limit (SPEC-API 8: the limit is the whole
+        // operation's): the encode's rows, its staged shard and the data
+        // area it hands back, about twice `percent` of the protected
+        // length, 2 MiB to each MiB at 100 percent and 20 at 1,000 (spec
+        // L 3.5.1 takes percentages that far). Otherwise the record is
+        // built as the bytes pass, which holds the rows and the data area
+        // and no copy. An output that is only written to gives no cheaper
+        // way: every record carries a tag taken over the whole of row 0.
+        //
+        // Until 19 Nov 2026 the encode was counted only above 100 percent,
+        // so at 100 and under a copy was admitted that, with the encode
+        // beside it and the copy's own growth, held 2.67 times a named
+        // limit while the counters reported the copy alone.
+        let beside = if rar5_family {
             let plan = crate::recovery::rr5::Rr5Plan::new(protected, percent)?;
             crate::recovery::rr5::whole_slice_bytes(&plan)
         } else {
             0
         };
         if rar5_family && protected.saturating_add(beside) <= limit.min(most) {
-            return Ok(Recorder::Held(Vec::new()));
+            let copy = protected.saturating_add(beside);
+            // Sized once: a copy left to grow by doubling held up to
+            // twice the protected length, which no figure above counts.
+            // `protected` fits an address here, being under `most`.
+            return Ok((
+                Recorder::Held(Vec::with_capacity(protected as usize)),
+                charged(copy),
+            ));
         }
         let unaddressable = |needed: u64| {
             Error::new(crate::ErrorKind::LimitExceeded {
@@ -930,9 +1085,15 @@ impl Recorder {
             if held > most {
                 return Err(unaddressable(held));
             }
-            Ok(Recorder::Rr5(Box::new(
-                crate::recovery::rr5::Rr5Encoder::new(plan),
-            )))
+            // The rows are live while the data area is laid out from them.
+            let whole = (u64::from(plan.m) + 1)
+                .saturating_mul(plan.shard_len)
+                .saturating_add(plan.data_len());
+            refuse(whole)?;
+            Ok((
+                Recorder::Rr5(Box::new(crate::recovery::rr5::Rr5Encoder::new(plan))),
+                charged(whole),
+            ))
         } else {
             // SPEC-L 3.7: two bytes a protected sector and one sector a
             // parity sector, of which there are at most as many.
@@ -942,9 +1103,19 @@ impl Recorder {
             if held > most {
                 return Err(unaddressable(held));
             }
-            Ok(Recorder::Legacy(Box::new(
-                crate::recovery::legacy::LegacyEncoder::new(protected, percent),
-            )))
+            // What the encoder holds: its data area, `2n + 512r` (SPEC-L
+            // 3.7), and the sector it is filling.
+            let parity = (sectors.saturating_mul(u64::from(percent)) / 100).clamp(1, sectors);
+            let holds = (2 * sectors)
+                .saturating_add(sector.saturating_mul(parity))
+                .saturating_add(sector);
+            refuse(holds)?;
+            Ok((
+                Recorder::Legacy(Box::new(crate::recovery::legacy::LegacyEncoder::new(
+                    protected, percent,
+                ))),
+                charged(holds),
+            ))
         }
     }
 
@@ -991,26 +1162,42 @@ fn locator_width(src: &Archive, drop_member: &[bool], new_name: &[Option<Vec<u8>
 }
 
 /// The first bytes of a block, enough to read its header fields.
+/// Whether a RAR 5 archive is in the reference layout (spec G 3.15): it
+/// carries a quick-open block, or its main header's locator names a
+/// quick-open offset, zero included. The default layout writes neither
+/// (3.5 rule 1); the reference layout writes the locator always and the
+/// block when a member earns an entry (3.6.2).
+fn reference_layout(quick_open_block: bool, locator_names_quick_open: bool) -> bool {
+    quick_open_block || locator_names_quick_open
+}
+
+/// Whether the RAR 5 main header `head` carries a locator record with
+/// the quick-open flag (spec F 3.2.8), whatever offset it holds. A header
+/// that does not parse answers no; the reader has already judged it.
+fn rar5_locator_names_quick_open(head: &[u8]) -> bool {
+    let Ok(common) = crate::read::rar5::parse_common(head) else {
+        return false;
+    };
+    matches!(
+        crate::read::rar5::parse_main(head, &common, 0),
+        Ok(crate::read::block::Fields::Main(main))
+            if main.locator.is_some_and(|locator| locator.raw_quick_open.is_some())
+    )
+}
+
 fn read_head(src: &Archive, range: &Range<u64>) -> Result<Vec<u8>> {
     let want = (range.end - range.start).min(1024);
     read_range(src, &(range.start..range.start + want))
 }
 
-/// A range of the source, whole.
+/// A range of the source, whole. A read the source fails is the
+/// source's error (spec API 3.1), an interrupted one is tried again, and
+/// a source that ends inside the range is `Truncated`: the walk's own
+/// read, which does all three.
 fn read_range(src: &Archive, range: &Range<u64>) -> Result<Vec<u8>> {
     let len = usize::try_from(range.end - range.start).unwrap_or(0);
     let mut out = vec![0u8; len];
-    let mut at = 0usize;
-    while at < len {
-        let read = src
-            .source()
-            .read_at(range.start + at as u64, &mut out[at..])
-            .map_err(Error::from)?;
-        if read == 0 {
-            return Err(Error::new(crate::ErrorKind::Truncated));
-        }
-        at += read;
-    }
+    crate::read::cursor::read_exact_at(src.source().as_ref(), range.start, &mut out)?;
     Ok(out)
 }
 
@@ -1024,12 +1211,11 @@ fn copy_range<W: Write>(
     let mut at = range.start;
     while at < range.end {
         let want = (range.end - at).min(buffer.len() as u64) as usize;
-        let read = src
-            .source()
-            .read_at(at, &mut buffer[..want])
-            .map_err(Error::from)?;
+        // As `read_range` reads: the source's errors are its own.
+        let read =
+            crate::read::cursor::read_upto_at(src.source().as_ref(), at, &mut buffer[..want])?;
         if read == 0 {
-            return Err(Error::new(crate::ErrorKind::Truncated));
+            return Err(Error::new(crate::ErrorKind::Truncated).with_offset(at));
         }
         out.write(&buffer[..read])?;
         at += read as u64;

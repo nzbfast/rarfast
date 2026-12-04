@@ -1,6 +1,7 @@
 //! The window a RAR 3 stream produces into (SPEC-H1 3.6): one ring of the
-//! declared dictionary size, allocated once per stream, never cleared
-//! between members of a solid chain and never grown or shrunk.
+//! declared dictionary size plus a [`SPILL`] margin no distance can name,
+//! allocated once per stream, never cleared between members of a solid
+//! chain and never grown or shrunk.
 
 use crate::error::{Corruption, Rar3Fault};
 use crate::ppmd::StreamWindow;
@@ -10,12 +11,40 @@ use crate::{Error, ErrorKind, Result};
 /// The bytes a stream has produced, most recent last.
 #[derive(Debug)]
 pub(crate) struct Window {
+    /// The declared dictionary and then [`SPILL`] slots: `capacity +
+    /// SPILL` long.
     ring: Box<[u8]>,
+    /// The declared dictionary, held down to [`MAX_DISTANCE`]: the longest
+    /// distance a match may name (SPEC-H1 3.6, W2 and W4). Never the
+    /// ring's length.
+    capacity: usize,
     /// Where the next byte is written.
     head: usize,
     /// Bytes produced since the stream started; never wraps.
     produced: u64,
 }
+
+/// Slots the ring holds past the declared dictionary.
+///
+/// The slot `j` ahead of the write point was produced `ring.len() - j`
+/// ago, so with the ring `capacity + SPILL` long its only name is a
+/// distance of `capacity + SPILL - j`, which is past the dictionary for
+/// every `j` below `SPILL`. W4 refuses such a distance and
+/// [`Window::slices`] lends nothing older than `capacity`, so those slots
+/// are nobody's bytes, and a copy may write fixed width strides that run
+/// past its own end into them. [`stride_copy`] spills at most
+/// `STRIDE - 1` bytes; the margin is a whole [`STRIDE_MAX`] so that it
+/// does not rest on the stride arithmetic.
+pub(crate) const SPILL: usize = STRIDE_MAX;
+
+/// The width of one stride of a strided copy, and the least distance one
+/// may run at: a stride reads bytes that landed at least one stride
+/// earlier, so an overlapping match at a distance of at least this still
+/// reads what it has already written, which is W1's byte at a time result.
+const STRIDE: usize = 16;
+
+/// The longest match [`Window::copy`] answers inline: four strides.
+const STRIDE_MAX: usize = 4 * STRIDE;
 
 fn out_of_range() -> Error {
     Error::new(ErrorKind::Corrupt(Corruption::Rar3(
@@ -129,13 +158,25 @@ impl Window {
     /// The RAR 3 family declares `65,536 << n` for `n` in 0 to 6; a
     /// capacity above [`MAX_DISTANCE`] can never be reached by a match, so
     /// it is held down to it.
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(crate) fn new(capacity: u32) -> Window {
+        Window::try_new(capacity).expect("a window the host holds")
+    }
+
+    /// A window of `capacity` bytes for a decode: a host that refuses the memory the
+    /// policy admitted is `LimitExceeded { AddressSpace }` and not an
+    /// abort (SPEC-API 8.1 term 4).
+    pub(crate) fn try_new(capacity: u32) -> Result<Window> {
         let capacity = capacity.clamp(1, MAX_DISTANCE) as usize;
-        Window {
-            ring: vec![0; capacity].into_boxed_slice(),
+        let bytes = capacity + SPILL;
+        let ring = crate::pages::zeroed(bytes)
+            .ok_or_else(|| crate::memory::host_refused(bytes as u64, bytes as u64))?;
+        Ok(Window {
+            ring: ring.into_boxed_slice(),
+            capacity,
             head: 0,
             produced: 0,
-        }
+        })
     }
 
     /// Start a new stream in the same allocation.
@@ -146,7 +187,7 @@ impl Window {
 
     /// The declared dictionary size.
     pub(crate) fn capacity(&self) -> u32 {
-        self.ring.len() as u32
+        self.capacity as u32
     }
 
     /// Bytes produced since the stream started.
@@ -154,7 +195,8 @@ impl Window {
         self.produced
     }
 
-    /// Bytes of working memory this window holds.
+    /// Bytes of working memory this window holds: the dictionary and the
+    /// [`SPILL`] margin.
     pub(crate) fn held_bytes(&self) -> u64 {
         self.ring.len() as u64
     }
@@ -194,54 +236,53 @@ impl Window {
     /// `length` bytes from `distance` back, overlapping allowed.
     ///
     /// The result is always the byte at a time result: every chunk copied
-    /// is at most `distance` long, so a source byte is never read before
-    /// it is written (SPEC-H1 3.6, pinned by the property test of 5.5).
+    /// reads only bytes already final, so a source byte is never read
+    /// before it is written (SPEC-H1 3.6, pinned by the property test of
+    /// 5.5).
     ///
     /// # The write invariant, in this window's own terms
     ///
-    /// This ring is EXACTLY the declared dictionary (SPEC-H1 3.6): it is
-    /// allocated once at `capacity`, never grown, never cleared between
-    /// members of a solid chain, and it carries NO MARGIN. So the byte at
-    /// ring index `head + j` is the one the stream produced
-    /// `ring.len() - j` ago, and it is the SOURCE a match at distance
-    /// `ring.len() - j` names. Not one slot past the write point is dead.
+    /// The ring is the declared dictionary and a [`SPILL`] margin, and the
+    /// byte at ring index `head + j` is the one the stream produced
+    /// `ring.len() - j` ago: the source a match at that distance names.
+    /// Every distance up to `capacity` is nameable once the stream has
+    /// produced that many bytes, so the slots from `head + SPILL` on are
+    /// live history, and the `SPILL` slots after `head` are the only ones
+    /// no distance reaches.
     ///
-    /// **A copy owns `[head, head + length)` around the ring and nothing
-    /// else, and no slot past it may be dirtied**, because the range check
-    /// above admits every distance up to `ring.len()` and so every one of
-    /// them is nameable the moment the stream has produced that many
-    /// bytes. There is no filter span and no PPM hand-over that changes
-    /// this: spec J's filters read the window through
-    /// [`Window::slices`], which lends `&[u8]`, and spec I's PPM decoder
-    /// writes through [`Window::put`] and this very method (spec I
-    /// section 2), so both are inside the same invariant.
-    ///
-    /// The mechanism that keeps it is EXACTNESS: every `run` below is
-    /// `left.min(..)`, so no branch of this function ever writes a byte it
-    /// was not asked for. `crate::window_guard` is what says so on every
-    /// copy in a test build rather than in this comment alone; with a
-    /// margin of zero here, EVERY watched slot is reachable once the
-    /// stream has lapped, so any spill at all fails.
+    /// **A copy owns `[head, head + length)`, and may dirty at most the
+    /// [`SPILL`] slots after it, never past them.** There is no filter
+    /// span and no PPM hand-over that changes this: spec J's filters read
+    /// the window through [`Window::slices`], which lends `&[u8]` no older
+    /// than `capacity`, and spec I's PPM decoder writes through
+    /// [`Window::put`] and this very method (spec I section 2), so both
+    /// are inside the same invariant. `crate::window_guard` checks it on
+    /// every copy of a test build, against `capacity` as the longest
+    /// distance admitted, so a spill one slot past the margin fails.
     ///
     /// The literal paths need no guard of their own: [`Window::put`]
     /// writes one byte and [`Window::commit`] takes only what the burst
     /// counted into [`Window::free_run`], which is bounded by that
     /// slice's own length.
     ///
-    /// # The one shape that is answered without the loop
+    /// # The shapes answered inline
     ///
-    /// A match whose source lies whole behind the write point, whose
-    /// destination stops short of the ring's end, and which is no longer
-    /// than its own distance, is ONE copy of disjoint bytes: the loop
-    /// below would run exactly one iteration and compute three `min`s and
-    /// two wrap tests to discover that. It is taken out because it is not
-    /// a special case in practice but the ordinary one - **3,132,923 of
-    /// the 3,135,516 copies, 99.9%,** over the RAR 4 `-m3` corpus of
-    /// `two_arm.rs`, mean length 9.67 bytes. The write is the same width
-    /// either way, so the invariant above is untouched and the guard still
-    /// brackets it.
+    /// FIRST, the strided shape: a distance of at least [`STRIDE`], a
+    /// length of at most [`STRIDE_MAX`], a source that does not cross
+    /// the ring's end and a write that stops short of it. It is one to
+    /// four fixed 16 byte strides ([`stride_copy`]), so it takes no
+    /// branch on the length's low bits: the fixed width ladder it
+    /// replaces had three, and on a text member of mixed lengths they
+    /// were three guesses a match. It also takes the overlapping matches
+    /// at distances 16 and up, and the ones whose source wraps the ring,
+    /// which the ladder sent out of line.
     ///
-    /// # Why the common shape is inlined and the rest is not
+    /// SECOND, what the strides cannot take and the ladder can: a match
+    /// at a distance under 16 that is no longer than its distance, whose
+    /// source lies whole behind the write point. Those are the fixed
+    /// width rungs, which write `[to, to + len)` and nothing else.
+    ///
+    /// # Why the common shapes are inlined and the rest is not
     ///
     /// Until 22 Sep 2026 this whole function was one `#[inline]` body of
     /// 364 instructions in the release build and the compiler declined to
@@ -251,33 +292,49 @@ impl Window {
     /// million instructions a round off `rar3_text_64m_lz`, 83 a match
     /// (the RAR 3 rows against the FIXED old
     /// arm), which is far more than a 20 byte ladder costs; most of it
-    /// was the call.
-    ///
-    /// So the ONE shape the census says is 92.9 percent of that leg's
-    /// copies - behind the write point, no wrap, no overlap, at most 64
-    /// bytes, the fixed width rungs - is answered here, inline, and every
-    /// other shape goes to [`Window::copy_general`], out of line, which is
-    /// the function this used to be, unchanged. The rungs are the same
-    /// rungs and write the same bytes; only the call boundary moves.
+    /// was the call. So the common shapes are answered here, inline, and
+    /// every other shape, every refusal included, goes to
+    /// [`Window::copy_general`], out of line.
     #[inline(always)]
     pub(crate) fn copy(&mut self, distance: u32, length: u32) -> Result<()> {
         let step = distance as usize;
         let len = length as usize;
         let to = self.head;
-        // Every condition the general path's range check and its ladder
-        // arm ask, and nothing looser: `distance` is nonzero and within
-        // what the stream has produced; `step <= to` puts the source
-        // whole behind the write point, which also makes `distance` no
-        // larger than the ring; `len <= step` makes the two ranges
-        // disjoint; `to + len < size` keeps the write off the ring's end.
-        // Anything else, including every refusal, is the general path's.
-        if distance != 0
-            && u64::from(distance) <= self.produced
-            && len <= step
-            && step <= to
-            && len <= 64
-            && to + len < self.ring.len()
+        // The range check W4 asks for, then the strided shape: `step`
+        // at least a stride; the length at most four; the source not
+        // across the ring's end, which `step <= to` or a source at least
+        // `STRIDE_MAX` short of the end gives (one wrapping subtraction
+        // tests both); and the widest write short of the ring's end.
+        let admitted =
+            distance != 0 && u64::from(distance) <= self.produced && step <= self.capacity;
+        if admitted
+            && step >= STRIDE
+            && len <= STRIDE_MAX
+            && step.wrapping_sub(to + 1) >= STRIDE_MAX - 1
+            && to + STRIDE_MAX < self.ring.len()
         {
+            let src = if step <= to {
+                to - step
+            } else {
+                to + self.ring.len() - step
+            };
+            #[cfg(debug_assertions)]
+            let watch = crate::window_guard::SpillWatch::take(&self.ring, self.head, len);
+            stride_copy(&mut self.ring, to, src, len);
+            self.head = to + len;
+            self.produced += u64::from(length);
+            #[cfg(debug_assertions)]
+            watch.check(
+                &self.ring,
+                self.produced,
+                self.capacity,
+                "SPEC-H1 3.6 RAR 3 window",
+            );
+            return Ok(());
+        }
+        // The rungs: the source whole behind the write point, the two
+        // ranges disjoint, at most 64 bytes, the write off the ring's end.
+        if admitted && len <= step && step <= to && len <= 64 && to + len < self.ring.len() {
             #[cfg(debug_assertions)]
             let watch = crate::window_guard::SpillWatch::take(&self.ring, self.head, len);
             let from = to - step;
@@ -288,7 +345,7 @@ impl Window {
             watch.check(
                 &self.ring,
                 self.produced,
-                self.ring.len(),
+                self.capacity,
                 "SPEC-H1 3.6 RAR 3 window",
             );
             return Ok(());
@@ -332,7 +389,8 @@ impl Window {
     #[inline(never)]
     fn copy_general(&mut self, distance: u32, length: u32) -> Result<()> {
         let size = self.ring.len();
-        if distance == 0 || u64::from(distance) > self.produced || distance as usize > size {
+        if distance == 0 || u64::from(distance) > self.produced || distance as usize > self.capacity
+        {
             return Err(out_of_range());
         }
         #[cfg(debug_assertions)]
@@ -340,6 +398,31 @@ impl Window {
         let step = distance as usize;
         let len = length as usize;
         let to = self.head;
+        // A LONG match, at a distance of a stride or more, with the source
+        // whole behind the write point and the last stride's spill short
+        // of the ring's end: whole strides, each reading what the one
+        // before it landed, and no `memmove` call. Past [`STRIDE_MAX`] a
+        // variable length `copy_within` was a call a match, and on a
+        // member of long matches that call was the copy's whole cost.
+        // The spill is under a stride, inside [`SPILL`].
+        if step >= STRIDE && step <= to && to + len + STRIDE < size {
+            let from = to - step;
+            let mut done = 0usize;
+            while done < len {
+                stride(&mut self.ring, to + done, from + done);
+                done += STRIDE;
+            }
+            self.head = to + len;
+            self.produced += u64::from(length);
+            #[cfg(debug_assertions)]
+            watch.check(
+                &self.ring,
+                self.produced,
+                self.capacity,
+                "SPEC-H1 3.6 RAR 3 window",
+            );
+            return Ok(());
+        }
         // `len <= step` is what makes the bytes disjoint, and it is the
         // condition a single `copy_within` needs: `memmove` semantics
         // would take the source as it was BEFORE the write, where an
@@ -374,7 +457,7 @@ impl Window {
             // the byte at a time answer exactly; the property test of
             // SPEC-H1 5.5 walks every distance 1 to 4096 against every
             // length 1 to 300 and pins it. The writes cover
-            // `[to, to + len)` and nothing else, so the zero margin
+            // `[to, to + len)` and nothing else, so the write
             // invariant and its guard are untouched.
             let mut written = 0usize;
             // Counted only where the census is compiled in, so the arm the
@@ -397,7 +480,12 @@ impl Window {
             self.head = to + len;
             self.produced += u64::from(length);
             #[cfg(debug_assertions)]
-            watch.check(&self.ring, self.produced, size, "SPEC-H1 3.6 RAR 3 window");
+            watch.check(
+                &self.ring,
+                self.produced,
+                self.capacity,
+                "SPEC-H1 3.6 RAR 3 window",
+            );
             return Ok(());
         }
         if len <= step && step <= to && to + len < size {
@@ -411,7 +499,7 @@ impl Window {
             // `[to, to + len)` EXACTLY: the first writes the front, the
             // second the back, and they overlap in the middle where the
             // match is shorter than twice the width. Nothing outside the
-            // match is written, so the zero margin invariant above is
+            // match is written, so the write invariant above is
             // untouched and the guard still brackets the call.
             //
             // The widths answer the corpus. Over the RAR 4 `-m3` archives
@@ -431,7 +519,7 @@ impl Window {
             // covers it exactly, and the second's SOURCE ends at
             // `from + len <= to`, so it reads bytes the first cannot have
             // touched. That is what `len <= step` buys, and it is why the
-            // zero margin invariant above is untouched.
+            // write invariant above is untouched.
             //
             // The rungs are NESTED rather than chained, and the nesting
             // is not cosmetic: chained, with 32 tested first, the 32 MiB
@@ -453,7 +541,12 @@ impl Window {
             self.head = to + len;
             self.produced += u64::from(length);
             #[cfg(debug_assertions)]
-            watch.check(&self.ring, self.produced, size, "SPEC-H1 3.6 RAR 3 window");
+            watch.check(
+                &self.ring,
+                self.produced,
+                self.capacity,
+                "SPEC-H1 3.6 RAR 3 window",
+            );
             return Ok(());
         }
         // Everything that reaches here took neither fast path: a copy that
@@ -490,14 +583,19 @@ impl Window {
         self.head = to;
         self.produced += u64::from(length);
         #[cfg(debug_assertions)]
-        watch.check(&self.ring, self.produced, size, "SPEC-H1 3.6 RAR 3 window");
+        watch.check(
+            &self.ring,
+            self.produced,
+            self.capacity,
+            "SPEC-H1 3.6 RAR 3 window",
+        );
         Ok(())
     }
 
     /// The bytes of stream range `from..to` as one or two slices, or
     /// `None` when the window no longer holds all of them.
     pub(crate) fn slices(&self, from: u64, to: u64) -> Option<(&[u8], &[u8])> {
-        let size = self.ring.len() as u64;
+        let size = self.capacity as u64;
         if to > self.produced || from > to || self.produced - from > size {
             return None;
         }
@@ -535,7 +633,7 @@ impl Window {
 /// to a call - ten of them - which is the cost this inlining exists to
 /// remove. Nothing outside `[to, to + len)` is written: the front block
 /// ends at `to + W <= to + len` and the back block starts at
-/// `to + len - W >= to`, so the zero margin invariant is untouched.
+/// `to + len - W >= to`, so the write invariant is untouched.
 ///
 /// Each block is read and written as a `[u8; W]` VALUE through
 /// `first_chunk`, not with `copy_from_slice`, and that is the point of
@@ -549,6 +647,45 @@ impl Window {
 /// The four ranges are the ones the slices always carried, so every bound
 /// is checked exactly as before; a range of `W` bytes always holds a `W`
 /// byte block, so the `else` arms are never taken.
+/// Copy `length` bytes from ring index `src` to `pos` in WHOLE strides,
+/// one to four of them, spelled out so the common path carries no loop
+/// backedge and no branch on the length's low bits. It writes up to
+/// `STRIDE - 1` bytes past `pos + length`, which [`SPILL`] makes nobody's,
+/// and reads as far past the source's end. Each stride reads what the one
+/// before it landed, which keeps an overlapping match exact for a
+/// distance of [`STRIDE`] or more.
+#[inline(always)]
+fn stride_copy(ring: &mut [u8], pos: usize, src: usize, length: usize) {
+    stride(ring, pos, src);
+    if length > STRIDE {
+        stride(ring, pos + STRIDE, src + STRIDE);
+        if length > 2 * STRIDE {
+            stride(ring, pos + 2 * STRIDE, src + 2 * STRIDE);
+            if length > 3 * STRIDE {
+                stride(ring, pos + 3 * STRIDE, src + 3 * STRIDE);
+            }
+        }
+    }
+}
+
+/// One stride: [`STRIDE`] bytes from `src` to `pos`, read whole into an
+/// array before any is written, so the bytes are a 16 byte `memmove`'s
+/// and the compiler has no variable length to make a call of.
+///
+/// # Panics
+///
+/// On a range past the ring's end, which every caller rules out first.
+#[inline(always)]
+fn stride(ring: &mut [u8], pos: usize, src: usize) {
+    let Some(&chunk) = ring[src..].first_chunk::<STRIDE>() else {
+        unreachable!("the caller keeps a stride inside the ring");
+    };
+    let Some(slot) = ring[pos..].first_chunk_mut::<STRIDE>() else {
+        unreachable!("the caller keeps a stride inside the ring");
+    };
+    *slot = chunk;
+}
+
 #[inline(always)]
 fn fixed_pair<const W: usize>(ring: &mut [u8], from: usize, to: usize, len: usize) {
     let (Some(&front), Some(&back)) = (

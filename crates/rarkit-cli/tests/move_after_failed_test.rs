@@ -18,20 +18,24 @@
 //! tests (`Locking archive` precedes `Testing archive`).
 //!
 //! A FAILED `-k` could not be produced in the reference, which locks in
-//! place through the handle it already holds. rarfast locks by a rewrite
-//! that can fail, and there the sources are kept too: the archive is not
-//! the one the command line asked for, and keeping a file loses nothing.
+//! place through the handle it already holds. rarfast writes the lock
+//! into the archive's headers as it writes them, so a `-k` has no step
+//! of its own left that can fail. What follows it before a deletion is
+//! the forcing of the archive to the disk, which opens the archive again
+//! for writing; when that fails the sources are kept too, and the `-k`
+//! rows here are that failure.
 //!
 //! The failure is forced without privileges and without a race: the
 //! archive is written into a folder, `shut`, where a file the run
 //! creates cannot be opened again, so the run writes it through the
-//! handle it holds and the `-t` or `-k` that follows cannot open it.
+//! handle it holds and the `-t`, or the forcing to the disk, that
+//! follows cannot open it.
 //!
 //! - On unix the run is given a create mask of 777. Run as root the mask
 //!   stops nothing, and the rows that need it return early.
 //! - On Windows `shut` is given, with `icacls`, an entry its files
-//!   inherit that denies everyone the reading of their data. It is set
-//!   on a folder this file made and goes with it.
+//!   inherit that denies everyone the reading and the writing of their
+//!   data. It is set on a folder this file made and goes with it.
 //!
 //! **Measured on Windows too**, 4 Oct 2026, Rar.exe 7.23 x64 on a Ryzen
 //! 7 9800X3D PC under Windows 11, over that same folder: `rar m -t
@@ -102,12 +106,14 @@ fn run_masked(dir: &Path, args: &[&str]) -> Output {
 
 /// The same run, with the archive it writes into `shut` impossible to
 /// open again: `shut` first gets an entry, inherited by its files only,
-/// that denies everyone (`S-1-1-0`) the reading of their data.
+/// that denies everyone (`S-1-1-0`) the reading and the writing of their
+/// data. A deny of reading alone stops a `-t` but not the forcing to the
+/// disk, which opens the archive for writing.
 #[cfg(windows)]
 fn run_masked(dir: &Path, args: &[&str]) -> Output {
     let denied = Command::new("icacls")
         .arg(dir.join("shut"))
-        .args(["/deny", "*S-1-1-0:(OI)(IO)(RD)"])
+        .args(["/deny", "*S-1-1-0:(OI)(IO)(RD,WD)"])
         .output()
         .unwrap_or_else(|err| panic!("icacls could not be run: {err}"));
     assert!(
@@ -188,10 +194,11 @@ fn dw_keeps_the_sources_when_the_test_fails() {
     sources_are_kept("dw-t", &["a", "-mt2", "-dw", "-t", "arc.rar", "data"]);
 }
 
-/// Unmeasurable in the reference (see the module text); kept all the
-/// same.
+/// Unmeasurable in the reference (see the module text): with `-k` and
+/// no `-t` the archive is written and locked, and what fails is the
+/// forcing of it to the disk before the deletion.
 #[test]
-fn m_keeps_the_sources_when_the_lock_fails() {
+fn m_with_a_lock_keeps_the_sources_when_the_archive_cannot_be_reopened() {
     sources_are_kept("m-k", &["m", "-mt2", "-k", "arc.rar", "data"]);
 }
 
@@ -222,6 +229,37 @@ fn a_failed_test_is_not_followed_by_done() {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A forcing of the archive to the disk that fails before the deletion
+/// keeps the sources and ends the run like a failed test does: exit 5,
+/// and no `Done`. The reference does not sync, so the wording is the
+/// failed test's: nothing follows the error.
+#[test]
+fn a_failed_sync_before_the_deletion_is_not_followed_by_done() {
+    let dir = work("sync-done");
+    let out = run_masked(
+        &dir,
+        &into_shut(&["m", "-mt2", "-k", "arc.rar", "data"], &shut_archive()),
+    );
+    if !archive_is_shut(&dir) {
+        eprintln!("skipped sync-done: the create mask did not shut the archive (root?)");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "stdout: {stdout} stderr: {stderr}"
+    );
+    assert!(stderr.contains("forced to the disk"), "stderr: {stderr}");
+    assert!(dir.join("data/a.txt").is_file() && dir.join("data/b.txt").is_file());
+    assert!(
+        !stdout.contains("Done"),
+        "`Done` after a failed sync: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The control: a lock and a test that pass still let the move delete,

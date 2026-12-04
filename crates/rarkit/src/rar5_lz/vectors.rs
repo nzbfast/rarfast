@@ -211,6 +211,13 @@ impl BlockBuilder {
         }
     }
 
+    /// One main symbol's code and nothing after it, for a vector whose
+    /// symbol must fail on a table read after its main code (a match under
+    /// a distance table with no code).
+    pub(crate) fn main_code(&mut self, symbol: usize) {
+        self.main_symbol(symbol);
+    }
+
     /// Raw bits, for a vector that needs a shape no helper writes.
     pub(crate) fn raw(&mut self, value: u32, width: u32) {
         self.body.put(value, width);

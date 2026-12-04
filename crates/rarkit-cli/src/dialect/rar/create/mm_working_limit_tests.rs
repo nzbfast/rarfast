@@ -387,6 +387,9 @@ fn write_reader_to_files(
 /// Before `Volumes` could patch, each fragment's payload was held from
 /// its placeholder header until its checksum was known, so peak RSS
 /// was the volume size: 1,030 MiB at `-v1g` on an Apple M3 Mac, 28 Sep 2026.
+/// An output that cannot patch now holds the header, never the data
+/// (spec G 3.7.2): the reader is spilled and read twice, checksum first,
+/// so the control is that walk and must write the same bytes.
 #[test]
 fn a_stored_volume_set_holds_nothing_and_keeps_its_bytes() {
     let mut opts = opts_with_cap(None);
@@ -403,9 +406,14 @@ fn a_stored_volume_set_holds_nothing_and_keeps_its_bytes() {
 
     let mut held = Unpatched(Vec::new());
     let held_report = write_reader(&opts, &body, &mut held);
+    assert_eq!(
+        held_report.spilled_bytes,
+        body.len() as u64,
+        "the control did not read twice, so it is not the walk this row compares against"
+    );
     assert!(
-        held_report.held_volume_bytes > 0,
-        "the control did not hold, so it is not the walk this row compares against"
+        held_report.held_volume_bytes < body.len() as u64,
+        "the control held a stored member's data (spec G 3.7.2)"
     );
     assert_eq!(
         files, held.0,

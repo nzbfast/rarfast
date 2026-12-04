@@ -408,7 +408,7 @@ pub(crate) const WIDE_WALK_LONG_LEAST: u32 = 64;
 /// for 3.3 times the CPU, where 32 MiB of generated code gained 1.19x.
 /// The class rule gives those binaries to the chains, so no shipped route
 /// walks them; what reaches the tree another way (a solid run, which is
-/// its first member's class for members that are not read; an option
+/// the class most of its planned bytes take, for members not read; an option
 /// that keeps the tree for every member) may be such bytes, and keeps the
 /// cap it had. Not measured yet, and needed before either widens: a solid run, and a real
 /// member of the tree's class that is not text (a word list, a model

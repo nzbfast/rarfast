@@ -195,6 +195,11 @@ impl Rar29Encoder {
         self.engine.may_stage(chunk)
     }
 
+    /// Whether any chunk is staged and not yet flushed.
+    pub(crate) fn has_staged(&self) -> bool {
+        self.engine.has_staged()
+    }
+
     /// Stage one chunk of a carried run. See [`Rar29Encoder::may_stage`].
     pub(crate) fn stage(&mut self, chunk: &[u8], last: bool) {
         self.engine.stage(chunk, last);
@@ -262,6 +267,24 @@ impl Rar29Encoder {
     /// bytes.
     pub(crate) fn reads_head(&self, size: u64) -> bool {
         self.engine.reads_head(size)
+    }
+
+    /// Whether a solid run is started by its weighed class
+    /// (`encode::drive::Engine::weighs_run`).
+    pub(crate) fn weighs_run(&self) -> bool {
+        self.engine.weighs_run()
+    }
+
+    /// Whether a candidate's head gives the tree
+    /// (`encode::drive::Engine::head_takes_tree`).
+    pub(crate) fn head_takes_tree(&self, head: &[u8]) -> bool {
+        self.engine.head_takes_tree(head)
+    }
+
+    /// End the carried run and start a solid run by its weighed class
+    /// (`encode::drive::Engine::start_run`).
+    pub(crate) fn start_run(&mut self, tree: bool) {
+        self.engine.start_run(tree);
     }
 
     /// The carried history's slack, in dictionaries.

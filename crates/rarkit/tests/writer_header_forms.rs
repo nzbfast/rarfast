@@ -844,12 +844,18 @@ fn an_edit_leaves_the_locator_and_the_quick_open_block_right() {
     }
 
     // With both earning members gone no entry is left: the block is
-    // dropped, and so is the locator that would have named it.
+    // dropped, and the locator stays with a quick-open offset of zero
+    // (3.6.2, the reference layout's main header when no member earns an
+    // entry; 3.15, a reference-layout input goes out in that layout).
+    // [PROBE 19 Nov 2026, rar 7.23 for macOS (arm64): `rar d` of every
+    // member over 4,096 bytes from a `-qo+` archive leaves header flags
+    // 0x0005 and a locator whose offset is zero at the fixed width.]
     rarkit::edit::remove(&src, &[b"a.bin", b"big.bin"], &mut out).expect("remove");
     let all = blocks(&out);
     locator_and_quick_open_are_right("no earning member left", &out);
     assert!(all.iter().all(|block| block.name != b"QO"));
-    assert_eq!((all[0].flags, &all[0].records[..]), (0x0004, &[][..]));
+    assert_eq!((all[0].flags, &all[0].records[..]), (0x0005, &[1][..]));
+    assert_eq!(locator(&all[0]), (Some(0), None));
 
     // The default layout has neither (3.5 rule 1), and an edit adds none.
     let plain = written(Layout::Default);
@@ -960,7 +966,10 @@ fn an_edit_names_the_host_its_caller_names() {
     let source = written(Layout::Reference { quick_open: true });
     let src = open(&source);
     for (host, byte) in [(HostOs::Unix, 1u64), (HostOs::Windows, 0)] {
-        let options = EditOptions { host_os: host };
+        let options = EditOptions {
+            host_os: host,
+            ..EditOptions::default()
+        };
         let mut commented = Vec::new();
         options
             .set_comment(&src, Some(comment), &mut commented)
@@ -997,7 +1006,10 @@ fn an_edit_names_the_host_its_caller_names() {
         20_000,
     ));
     for (host, byte) in [(HostOs::Unix, 3u8), (HostOs::Windows, 2)] {
-        let options = EditOptions { host_os: host };
+        let options = EditOptions {
+            host_os: host,
+            ..EditOptions::default()
+        };
         let mut commented = Vec::new();
         options
             .set_comment(&open(&rar4), Some(comment), &mut commented)
@@ -1039,12 +1051,21 @@ fn an_edit_names_the_host_its_caller_names() {
     } else {
         HostOs::Unix
     };
-    assert_eq!(EditOptions::default(), EditOptions { host_os: build });
+    assert_eq!(
+        EditOptions::default(),
+        EditOptions {
+            host_os: build,
+            ..EditOptions::default()
+        }
+    );
     let mut plain = Vec::new();
     rarkit::edit::set_comment(&src, Some(comment), &mut plain).expect("comment");
     let mut named = Vec::new();
-    EditOptions { host_os: build }
-        .set_comment(&src, Some(comment), &mut named)
-        .expect("comment");
+    EditOptions {
+        host_os: build,
+        ..EditOptions::default()
+    }
+    .set_comment(&src, Some(comment), &mut named)
+    .expect("comment");
     assert!(plain == named);
 }

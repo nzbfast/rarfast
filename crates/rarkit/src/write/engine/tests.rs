@@ -96,3 +96,83 @@ mod team_cores {
         assert_eq!(segment_engines(0, 64), 1, "a stored member has no team");
     }
 }
+
+/// The read-ahead's pool, kept from one span to the next (the sweep of
+/// 19 Nov 2026, WRITE-1).
+#[cfg(all(test, feature = "parallel"))]
+mod read_ahead_pool {
+    use super::*;
+
+    /// One encrypted span after another through ONE pool, at one helper,
+    /// which is the cipher stage while this thread reads. A span's last
+    /// chunk of 1 to 15 bytes leaves its ciphertext buffer cut to no
+    /// bytes, and 17 to 31 to one block, and the next span took that
+    /// buffer as a plaintext one: it read into it at its cut length, a
+    /// chunk of nothing or of 16 bytes, and with enough such buffers
+    /// the copy never ended. Every chunk but a span's last is a whole
+    /// `READ_AHEAD_CHUNK`, and the span's bytes come out in order.
+    #[test]
+    fn a_pooled_buffer_the_cipher_cut_short_is_read_into_whole() {
+        let mut draw = Draw::new(crate::write::Entropy::Seeded([4u8; 32]));
+        let password = crate::types::Password::new("pool");
+        for rar4 in [false, true] {
+            let key = ArchiveKey::derive(Some(&password), rar4, &mut draw).expect("key");
+            let mut pool = Vec::new();
+            for (span, tail) in [5usize, 17, 1, 15, 31, 5].into_iter().enumerate() {
+                let len = 4 * READ_AHEAD_CHUNK + tail;
+                let data: Vec<u8> = (0..len).map(|i| (i * 7 + span) as u8).collect();
+                let mut crypt = MemberCrypt::new(&key, &mut draw)
+                    .expect("cipher")
+                    .expect("a key that enciphers");
+                let mut plains = Vec::new();
+                let mut reader = &data[..];
+                read_ahead(
+                    &mut reader,
+                    len as u64,
+                    &mut pool,
+                    1,
+                    [None, None],
+                    Some(CipherWork {
+                        crypt: &mut crypt,
+                        digest: None,
+                    }),
+                    |_bytes, plain| {
+                        plains.push(plain);
+                        Ok(())
+                    },
+                )
+                .expect("the span copies");
+                let what = format!("rar4={rar4} span {span}, tail {tail}");
+                assert_eq!(plains.iter().sum::<usize>(), len, "{what}");
+                let (last, whole) = plains.split_last().expect("a chunk");
+                assert!(
+                    whole.iter().all(|&plain| plain == READ_AHEAD_CHUNK),
+                    "{what}: chunks {plains:?}"
+                );
+                assert_eq!(*last, tail, "{what}");
+            }
+        }
+    }
+}
+
+/// The reference layout's locator (the sweep of 19 Nov 2026, WRITE-2):
+/// an offset the reserved width holds is written as planned, and one it
+/// cannot hold is written as 0 at the reserved width, so the main header
+/// keeps the length every later block was planned behind. The quick-open
+/// offset gets there only past a 256 MiB comment, too large for a test
+/// of the whole writer, so it is pinned here.
+mod reference_locator_width {
+    use super::*;
+
+    #[test]
+    fn an_offset_wider_than_the_reserve_is_written_as_zero() {
+        let locator =
+            reference_locator(2, true, true, Some(16_384), Some(16_383)).expect("a locator");
+        assert_eq!(locator.quick_open, Some((0, 2)));
+        assert_eq!(locator.recovery, Some((16_383, 2)));
+        let locator = reference_locator(3, true, false, Some(2_000_000), None).expect("a locator");
+        assert_eq!(locator.quick_open, Some((2_000_000, 3)));
+        assert_eq!(locator.recovery, None);
+        assert!(reference_locator(3, false, false, Some(1), Some(1)).is_none());
+    }
+}

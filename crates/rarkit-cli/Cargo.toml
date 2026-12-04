@@ -1,6 +1,6 @@
 [package]
 name = "rarkit-cli"
-version = "0.9.0"
+version = "1.0.0"
 description = "rarfast: the `rar` and `unrar` dialects, on the rarkit engine."
 # 2021, as `rarkit` is: the carried dialect code is 2021 code, and an
 # edition change would reject some of it for reasons that are not its own.
@@ -39,6 +39,14 @@ carry-sets-knob = ["rarkit/carry-sets-knob"]
 # a timed run in one binary only; see rarkit's feature of the same name.
 # No shipped build enables it.
 h2-fresh-match-knob = ["rarkit/h2-fresh-match-knob"]
+# The sixteen-code packet's knob (`RARKIT_NEON_LITERALS=0` for the seven-lane
+# passes alone, aarch64), for a count in one binary; see rarkit's feature of
+# the same name. No shipped build enables it.
+neon-literals-knob = ["rarkit/neon-literals-knob"]
+# The x86 kernels' form knob (`RARKIT_X86_LITERALS` = `off` or `avx2`
+# for the RAR 5 literal packet), for a count in one binary; see
+# rarkit's feature of the same name. No shipped build enables it.
+x86-wide-knob = ["rarkit/x86-wide-knob"]
 # The sequence op's knob (`RARKIT_SEQ`, its pieces by letter), for a count
 # or a timed run in one binary only; see rarkit's feature of the same
 # name. No shipped build enables it.
@@ -129,7 +137,12 @@ writer-knobs = ["rarkit/writer-knobs"]
 reader-knobs = ["rarkit/reader-knobs"]
 
 [dependencies]
-rarkit = { path = "../rarkit" }
+# The engine's own defaults are not taken: this crate's `parallel` feature
+# forwards `rarkit/parallel`, so `--no-default-features` here builds the
+# engine with no worker pool and no rayon in the normal graph. Until 1 Dec
+# 2026 the line took the engine's defaults, and a no-default `rarfast`
+# still pulled `rarkit/default`, `rarkit/parallel` and rayon.
+rarkit = { path = "../rarkit", default-features = false }
 # Local time, which the reference prints and the standard library cannot
 # compute. The workspace forbids `unsafe`, so `libc::localtime_r` is not
 # open to us, and the conformance tables carry the box's own zone: see

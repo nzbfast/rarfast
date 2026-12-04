@@ -1258,18 +1258,18 @@ fn rar5_members(solid: bool, members: &[(u64, &[u8], &[u8])]) -> Vec<u8> {
     out
 }
 
-/// Spec F 3.6's erratum: a member of ZERO unpacked length does not break
-/// the chain and does not reset the decoder, even with its solid bit clear
-/// (genuine solid archives carry such members, `d250_sol.rar`'s
-/// `EMPTY.DAT`). The RAR 5 restart of 27 Sep 2026 reads each member's own
-/// bit, and this is the one case the bit does not decide: the member after
-/// the empty one carries NO tables and copies from before it, so reset
-/// tables would fail it (`EmptyTable`) and a reset window would give it
-/// zero bytes where it copies (SPEC-H2 3.7: a distance before the
-/// stream's start is no fault since 11 Oct 2026, and the member's
-/// checksum is what says so).
+/// Spec F 3.6 as restated on 6 Oct 2026 (3.6.2 D1, 3.6.3 item 1): in RAR 5
+/// the member bit ALONE decides, for a member of zero unpacked length as
+/// for any other, so an empty compressed member with its bit clear begins
+/// afresh, as reference unrar 7.23 does (`rar5_empty_member_bit_clear.rs`).
+/// This test said the opposite until 14 Nov 2026, from an erratum the
+/// restatement folded away; genuine rar 7.23 marks an empty member inside a
+/// chain with the bit SET, and one with it clear begins a `-s2` group
+/// (F7). Here the member after the empty one carries NO tables and copies
+/// from before it: after the restart it has no tables to read, and fails
+/// (`EmptyTable`), as D1 has the members leaning on a cleared bit fail.
 #[test]
-fn a_zero_byte_member_with_its_bit_clear_keeps_the_chain() {
+fn a_zero_byte_member_with_its_bit_clear_restarts_the_chain() {
     use crate::rar5_lz::vectors::BlockBuilder;
     let mut first = BlockBuilder::default();
     first.literals(b"abcdefgh");
@@ -1290,9 +1290,19 @@ fn a_zero_byte_member_with_its_bit_clear_keeps_the_chain() {
         ],
     );
     let (members, ended) = rar5_extract_one(archive);
-    assert!(ended.is_none(), "{ended:?}");
+    assert!(
+        ended
+            .as_ref()
+            .is_some_and(|e| format!("{:?}", e.kind()).contains("EmptyTable")),
+        "{ended:?}"
+    );
     let bytes: Vec<&[u8]> = members.iter().map(|m| &m.0[..]).collect();
-    assert_eq!(bytes, [&b"abcdefgh"[..], b"", b"efg"]);
+    assert_eq!(bytes[..2], [&b"abcdefgh"[..], b""]);
+    assert_ne!(
+        bytes.get(2).copied(),
+        Some(&b"efg"[..]),
+        "it did not restart"
+    );
 
     // The control: the same middle member declaring ONE byte (a literal)
     // with its bit clear does restart, so the member after it copies from

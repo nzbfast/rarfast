@@ -271,3 +271,12 @@ span that is not empty and starts inside the declared output, it is
 `FilterType`, which is the one arm where rarkit does not follow the
 genuine programs. Pinned in
 `crates/rarkit/src/rar5_lz/unit_tests/unknown_filter_type.rs`.
+
+## `edit_roundtrip/w-*` and `rar5_oracle_reframe/w-*`
+
+Added 14 Nov 2026 by `crates/rarkit/tests/fuzz_written_seeds.rs` (see
+the `w-*` section of `crates/rarkit/fuzz/seeds/README.md`): archives this
+crate's writer made, every format and level, solid, split, encrypted,
+with recovery records, each also damaged. `edit_roundtrip` gets every one
+behind a three byte script that walks the five operations;
+`rar5_oracle_reframe` gets the RAR 5 ones whose headers are readable.

@@ -14,10 +14,13 @@ use crate::memory::MemoryPolicy;
 use crate::recovery::io::{length, read_at_most, read_exact_at};
 use crate::recovery::rr5::{self, Candidate, Record, Rr5Plan, GROUP_MAX, MARKER};
 use crate::source::RangeSource;
-use crate::{Error, ErrorKind, RecoveryFailure, Result};
+use crate::{Error, ErrorKind, RecoveryFailure, Resource, Result};
 
-/// Bytes read per positional scan window.
+/// Bytes read per positional scan window, at the most.
 const WINDOW: usize = 1 << 20;
+/// The least scan window: below this a window is not shrunk further to
+/// fit `repair_limit`, and a limit that cannot hold it is refused.
+const WINDOW_MIN: usize = 4 << 10;
 /// The floor on the hashing budget (spec L 3.5.5).
 const HASH_FLOOR: u64 = 16 << 20;
 /// Records one scan keeps. A record costs tens of bytes, and the hashing
@@ -34,48 +37,57 @@ pub(crate) struct Found {
     /// The surviving records, each with the group its POSITION gives it,
     /// at most one per (row, group).
     pub(crate) records: Vec<Record>,
+    /// The most bytes the scan held at once: its window and a record's
+    /// body, or the headers and slice it read to place the records. Never
+    /// more than the policy's `repair_limit`; the repair's own report
+    /// takes the greater of this and its own (API 5.6).
+    pub(crate) peak: u64,
 }
 
 impl Found {
-    /// The distinct recovery rows that survive for `group`, ascending.
-    // Repair takes every group's rows at once (`rows_by_group`); this
-    // single-group form stays for the callers that judge one group.
-    #[allow(dead_code)]
-    pub(crate) fn rows_for(&self, group: u64) -> Vec<u16> {
-        let mut rows: Vec<u16> = self
-            .records
-            .iter()
-            .filter(|r| r.group == group)
-            .map(|r| r.row)
-            .collect();
-        rows.sort_unstable();
-        rows.dedup();
-        rows
-    }
-
-    /// The distinct recovery rows that survive for each group, ascending,
-    /// indexed by group: one pass over the records.
-    pub(crate) fn rows_by_group(&self) -> Vec<Vec<u16>> {
-        let groups = usize::try_from(self.plan.group_count).unwrap_or(0);
-        let mut rows = vec![Vec::new(); groups];
-        for record in &self.records {
-            if let Some(slot) = rows.get_mut(record.group as usize) {
-                slot.push(record.row);
+    /// The groups some record survives for, ascending, each with its
+    /// distinct rows ascending and the index in `records` of each row's
+    /// record: one entry per JUDGED group, never one per declared group.
+    ///
+    /// The group count is a declared field. A table indexed by group was
+    /// an allocation of 24 bytes a group made before any limit was asked,
+    /// so one record naming the last of billions of groups asked for
+    /// gigabytes; and on a 32-bit target a count past `usize` became an
+    /// empty table, every group unjudged and a damaged volume reported
+    /// clean. What is kept here is bounded by the records the scan
+    /// believed.
+    pub(crate) fn rows_by_group(&self) -> Vec<Judged> {
+        let mut order: Vec<usize> = (0..self.records.len()).collect();
+        order.sort_by_key(|&i| (self.records[i].group, self.records[i].row, i));
+        let mut out: Vec<Judged> = Vec::new();
+        for i in order {
+            let record = &self.records[i];
+            match out.last_mut() {
+                Some(last) if last.group == record.group => {
+                    if last.rows.last() != Some(&record.row) {
+                        last.rows.push(record.row);
+                        last.records.push(i);
+                    }
+                }
+                _ => out.push(Judged {
+                    group: record.group,
+                    rows: vec![record.row],
+                    records: vec![i],
+                }),
             }
         }
-        for slot in &mut rows {
-            slot.sort_unstable();
-            slot.dedup();
-        }
-        rows
+        out
     }
+}
 
-    /// The record holding row `row` of `group`.
-    pub(crate) fn record(&self, row: u16, group: u64) -> Option<&Record> {
-        self.records
-            .iter()
-            .find(|r| r.row == row && r.group == group)
-    }
+/// One group of a [`Found`] that some record survives for.
+#[derive(Debug, Clone)]
+pub(crate) struct Judged {
+    pub(crate) group: u64,
+    /// Its distinct surviving rows, ascending.
+    pub(crate) rows: Vec<u16>,
+    /// For each of `rows`, the index of its record in [`Found::records`].
+    pub(crate) records: Vec<usize>,
 }
 
 /// Find `src`'s inline recovery record.
@@ -97,27 +109,37 @@ impl Found {
 /// (3.5.5, "Whose records they are"; `stands_as_own`): the marker scan
 /// reads member data too, and a stored member that is itself an archive
 /// with a record holds a whole valid set that describes another file.
-pub(crate) fn scan(src: &dyn RangeSource, _policy: &MemoryPolicy) -> Result<Found> {
-    let volume = length(src);
-    let mut budget = Budget {
-        cap: (volume.saturating_mul(4)).max(HASH_FLOOR),
-        hashed: 0,
-    };
-    if let Some(area) = record_area(src, volume) {
+///
+/// Everything it holds is held within `policy.repair_limit` (API 5.6): the
+/// scan window is a quarter of the limit, between 4 KiB and 1 MiB, and a
+/// record body, header or slice that would take the scan past the limit
+/// is [`Resource::RepairWork`] naming what it needed, where it used to be
+/// read whatever the limit said. A locator header past the limit is not
+/// followed, and the scan takes over as it does for a broken one.
+pub(crate) fn scan(src: &dyn RangeSource, policy: &MemoryPolicy) -> Result<Found> {
+    let volume = length(src)?;
+    let mut budget = Budget::new(volume, policy.repair_limit);
+    let mut head_peak = 0u64;
+    if let Some(area) = record_area_within(src, volume, budget.limit, &mut head_peak) {
+        budget.peak = head_peak;
         let mut found = Vec::new();
         walk(src, area, &mut budget, &mut found)?;
         let anchored = anchor(found, &mut |records, start| {
             stands_as_own(src, volume, &mut budget, records, start)
         });
+        budget.refused()?;
         if let Ok(anchored) = anchored {
-            return Ok(anchored);
+            return Ok(budget.charge(anchored));
         }
     }
+    budget.peak = budget.peak.max(head_peak);
     let mut found = Vec::new();
     scan_range(src, 0..volume, &mut budget, &mut found)?;
-    anchor(found, &mut |records, start| {
+    let anchored = anchor(found, &mut |records, start| {
         stands_as_own(src, volume, &mut budget, records, start)
-    })
+    });
+    budget.refused()?;
+    anchored.map(|found| budget.charge(found))
 }
 
 /// The bytes hashed while validating, against the cap of 3.5.5. One
@@ -125,9 +147,58 @@ pub(crate) fn scan(src: &dyn RangeSource, _policy: &MemoryPolicy) -> Result<Foun
 struct Budget {
     cap: u64,
     hashed: u64,
+    /// `repair_limit`: the most the scan may hold at once.
+    limit: u64,
+    /// The most it has held at once so far.
+    peak: u64,
+    /// The scan window's length, within `limit`.
+    window: usize,
+    /// The greatest holding refused for the limit, if any was.
+    over: Option<u64>,
 }
 
 impl Budget {
+    fn new(volume: u64, limit: u64) -> Budget {
+        let window = (limit / 4).clamp(WINDOW_MIN as u64, WINDOW as u64) as usize;
+        Budget {
+            cap: (volume.saturating_mul(4)).max(HASH_FLOOR),
+            hashed: 0,
+            limit,
+            peak: 0,
+            window,
+            over: None,
+        }
+    }
+
+    /// Hold `bytes` at once, or record that the limit refuses them (and
+    /// hold nothing).
+    fn hold(&mut self, bytes: u64) -> bool {
+        if bytes > self.limit {
+            self.over = Some(self.over.unwrap_or(0).max(bytes));
+            return false;
+        }
+        self.peak = self.peak.max(bytes);
+        true
+    }
+
+    /// The refusal a holding past the limit makes, if one was made.
+    fn refused(&self) -> Result<()> {
+        match self.over {
+            Some(needed) => Err(Error::new(ErrorKind::LimitExceeded {
+                resource: Resource::RepairWork,
+                needed,
+                limit: self.limit,
+            })),
+            None => Ok(()),
+        }
+    }
+
+    /// `found`, with what was held to find it.
+    fn charge(&self, mut found: Found) -> Found {
+        found.peak = self.peak;
+        found
+    }
+
     /// Charge `len` bytes, or say the budget is spent (and charge nothing).
     fn take(&mut self, len: u64, found: usize) -> bool {
         if self.hashed.saturating_add(len) > self.cap || found >= MAX_RECORDS {
@@ -156,7 +227,20 @@ const LOCATED_HEAD_MAX: u64 = 1 << 20;
 /// the `RR` header must pass its CRC32, be a service header named `RR`
 /// with a data area, and lie inside the volume. `None` at the first link
 /// that fails, and for a volume whose headers are enciphered.
+#[cfg(test)]
 pub(crate) fn record_area(src: &dyn RangeSource, volume: u64) -> Option<std::ops::Range<u64>> {
+    record_area_within(src, volume, u64::MAX, &mut 0)
+}
+
+/// [`record_area`], holding at most `limit` bytes of headers at once and
+/// raising `peak` to what it held; a header that would not fit is a link
+/// that fails.
+fn record_area_within(
+    src: &dyn RangeSource,
+    volume: u64,
+    limit: u64,
+    peak: &mut u64,
+) -> Option<std::ops::Range<u64>> {
     use crate::read::block::Fields;
     use crate::read::detect::SIG_RAR5;
     use crate::read::rar5::{self as r5, TYPE_END, TYPE_MAIN};
@@ -167,7 +251,11 @@ pub(crate) fn record_area(src: &dyn RangeSource, volume: u64) -> Option<std::ops
         return None;
     }
     let sig_end = SIG_RAR5.len() as u64;
-    let (main_common, main_head) = located_head(src, sig_end, volume)?;
+    let (main_common, main_head) = located_head(src, sig_end, volume, limit)?;
+    *peak = (*peak).max(main_head.len() as u64);
+    // The main header is held while the next is read.
+    let room = limit.saturating_sub(main_head.len() as u64);
+    let mut held = |head: &[u8]| *peak = (*peak).max((main_head.len() + head.len()) as u64);
     if main_common.btype != TYPE_MAIN {
         return None;
     }
@@ -175,12 +263,14 @@ pub(crate) fn record_area(src: &dyn RangeSource, volume: u64) -> Option<std::ops
         return None;
     };
     if let Some(rr_at) = main.locator.and_then(|locator| locator.recovery) {
-        let (common, head) = located_head(src, rr_at, volume)?;
+        let (common, head) = located_head(src, rr_at, volume, room)?;
+        held(&head);
         return rr_data_area(&common, &head, rr_at, volume);
     }
     let mut at = next_block(&main_common, sig_end)?;
     while at < volume {
-        let (common, head) = located_head(src, at, volume)?;
+        let (common, head) = located_head(src, at, volume, room)?;
+        held(&head);
         if let Some(area) = rr_data_area(&common, &head, at, volume) {
             return Some(area);
         }
@@ -201,7 +291,11 @@ pub(crate) fn main_header_record(src: &dyn RangeSource) -> crate::recovery::Main
     use crate::read::rar5::{self as r5, TYPE_MAIN};
     use crate::recovery::MainHeaderRecord as Says;
 
-    let volume = length(src);
+    // A source that fails while it is measured answers as one whose
+    // signature cannot be read below.
+    let Ok(volume) = length(src) else {
+        return Says::NoMainHeader;
+    };
     let mut signature = [0u8; 8];
     if read_exact_at(src, 0, &mut signature).is_err() || signature[..] != *SIG_RAR5 {
         return Says::NoMainHeader;
@@ -212,7 +306,7 @@ pub(crate) fn main_header_record(src: &dyn RangeSource) -> crate::recovery::Main
         return Says::NoMainHeader;
     }
     let sig_end = SIG_RAR5.len() as u64;
-    let Some((common, head)) = located_head(src, sig_end, volume) else {
+    let Some((common, head)) = located_head(src, sig_end, volume, u64::MAX) else {
         return Says::Corrupt;
     };
     if common.btype != TYPE_MAIN {
@@ -263,6 +357,7 @@ fn located_head(
     src: &dyn RangeSource,
     at: u64,
     volume: u64,
+    limit: u64,
 ) -> Option<(crate::read::rar5::Common, Vec<u8>)> {
     use crate::read::rar5 as r5;
     // The CRC field, then a size vint of at most three bytes for any size
@@ -272,7 +367,7 @@ fn located_head(
     let mut size_at = 4usize;
     let size = crate::read::vint::read(&prefix[..got], &mut size_at)?;
     let head_len = (size_at as u64).checked_add(size)?;
-    if size == 0 || head_len > LOCATED_HEAD_MAX || at.checked_add(head_len)? > volume {
+    if size == 0 || head_len > LOCATED_HEAD_MAX.min(limit) || at.checked_add(head_len)? > volume {
         return None;
     }
     let mut head = vec![0u8; head_len as usize];
@@ -310,10 +405,12 @@ fn located_head(
 ///   tells the two apart in neither direction.
 /// - **By distance (O1c)**, in either kind of volume: the data area
 ///   starts no more than [`OWN_GAP_MAX`] bytes behind `P`. An own set's
-///   distance is the length of its own `RR` header; a carried set's is
-///   that and the offset the stored archive begins at. It asks nothing
-///   of the bytes at `P` nor of shard 0, so it holds where both are
-///   damaged.
+///   distance is the length of its own `RR` header (behind enciphered
+///   headers, 16 bytes of IV and that header in two cipher blocks); a
+///   carried set's is that and the offset the stored archive begins at.
+///   It asks nothing of the bytes at `P`, of shard 0 nor of the archive
+///   encryption header, so it holds where all three are damaged (O6
+///   rule 5).
 ///
 /// There is no other way (O7): a data area with no header before it is
 /// own by shard 0 or by its distance, which is 0. Past these, nothing
@@ -341,19 +438,26 @@ fn stands_as_own(
 }
 
 /// The greatest distance from a set's `P` to its data area at which the
-/// set is own by that alone (spec L 3.5.5 O1c). It is the longest `RR`
-/// service header its fields allow: 18 bytes and three vints, two sizes
-/// of at most ten bytes each and a percentage of at most two. A set
+/// set is own by that alone (spec L 3.5.5 O1c, raised from 40 to 48 on
+/// 19 Nov 2026). A clear `RR` service header is at most 40 bytes: 18 and
+/// three vints, two sizes of at most ten bytes each and a percentage of
+/// at most two. Behind enciphered headers the data area stands 16 bytes
+/// of IV and two 16 byte blocks behind `P`, 48, for every data area
+/// under 2^42 bytes; at 40 such a set with its archive encryption header
+/// and shard 0 both damaged failed every test (bug sweep REC-2). A set
 /// carried in a stored member stands at least 51 bytes from its `P`: a
 /// signature, a main header and the member's own file header come to 33
 /// at the least, and the carried archive's `RR` header to 18.
-const OWN_GAP_MAX: u64 = 40;
+const OWN_GAP_MAX: u64 = 48;
 
 /// Whether the block right behind the signature is an archive encryption
 /// header (spec L 3.5.5 O6, point 1): its type field reads 4, which is
-/// what a passing CRC32 and a failing one both leave to ask. The
-/// signature itself is not read: the reference mends such a volume with
-/// a signature bit changed, and this is what lets it.
+/// what a passing CRC32 and a failing one both leave to ask. "Reads 4" is
+/// either reading: the byte at file offset 13, where a one byte size
+/// field puts the type, or the type read where the size vint as it
+/// parses says it stands. The signature itself is not read: the
+/// reference mends such a volume with a signature bit changed, and this
+/// is what lets it.
 fn headers_enciphered(src: &dyn RangeSource) -> bool {
     use crate::read::detect::SIG_RAR5;
     use crate::read::rar5::TYPE_ENCRYPTION;
@@ -363,9 +467,18 @@ fn headers_enciphered(src: &dyn RangeSource) -> bool {
     let Ok(got) = read_at_most(src, SIG_RAR5.len() as u64, &mut prefix) else {
         return false;
     };
+    let prefix = &prefix[..got];
+    // File offset 13: the signature's 8 bytes, the CRC field's 4, one
+    // byte of size.
+    if prefix
+        .get(5)
+        .is_some_and(|&byte| u64::from(byte) == TYPE_ENCRYPTION)
+    {
+        return true;
+    }
     let mut next = 4usize;
-    crate::read::vint::read(&prefix[..got], &mut next).is_some()
-        && crate::read::vint::read(&prefix[..got], &mut next) == Some(TYPE_ENCRYPTION)
+    crate::read::vint::read(prefix, &mut next).is_some()
+        && crate::read::vint::read(prefix, &mut next) == Some(TYPE_ENCRYPTION)
 }
 
 /// Where the RAR 5 service header at `at` ends, by its size and type
@@ -397,6 +510,11 @@ fn shard_0_fits(src: &dyn RangeSource, budget: &mut Budget, records: &[Record]) 
     };
     let (at, real) = slice(&record.plan, 0, 0);
     if at != 0 || !budget.take(real, 0) {
+        return false;
+    }
+    // Its table and the slice are held together; past the limit the set
+    // is not shown own here, and the scan reports the refusal.
+    if !budget.hold(8 * u64::from(record.plan.k) + real) {
         return false;
     }
     let Ok(table) = rr5::read_table(src, record) else {
@@ -435,6 +553,9 @@ fn walk(
         if !budget.take(candidate.len, found.len()) {
             return Ok(());
         }
+        if !budget.hold(candidate.len) {
+            return budget.refused();
+        }
         body.clear();
         body.resize(candidate.len as usize, 0);
         read_exact_at(src, at, &mut body)?;
@@ -444,6 +565,8 @@ fn walk(
         found.push(record);
         at += candidate.len;
     }
+    // The walk's body is not held through the scan's window.
+    drop(body);
     if at < area.end {
         scan_range(src, at + 1..area.end, budget, found)?;
     }
@@ -460,12 +583,16 @@ fn scan_range(
 ) -> Result<()> {
     let end = range.end;
     // One window, one record buffer: the only per-volume allocations.
-    let mut window = vec![0u8; WINDOW];
+    let window_len = budget.window;
+    if !budget.hold(window_len as u64) {
+        return budget.refused();
+    }
+    let mut window = vec![0u8; window_len];
     let mut body: Vec<u8> = Vec::new();
 
     let mut at = range.start;
     'windows: while at < end {
-        let want = (end - at).min(WINDOW as u64) as usize;
+        let want = (end - at).min(window_len as u64) as usize;
         let got = read_at_most(src, at, &mut window[..want])?;
         if got < MARKER.len() {
             break;
@@ -488,6 +615,9 @@ fn scan_range(
             if !budget.take(candidate.len, found.len()) {
                 // Past the budget the scan stops with what it has.
                 break 'windows;
+            }
+            if !budget.hold(window_len as u64 + candidate.len) {
+                return budget.refused();
             }
             body.clear();
             body.resize(candidate.len as usize, 0);
@@ -588,20 +718,10 @@ fn anchor(found: Vec<Record>, own: &mut dyn FnMut(&[Record], u64) -> bool) -> Re
     // group-0 record is gone and there is no way to tell which group's
     // parity these records hold. Repairing one group from another group's
     // parity would write plausible wrong bytes, so the scan refuses.
-    for skipped in 1..plan.group_count {
-        let Some(earlier) = start.checked_sub(plan.group_prefix(skipped)) else {
-            break;
-        };
-        // The shift grows with every group, so once it has passed `P` no
-        // later one can come back inside.
-        if earlier < plan.protected {
-            break;
-        }
-        if explained(earlier) >= here {
-            return Err(Error::new(ErrorKind::Recovery(
-                RecoveryFailure::RecoveryDamaged,
-            )));
-        }
+    if ambiguous(&plan, &records, start, here) {
+        return Err(Error::new(ErrorKind::Recovery(
+            RecoveryFailure::RecoveryDamaged,
+        )));
     }
 
     // Keep what the chosen start explains, with the group its POSITION
@@ -633,7 +753,79 @@ fn anchor(found: Vec<Record>, own: &mut dyn FnMut(&[Record], u64) -> bool) -> Re
     Ok(Found {
         plan,
         records: kept,
+        peak: 0,
     })
+}
+
+/// Whether a start `s` whole groups earlier than `start`, for some `s` from
+/// 1 while that start is still at or past `P`, explains at least `here`
+/// of `records` (the ambiguity of 3.5.5 that `anchor` refuses).
+///
+/// Asked one shift at a time this is one pass over the records per GROUP,
+/// and the group count is a declared field: a single record naming the
+/// last group of a plan with billions of groups held the scan for hours
+/// after reading a few hundred bytes. So it is asked per RECORD instead.
+/// For `s` below the group count a shift of `s` groups is `s` strides,
+/// and a record of row `r` at `q` strides from row `r`'s start is
+/// explained exactly when group `q + s` exists and has the record's
+/// length: one run of shifts per record. The most runs covering one shift
+/// is the most records any earlier start explains.
+fn ambiguous(plan: &Rr5Plan, records: &[Record], start: u64, here: usize) -> bool {
+    let stride = u64::from(plan.header) + GROUP_MAX;
+    // Shifts 1..=most keep the start at or past `P`. Below the group
+    // count `group_prefix(s)` is `s` strides, since `(G - 1) * 65,536`
+    // is short of `G`'s shard length.
+    let most = (plan.group_count - 1).min(start.saturating_sub(plan.protected) / stride);
+    if most == 0 {
+        return false;
+    }
+    if here == 0 {
+        return true;
+    }
+    let groups = i128::from(plan.group_count);
+    let last_len = plan.group_len(plan.group_count - 1);
+    let mut events: Vec<(i128, i32)> = Vec::new();
+    for record in records {
+        let parity = record.len.saturating_sub(u64::from(plan.header));
+        // The groups a record of this length may stand in.
+        let (low, high) = if parity == GROUP_MAX {
+            (
+                0,
+                if last_len == GROUP_MAX {
+                    groups - 1
+                } else {
+                    groups - 2
+                },
+            )
+        } else if parity == last_len {
+            (groups - 1, groups - 1)
+        } else {
+            continue;
+        };
+        let q = i128::from(record.offset)
+            - i128::from(start)
+            - i128::from(record.row) * i128::from(plan.span);
+        if q.rem_euclid(i128::from(stride)) != 0 {
+            continue;
+        }
+        let q = q.div_euclid(i128::from(stride));
+        // Group `q + s` must lie in `low..=high`.
+        let from = (low - q).max(1);
+        let to = (high - q).min(i128::from(most));
+        if from <= to {
+            events.push((from, 1));
+            events.push((to + 1, -1));
+        }
+    }
+    events.sort_unstable();
+    let mut covering = 0i64;
+    for (_, step) in events {
+        covering += i64::from(step);
+        if covering >= here as i64 {
+            return true;
+        }
+    }
+    false
 }
 
 /// The (row, group) a position `relative` to the data area's start would
@@ -677,11 +869,8 @@ pub(crate) fn slice(plan: &Rr5Plan, j: u16, group: u64) -> (u64, u64) {
 /// read the headers first: the arm the header path is held to.
 #[cfg(test)]
 pub(crate) fn scan_whole(src: &dyn RangeSource) -> Result<Found> {
-    let volume = length(src);
-    let mut budget = Budget {
-        cap: (volume.saturating_mul(4)).max(HASH_FLOOR),
-        hashed: 0,
-    };
+    let volume = length(src)?;
+    let mut budget = Budget::new(volume, u64::MAX);
     let mut found = Vec::new();
     scan_range(src, 0..volume, &mut budget, &mut found)?;
     anchor(found, &mut |records, start| {
@@ -742,5 +931,124 @@ mod tests {
         let file = small();
         let short = &file[..AREA.start as usize + 100];
         assert_eq!(record_area(&short, short.len() as u64), None);
+    }
+}
+
+/// Declared group counts far past anything a real volume holds: the
+/// ambiguity check of `anchor` is per record, not per group.
+#[cfg(test)]
+mod declared_group_count {
+    use super::*;
+
+    fn plan(k: u16, m: u16, shard_len: u64) -> Rr5Plan {
+        Rr5Plan::declared(k, m, shard_len, shard_len * u64::from(k)).expect("a valid plan")
+    }
+
+    fn record(plan: Rr5Plan, row: u16, group: u64, start: u64) -> Record {
+        Record {
+            plan,
+            row,
+            group,
+            offset: start + plan.position(row, group),
+            len: u64::from(plan.header) + plan.group_len(group),
+        }
+    }
+
+    /// The check as it was, one shift at a time: the reference the
+    /// per-record form is held to.
+    fn ambiguous_by_shift(plan: &Rr5Plan, records: &[Record], start: u64, here: usize) -> bool {
+        let explained = |base: u64| -> usize {
+            records
+                .iter()
+                .filter(|record| {
+                    record
+                        .offset
+                        .checked_sub(base)
+                        .and_then(|relative| decompose(plan, relative))
+                        .is_some_and(|(row, group)| {
+                            row == record.row
+                                && record.len - u64::from(plan.header) == plan.group_len(group)
+                        })
+                })
+                .count()
+        };
+        for skipped in 1..plan.group_count {
+            let Some(earlier) = start.checked_sub(plan.group_prefix(skipped)) else {
+                break;
+            };
+            if earlier < plan.protected {
+                break;
+            }
+            if explained(earlier) >= here {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn the_per_record_check_answers_as_the_per_shift_one() {
+        let mut seed = 0x6c_1c_u64;
+        let mut next = move |bound: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        let mut disagreements = 0;
+        let mut ambiguous_seen = 0;
+        for _ in 0..4_000 {
+            let k = 1 + next(3) as u16;
+            let m = 1 + next(4) as u16;
+            // Whole and partial last groups both.
+            let shard_len = 2 * (1 + next(5 * GROUP_MAX / 2));
+            let plan = plan(k, m, shard_len);
+            let stride = u64::from(plan.header) + GROUP_MAX;
+            let start = plan.protected + next(plan.group_count + 2) * stride + next(3) * 2;
+            let mut records = Vec::new();
+            for _ in 0..1 + next(6) {
+                let row = next(u64::from(m)) as u16;
+                let group = next(plan.group_count);
+                let mut one = record(plan, row, group, start);
+                // Some records sit off the grid or carry a wrong length.
+                match next(8) {
+                    0 => one.offset += 2,
+                    1 => one.len -= 2,
+                    2 => one.offset = one.offset.saturating_sub(stride),
+                    _ => {}
+                }
+                records.push(one);
+            }
+            for here in 0..=records.len() {
+                let fast = ambiguous(&plan, &records, start, here);
+                let slow = ambiguous_by_shift(&plan, &records, start, here);
+                disagreements += usize::from(fast != slow);
+                ambiguous_seen += usize::from(slow);
+            }
+        }
+        assert_eq!(disagreements, 0);
+        assert!(
+            ambiguous_seen > 100,
+            "only {ambiguous_seen} ambiguous cases drawn"
+        );
+    }
+
+    #[test]
+    fn one_record_of_the_last_of_billions_of_groups_is_judged_at_once() {
+        // k = 1, a shard of 2^50 bytes: 2^34 groups. One record, the last
+        // group's, its data area as far past `P` as the groups reach.
+        let plan = plan(1, 1, 1 << 50);
+        let stride = u64::from(plan.header) + GROUP_MAX;
+        let start = plan.protected + (plan.group_count - 1) * stride;
+        let records = vec![record(plan, 0, plan.group_count - 1, start)];
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = anchor(records, &mut |_, _| true).map(|found| found.records.len());
+            let _ = tx.send(answer);
+        });
+        let answer = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("anchor still running after 10 s");
+        assert_eq!(answer.unwrap(), 1);
     }
 }

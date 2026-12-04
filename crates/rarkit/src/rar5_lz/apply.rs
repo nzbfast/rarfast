@@ -173,8 +173,16 @@ impl Rar5Lz {
                 done = true;
                 // WHERE THE SERIAL ARM WOULD HAVE STOPPED READING, which
                 // is what `ahead::Ahead::give` checks the lane's carried
-                // table set against (see that module's header).
-                work.done_at = Some(index);
+                // table set against (see that module's header). A member
+                // whose decode ended on tables that did not read past its
+                // declared end DROPPED the set in force (SPEC-H2 3.1), and
+                // no lane carries "no set": the run behind it is poisoned
+                // by leaving `done_at` unset, so the member after it is
+                // decoded serially and fails `EmptyTable` as it does at
+                // -mt1, rather than under the set the lane carried.
+                if self.current.is_some() {
+                    work.done_at = Some(index);
+                }
                 break;
             }
         }
@@ -443,7 +451,6 @@ impl Rar5Lz {
             if self.tables_failed_past_end(
                 plan.blocks[index].carries_tables(),
                 handed,
-                tape.steps.is_empty(),
                 unpacked,
                 &failed,
             ) {
@@ -461,10 +468,13 @@ impl Rar5Lz {
     }
 
     /// A block wholly PAST the declared end whose TABLES do not read (no
-    /// set was handed over for it, or a table its first symbol needs was
-    /// read empty) applied nothing: the member's decode ends there and it
-    /// passes, and the set in force is DROPPED (SPEC-H2 3.1, the bullet of
-    /// 28 Sep 2026), as the serial walk answers it. Answers whether that
+    /// set was handed over for it, or a symbol was read from its EMPTY
+    /// MAIN table, [`member::main_read_empty`]) applied nothing: the
+    /// member's decode ends there and it passes, and the set in force is
+    /// DROPPED (SPEC-H2 3.1, the bullet of 28 Sep 2026), as the serial
+    /// walk answers it. Any other failure there is a symbol's, which
+    /// [`Rar5Lz::surplus_tail`] answers as the block's end with the set
+    /// kept, whatever the tape applied before it. Answers whether that
     /// is what `failed` is, having dropped the set. Before this a table
     /// cut by its block's end passed in [`Rar5Lz::apply_one`] and the walk
     /// went on under the stale set, and any other failed the member.
@@ -481,14 +491,16 @@ impl Rar5Lz {
         &mut self,
         has_tables: bool,
         handed: bool,
-        applied_nothing: bool,
         unpacked: u64,
         failed: &Result<()>,
     ) -> bool {
         let dropped = has_tables
-            && applied_nothing
             && self.window.produced() >= unpacked
-            && (!handed || member::empty_table(failed));
+            && (!handed
+                || self
+                    .current
+                    .as_ref()
+                    .is_some_and(|tables| member::main_read_empty(tables, failed)));
         if dropped {
             self.release_tables();
         }

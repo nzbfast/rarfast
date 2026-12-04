@@ -36,6 +36,7 @@
     allow(dead_code)
 )]
 
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use super::super::bits::BitReader;
@@ -49,8 +50,8 @@ use super::super::{
     SYMBOL_REPEAT_BASE, SYMBOL_REPEAT_LAST,
 };
 use super::{
-    flush_run, push_after, tape_kind, BlockTape, LazyDecodeTables, Plan, Region, TapeOp, FAR_LIST,
-    LIST_KNOB, OWN_SETS_MOST, OWN_TABLES,
+    close_room, flush_run, open_room, push_after, tape_kind, BlockTape, LazyDecodeTables, Plan,
+    Region, TapeOp, FAR_LIST, LIST_KNOB, OWN_SETS_MOST, OWN_TABLES,
 };
 use crate::carry::c_lz::codec::rar50::{
     lut_entry_is_literal, HUFF_LUT_LITERAL_BIT, TAPE_LITS_CAP, TAPE_OPS_CAP,
@@ -67,7 +68,7 @@ use crate::Result;
 pub(crate) mod census {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    pub(crate) const NAMES: [&str; 17] = [
+    pub(crate) const NAMES: [&str; 21] = [
         "regions-gap",
         "regions-other",
         "bulk-whole",
@@ -85,12 +86,16 @@ pub(crate) mod census {
         "lanes-gap-full",
         "lanes-other-full",
         "lanes-none-after-part",
+        "packet-whole",
+        "packet-part",
+        "packet-none",
+        "packet-codes",
     ];
-    static TOTAL: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+    static TOTAL: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 
     /// One region's counts, in [`NAMES`]' order.
     #[derive(Default)]
-    pub(crate) struct Tally(pub(crate) [u64; 17]);
+    pub(crate) struct Tally(pub(crate) [u64; 21]);
 
     impl Drop for Tally {
         fn drop(&mut self) {
@@ -198,9 +203,14 @@ fn build_held(bits: &mut BitReader<'_>, algorithm: u8) -> Result<Arc<Tables>> {
             Some(at) => own.held.swap_remove(at),
             None => Arc::new(Tables::default()),
         };
-        let read = Arc::get_mut(&mut tables)
-            .expect("a fresh set, or a held set nothing else holds")
-            .read(bits, algorithm, &mut own.scratch);
+        let set = Arc::get_mut(&mut tables).expect("a fresh set, or a held set nothing else holds");
+        let read = set.read(bits, algorithm, &mut own.scratch);
+        // THE PAIR LOOKUP, as `tape::build_own` fills it: a set this builds
+        // and the gate refuses is decoded by the tape's own regions, which
+        // read it ([`super::super::tables::Pairs`]).
+        if read.is_ok() && super::super::tables::pairs_pay(bits.remaining()) {
+            set.fill_pairs(BATCH_GATE);
+        }
         if own.held.len() < OWN_SETS_MOST {
             own.held.push(Arc::clone(&tables));
         }
@@ -366,7 +376,59 @@ fn batched_symbols<const CAPPED: bool>(
     const TAKEN: u32 = HUFF_LUT_LITERAL_BIT | 8;
     let mut literal_run = 0usize;
     let fold = super::fold();
-    if !CAPPED && batched_region(tables, &mut bits, tape, &mut literal_run) == Region::Stopped {
+    // THE PACKET'S INSTANCE OF THE REGION (aarch64), chosen once a block: a
+    // table with a packet takes [`packet_region`], OUT OF LINE, and every
+    // other the `<false>` instance inlined here, which is the region
+    // without packets, so a block that cannot take one pays nothing for
+    // them. A packet tested for on every turn of one shared loop cost 4.5
+    // percent more instructions where none was taken (one more value held
+    // across the loop, and the region's flags went to the stack), and the
+    // two instances inlined side by side still cost 1.5 to 2 percent there
+    // (counted 10 and 11 Nov 2026).
+    #[cfg(all(target_arch = "aarch64", feature = "parallel"))]
+    let stopped = !CAPPED
+        && match super::packet::Packet::of(&tables.main) {
+            Some(packet) => {
+                let (region, after, run) = packet_region(tables, bits, tape, literal_run, &packet);
+                bits = after;
+                literal_run = run;
+                region
+            }
+            None => batched_region::<false>(tables, &mut bits, tape, &mut literal_run, None),
+        } == Region::Stopped;
+    // On x86-64 the same choice, with the form detection found
+    // (`packet::form`): a packet of form `F` exists only where the CPU has
+    // `F`'s features, and its region instance is compiled for them.
+    #[cfg(all(target_arch = "x86_64", feature = "parallel"))]
+    let stopped = !CAPPED && {
+        use super::packet::{form, Packet, AVX2, NONE};
+        let mut stood = None;
+        if form() == AVX2 {
+            if let Some(packet) = Packet::<AVX2>::of(&tables.main) {
+                // SAFETY: a `Packet<AVX2>` is made only where the CPU has
+                // AVX2 (`packet::x86`), the instance's one feature.
+                #[allow(unsafe_code)]
+                let (region, after, run) =
+                    unsafe { packet_region_avx2(tables, bits, tape, literal_run, &packet) };
+                stood = Some((region, after, run));
+            }
+        }
+        match stood {
+            Some((region, after, run)) => {
+                bits = after;
+                literal_run = run;
+                region
+            }
+            None => batched_region::<NONE>(tables, &mut bits, tape, &mut literal_run, None),
+        }
+    } == Region::Stopped;
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        feature = "parallel"
+    )))]
+    let stopped =
+        !CAPPED && batched_region(tables, &mut bits, tape, &mut literal_run) == Region::Stopped;
+    if stopped {
         return;
     }
     while !bits.at_end() {
@@ -452,11 +514,20 @@ fn batched_symbols<const CAPPED: bool>(
 /// is `#[inline(always)]`, so a second caller cannot outline it (the
 /// module note's reason for its copies).
 #[inline(always)]
-fn batched_region(
+fn batched_region<
+    #[cfg(all(target_arch = "aarch64", feature = "parallel"))] const P: bool,
+    #[cfg(all(target_arch = "x86_64", feature = "parallel"))] const F: u8,
+>(
     tables: &Tables,
     bits: &mut BitReader<'_>,
     tape: &mut BlockTape,
     literal_run: &mut usize,
+    #[cfg(all(target_arch = "aarch64", feature = "parallel"))] packet: Option<
+        &super::packet::Packet,
+    >,
+    #[cfg(all(target_arch = "x86_64", feature = "parallel"))] packet: Option<
+        &super::packet::Packet<F>,
+    >,
 ) -> Region {
     let shortest = tables.main.shortest_literal() as usize;
     let fast_end = bits.fast_end();
@@ -473,9 +544,13 @@ fn batched_region(
     } = tape;
     let base = literals.len();
     let room = bits.remaining() / shortest + 1;
-    literals.resize(base + room, 0);
+    // The room is unwritten and every way out closes it where the cursor
+    // stands (`tape::decode::open_room`, `close_room`). Each step below
+    // writes a slot before the cursor moves past it (the lane pass's eight
+    // byte store, the packet's sixteen, the bulk step's run, the scalar
+    // step's one), which is the SAFETY of each close.
     let end = base + room;
-    let mut lits: &mut [u8] = &mut literals[base..end];
+    let mut lits: &mut [MaybeUninit<u8>] = open_room(literals, room);
     let mut run_start = base - *literal_run;
     let fold = super::fold();
     let lut = &*tables.main.lut;
@@ -487,6 +562,21 @@ fn batched_region(
     // eight bit literal, so the same step reads the codes as the literals
     // themselves, with no escape to find (`DecodeTable::serial_full_byte`).
     let full = gap.is_none() && tables.main.serial_full_byte();
+    // THE SIXTEEN-CODE PACKET (aarch64), for every other admitted table:
+    // in front of each seven-lane pass, sixteen fields at once, the
+    // leading literal codes taken (`tape::packet`), in the `P` instance
+    // only. The two shapes above keep their bulk step, which takes up to
+    // 256 codes a step, and have no packet (`Packet::of`).
+    #[cfg(all(target_arch = "aarch64", feature = "parallel"))]
+    let packet = if P { packet } else { None };
+    // On x86-64 the instance of no form (`NONE`) is the region without
+    // packets.
+    #[cfg(all(target_arch = "x86_64", feature = "parallel"))]
+    let packet = if F == super::packet::NONE {
+        None
+    } else {
+        packet
+    };
     #[cfg(feature = "lane-census")]
     let mut tally = census::Tally::default();
     // Whether the turn before was a lane pass that took one to six codes.
@@ -540,6 +630,71 @@ fn batched_region(
             // 12 Oct 2026), so what that loop does not read need not be
             // held for it.
             let run = loop {
+                // A PACKET takes the leading literal codes of the next
+                // sixteen fields, and where fewer than sixteen it stands on
+                // the code that stopped it, which no lane takes either: the
+                // scalar step reads it, as after a pass cut short. Every
+                // field is inside the region: the reader's byte is below
+                // `fast_end`, 32 bytes short of the payload's end, and the
+                // packet reads 17 bytes from it and takes at most 16, so
+                // its codes are under the block's limit (`nbits >= 8 * len
+                // - 7`) and the seek's refill is inside the slice.
+                //
+                // THE TRADE, counted 10 Nov 2026 at one worker on aarch64
+                // against the build before the packet: on real media a
+                // fifth fewer cycles and over a third fewer instructions;
+                // on media-like bytes with a match every ten steps (the
+                // most match-heavy blocks the batch's gate admits) 15
+                // percent fewer instructions and about 2 percent MORE
+                // cycles, a packet's chain of dependent steps (the compare's
+                // answer back to a general register before the reader can
+                // move) being longer than a pass's where runs are two or
+                // three literals long. Packets only after a full pass, or
+                // tables loaded per packet rather than held in registers,
+                // levelled those cycles and gave back 5 to 9 points of the
+                // media gain, the second with 3 percent more instructions.
+                #[cfg(all(
+                    any(target_arch = "aarch64", target_arch = "x86_64"),
+                    feature = "parallel"
+                ))]
+                if let Some(packet) = packet {
+                    if lits.len() >= super::packet::PACKET {
+                        use super::packet::{PACKET, PACKET_BYTES};
+                        let pos = bits.position();
+                        let at = pos >> 3;
+                        let src: &[u8; PACKET_BYTES] = bits.payload()[at..at + PACKET_BYTES]
+                            .try_into()
+                            .expect("seventeen bytes");
+                        let cursor = std::mem::take(&mut lits);
+                        let (head, _) = cursor.split_first_chunk_mut::<PACKET>().expect("room");
+                        // The packet writes all sixteen bytes, of which the
+                        // cursor moves past `count`.
+                        let mut taken = [0u8; PACKET];
+                        let count = packet.take(src, (pos & 7) as u32, &mut taken);
+                        head.write_copy_of_slice(&taken);
+                        lits = &mut cursor[count..];
+                        #[cfg(feature = "lane-census")]
+                        {
+                            tally.0[17 + usize::from(count < PACKET) + usize::from(count == 0)] +=
+                                1;
+                            tally.0[20] += count as u64;
+                            part = false;
+                        }
+                        #[cfg(test)]
+                        super::packet::TAKEN.set(super::packet::TAKEN.get() + count as u64);
+                        if count == 0 {
+                            break 0;
+                        }
+                        bits.seek_in_region(pos + 8 * count);
+                        if count < PACKET {
+                            break count;
+                        }
+                        if bits.next_byte() >= fast_end {
+                            continue 'turn;
+                        }
+                        continue;
+                    }
+                }
                 bits.ensure_in_region(56);
                 let window = bits.window_in_region();
                 let mut taken = 0u32;
@@ -564,7 +719,8 @@ fn batched_region(
                     break 0;
                 }
                 let cursor = std::mem::take(&mut lits);
-                cursor[..8].copy_from_slice(&bytes.to_le_bytes());
+                // Eight bytes written, `run` (at most seven) moved past.
+                cursor[..8].write_copy_of_slice(&bytes.to_le_bytes());
                 lits = &mut cursor[run..];
                 bits.advance_wide_in_region(8 * run as u32);
                 if run < BATCH_WIDTH {
@@ -594,7 +750,11 @@ fn batched_region(
             Ok(entry) => entry,
             Err(err) => {
                 let at = end - lits.len();
-                literals.truncate(at);
+                // SAFETY: the cursor stands at `at`, past written slots only.
+                #[allow(unsafe_code)]
+                unsafe {
+                    close_room(literals, at);
+                }
                 flush_run(ops, at - run_start);
                 *literal_run = 0;
                 *failure = Some(err);
@@ -609,11 +769,17 @@ fn batched_region(
             let byte = lut_symbol(entry) as u8;
             match std::mem::take(&mut lits).split_first_mut() {
                 Some((slot, rest)) => {
-                    *slot = byte;
+                    slot.write(byte);
                     lits = rest;
                 }
                 None => {
                     debug_assert!(false, "a literal past the region's bound");
+                    // SAFETY: the cursor is used up, so it wrote every slot
+                    // to `end`.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        close_room(literals, end);
+                    }
                     literals.push(byte);
                     *literal_run = end + 1 - run_start;
                     bits.leave_fast_region();
@@ -634,14 +800,22 @@ fn batched_region(
                 run_start = at;
             }
             Ok(Err(after_main)) => {
-                literals.truncate(at);
+                // SAFETY: the cursor stands at `at`, past written slots only.
+                #[allow(unsafe_code)]
+                unsafe {
+                    close_room(literals, at);
+                }
                 flush_run(ops, at - run_start);
                 *literal_run = 0;
                 *parked_at = Some(after_main - (entry & 0xff) as usize);
                 return Region::Stopped;
             }
             Err(err) => {
-                literals.truncate(at);
+                // SAFETY: the cursor stands at `at`, past written slots only.
+                #[allow(unsafe_code)]
+                unsafe {
+                    close_room(literals, at);
+                }
                 flush_run(ops, at - run_start);
                 *literal_run = 0;
                 *failure = Some(err);
@@ -650,10 +824,57 @@ fn batched_region(
         }
     };
     let at = end - lits.len();
-    literals.truncate(at);
+    // SAFETY: the cursor stands at `at`, past written slots only.
+    #[allow(unsafe_code)]
+    unsafe {
+        close_room(literals, at);
+    }
     *literal_run = at - run_start;
     bits.leave_fast_region();
     region
+}
+
+/// The batched region WITH the sixteen-code packet (aarch64), a function of
+/// its own so that `batched_symbols` keeps one region inlined, the one
+/// without packets. The reader and the literal run go in and come back BY
+/// VALUE: a `&mut` to the caller's reader would put its address out of
+/// line, and the caller's loops would keep it in memory (`bits.rs`'s note
+/// at `seek_batched`).
+#[cfg(all(target_arch = "aarch64", feature = "parallel"))]
+#[inline(never)]
+fn packet_region<'a>(
+    tables: &Tables,
+    mut bits: BitReader<'a>,
+    tape: &mut BlockTape,
+    mut literal_run: usize,
+    packet: &super::packet::Packet,
+) -> (Region, BitReader<'a>, usize) {
+    let region = batched_region::<true>(tables, &mut bits, tape, &mut literal_run, Some(packet));
+    (region, bits, literal_run)
+}
+
+/// The batched region with the AVX2 packet (x86-64): as the aarch64
+/// [`packet_region`], compiled for AVX2 so the packet's AVX2 body inlines
+/// into its loop. Called only with a `Packet<AVX2>`, which exists only
+/// where the CPU has AVX2.
+#[cfg(all(target_arch = "x86_64", feature = "parallel"))]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn packet_region_avx2<'a>(
+    tables: &Tables,
+    mut bits: BitReader<'a>,
+    tape: &mut BlockTape,
+    mut literal_run: usize,
+    packet: &super::packet::Packet<{ super::packet::AVX2 }>,
+) -> (Region, BitReader<'a>, usize) {
+    let region = batched_region::<{ super::packet::AVX2 }>(
+        tables,
+        &mut bits,
+        tape,
+        &mut literal_run,
+        Some(packet),
+    );
+    (region, bits, literal_run)
 }
 
 /// What one bulk step left.
@@ -719,7 +940,7 @@ const _: () = assert!(BULK.is_multiple_of(CODE_PASS));
 fn bulk_literals<const FULL: bool>(
     bits: &mut BitReader<'_>,
     hole: u8,
-    lits: &mut &mut [u8],
+    lits: &mut &mut [MaybeUninit<u8>],
 ) -> Bulk {
     let data = bits.payload();
     let pos = bits.position();
@@ -785,14 +1006,15 @@ fn bulk_literals<const FULL: bool>(
     if k == 0 {
         return Bulk::Escape;
     }
+    // Every one of the `k` slots the cursor moves past is written here.
     let cursor = std::mem::take(lits);
     let (head, rest) = cursor.split_at_mut(k);
     if FULL {
-        head.copy_from_slice(&codes[..k]);
+        head.write_copy_of_slice(&codes[..k]);
     } else {
         for (slot, &code) in head.iter_mut().zip(&codes[..k]) {
             // `code <= 254`, so the sum cannot wrap.
-            *slot = code + u8::from(code >= hole);
+            slot.write(code + u8::from(code >= hole));
         }
     }
     *lits = rest;
@@ -1074,6 +1296,284 @@ mod bulk_tests {
             }
         }
         assert!(literals_seen > 8 * 30_000, "only {literals_seen} literals");
+    }
+
+    /// Runs `body` once a packet form, told whether packets run: on
+    /// aarch64 once, with the NEON packet; on x86-64 under each form this
+    /// CPU has (`packet::x86::tests::forms`), first the region without
+    /// packets (`NONE`: the scalar path forced on), then AVX2.
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        feature = "parallel"
+    ))]
+    fn each_form(mut body: impl FnMut(bool)) {
+        #[cfg(target_arch = "aarch64")]
+        body(true);
+        #[cfg(target_arch = "x86_64")]
+        for f in super::super::packet::x86::tests::forms() {
+            let _forced = super::super::packet::x86::tests::Forced::new(f);
+            body(f != super::super::packet::NONE);
+        }
+    }
+
+    /// THE PACKET'S REGION IS THE SCALAR DECODE (aarch64, x86-64 by form): main tables of
+    /// the media shape (most literals at eight bits, some at seven and
+    /// nine, the controls at nine to twelve, so neither bulk shape), blocks
+    /// literal-heavy (runs of hundreds) and match-heavy (a match, repeat or
+    /// filter every one to five literals), from every bit shift of the
+    /// symbols' start and with the payload's end damaged: the region with
+    /// packets gives the plain checked loop's tape and the scalar region's,
+    /// failures and parks included, and packets took codes.
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        feature = "parallel"
+    ))]
+    #[test]
+    fn the_packet_region_is_the_scalar_decode_literal_and_match_heavy() {
+        use super::super::packet::TAKEN;
+        each_form(|packets| {
+            let before = TAKEN.get();
+            let mut rng = rarkit_testdata::Seeded::new(0x7061_636b_6574_7265);
+            let mut cases = 0usize;
+            for (t, heavy) in (0..12).flat_map(|t| [(t, false), (t, true)]) {
+                let mut main = vec![0u8; MAIN_SYMBOLS];
+                let mut order: Vec<usize> = (0..256).collect();
+                for i in (1..256).rev() {
+                    order.swap(i, rng.below(i as u64 + 1) as usize);
+                }
+                // On aarch64 8 at seven bits, 200 at eight, 48 at nine
+                // (0.9375 of the space); on x86-64, whose batch gate is
+                // 240, 2 at seven, 242 at eight, 12 at nine (0.984); the
+                // controls at nine to twelve in what is left.
+                use super::super::packet::tests::{EIGHTS, SEVENS};
+                let sevens = if t % 3 == 0 { 0 } else { SEVENS };
+                for (rank, &symbol) in order.iter().enumerate() {
+                    main[symbol] = if rank < sevens {
+                        7
+                    } else if rank < SEVENS + EIGHTS {
+                        8
+                    } else {
+                        9
+                    };
+                }
+                main[256] = 12;
+                main[257] = 10;
+                main[258] = 11;
+                main[262..270].fill(10);
+                main[270] = 11;
+                let mut builder = BlockBuilder::default();
+                builder.main = main.clone();
+                // Under the test build's caps (1,024 operations, 16 KiB of
+                // literals), which park the checked loop and not the region.
+                let mut literals = 0usize;
+                let mut controls = 0usize;
+                while literals < 9_000 && controls < 900 {
+                    controls += 1;
+                    let run = if heavy {
+                        1 + rng.below(5) as usize
+                    } else {
+                        rng.below(700) as usize
+                    };
+                    for _ in 0..run {
+                        builder.literal(order[rng.below(256) as usize] as u8);
+                    }
+                    literals += run;
+                    match rng.below(5) {
+                        0 => builder.repeat_last(),
+                        1 => builder.fresh(rng.below(8) as usize, 0, rng.below(4) as usize, 0),
+                        2 => builder.repeat(0, 3, 0),
+                        3 if !heavy || rng.below(8) == 0 => {
+                            builder.filter(rng.below(200) as u32, 16, 1, 0)
+                        }
+                        _ => {}
+                    }
+                }
+                let original = builder.finish(true, true);
+                let mut plan = Plan::default();
+                tape::plan(&original, false, &mut plan).expect("a sound block chain");
+                let (tables, from, admitted) = tables_of(&plan, &original, 0, 0).expect("tables");
+                assert!(admitted, "table {t}: the batch gate admits the shape");
+                assert_eq!(tables.main.serial_single_gap(), None);
+                assert!(!tables.main.serial_full_byte());
+                for damaged in [false, true] {
+                    let mut packed = original.clone();
+                    if damaged {
+                        let last = packed.len() - 1;
+                        packed[last] ^= 0x9d;
+                        packed[last - 7] ^= 0x73;
+                        packed[last / 2] ^= 0x41;
+                    }
+                    for shift in 0..8 {
+                        let what =
+                            format!("table {t} heavy {heavy} damaged {damaged} shift {shift}");
+                        let (region, checked, scalar) =
+                            three_tapes(&tables, &packed, &plan.blocks[0], from + shift);
+                        same(&region, &checked, &what);
+                        same(&scalar, &checked, &what);
+                        if shift == 0 && !damaged {
+                            assert!(region.failure.is_none(), "{what}");
+                        }
+                        cases += 1;
+                    }
+                }
+            }
+            assert_eq!(cases, 12 * 2 * 2 * 8);
+            let taken = TAKEN.get() - before;
+            if packets {
+                assert!(taken > 100_000, "packets took only {taken} codes");
+            } else {
+                assert_eq!(taken, 0, "the packet forced off");
+            }
+        });
+    }
+
+    /// THE GATE'S BOUNDARY IN THE REGION (by form): blocks whose tables
+    /// sit exactly at the packet's control-mass gate and one unit above it
+    /// (`packet::PACKET_MASS_MOST`), literal runs with fresh matches
+    /// between, from every start shift, intact and damaged: the region's
+    /// tape is the checked loop's and the scalar region's on both sides,
+    /// and only the table at the gate takes packets.
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        feature = "parallel"
+    ))]
+    #[test]
+    fn the_region_is_the_scalar_decode_on_both_sides_of_the_packet_gate() {
+        use super::super::packet::tests::{lengths_with_mass, of, MASS_EIGHTS};
+        use super::super::packet::{PACKET_MASS_MOST, TAKEN};
+        each_form(|packets| {
+            let mut rng = rarkit_testdata::Seeded::new(0x6761_7465_6d61_7373);
+            for mass in [PACKET_MASS_MOST, PACKET_MASS_MOST + 1] {
+                let before = TAKEN.get();
+                let mut builder = BlockBuilder::default();
+                builder.main = lengths_with_mass(mass);
+                let mut controls = 0;
+                while controls < 600 {
+                    for _ in 0..rng.below(40) {
+                        // Mostly the eight bit literals, now and then a ten.
+                        let byte = if rng.below(12) == 0 {
+                            (MASS_EIGHTS as u64 + rng.below(256 - MASS_EIGHTS as u64)) as u8
+                        } else {
+                            rng.below(MASS_EIGHTS as u64) as u8
+                        };
+                        builder.literal(byte);
+                    }
+                    builder.fresh(0, 0, rng.below(4) as usize, 0);
+                    controls += 1;
+                }
+                let original = builder.finish(true, true);
+                let mut plan = Plan::default();
+                tape::plan(&original, false, &mut plan).expect("a sound block chain");
+                let (tables, from, admitted) = tables_of(&plan, &original, 0, 0).expect("tables");
+                assert!(admitted, "mass {mass}: the batch gate admits the shape");
+                assert_eq!(tables.main.control_mass(), mass);
+                assert_eq!(of(&tables.main), mass <= PACKET_MASS_MOST, "mass {mass}");
+                for damaged in [false, true] {
+                    let mut packed = original.clone();
+                    if damaged {
+                        let last = packed.len() - 1;
+                        packed[last / 2] ^= 0x5a;
+                    }
+                    for shift in 0..8 {
+                        let what = format!("mass {mass} damaged {damaged} shift {shift}");
+                        let (region, checked, scalar) =
+                            three_tapes(&tables, &packed, &plan.blocks[0], from + shift);
+                        same(&region, &checked, &what);
+                        same(&scalar, &checked, &what);
+                    }
+                }
+                let taken = TAKEN.get() - before;
+                assert_eq!(
+                    taken > 0,
+                    packets && mass <= PACKET_MASS_MOST,
+                    "mass {mass}: {taken}"
+                );
+            }
+        });
+    }
+
+    /// RAR-MADE BLOCKS BY PACKET ARE THE SCALAR DECODE (by form): a
+    /// literal-heavy and a match-heavy member over a media-like alphabet,
+    /// written by reference `rar` 7.23 at levels 3 and 5. Every block whose
+    /// tables the gate admits is decoded by the region with packets and by
+    /// the scalar region, each uncapped (the test build's caps park the
+    /// checked loop long before a real block ends), and the tapes are the
+    /// same; packets took codes. SKIPS BY NAME without `rar` on PATH.
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        feature = "parallel"
+    ))]
+    #[test]
+    fn rar_made_blocks_by_packet_are_the_scalar_decode() {
+        use super::super::super::container::members;
+        use super::super::packet::{tests as packet, TAKEN};
+        each_form(|packets| {
+            let inputs = [
+                (
+                    "literal.bin",
+                    packet::media_bytes(0x6c69_7473, 2 << 20, false),
+                ),
+                ("match.bin", packet::media_bytes(0x6d61_7463, 2 << 20, true)),
+            ];
+            let before = TAKEN.get();
+            let mut admitted_blocks = [0usize; 2];
+            for level in ["-m3", "-m5"] {
+                let Some(archive) =
+                    packet::rar_made(&format!("blocks{level}"), &inputs, &[level, "-s-"])
+                else {
+                    eprintln!("SKIPPED rar-made blocks by packet: reference rar is not on PATH");
+                    return;
+                };
+                for (m, member) in members(&archive).iter().enumerate() {
+                    assert!(member.method != 0, "{}: rar stored it", member.name);
+                    let mut plan = Plan::default();
+                    tape::plan(&member.packed, false, &mut plan).expect("a sound block chain");
+                    for index in 0..plan.blocks.len() {
+                        let (tables, from, admitted) =
+                            tables_of(&plan, &member.packed, member.algorithm, index)
+                                .expect("tables");
+                        if !admitted {
+                            continue;
+                        }
+                        admitted_blocks[m] += 1;
+                        let block = &plan.blocks[index];
+                        let mut region = BlockTape::default();
+                        if let Some(bits) =
+                            batched_from(&tables, &member.packed, block, from, &mut region)
+                        {
+                            batched_symbols::<false>(&tables, bits, &mut region);
+                        }
+                        let mut scalar = BlockTape::default();
+                        if let Some(bits) =
+                            tape::symbols_from(&tables, &member.packed, block, from, &mut scalar)
+                        {
+                            tape::decode_symbols::<false>(&tables, bits, &mut scalar);
+                        }
+                        let what = format!("{level} {} block {index}", member.name);
+                        same(&region, &scalar, &what);
+                        assert!(
+                            region.failure.is_none() && region.parked_at.is_none(),
+                            "{what}"
+                        );
+                    }
+                }
+            }
+            // On x86-64 (gate 240) no match-heavy rar-made block codes
+            // 240 literals in eight bits (none at a match one step in ten
+            // to one in fifty, counted on this alphabet), so only the
+            // literal member must reach the region there.
+            let must = if cfg!(target_arch = "x86_64") { 1 } else { 2 };
+            assert!(
+                admitted_blocks[..must].iter().all(|&n| n > 4),
+                "admitted blocks {admitted_blocks:?}"
+            );
+            let taken = TAKEN.get() - before;
+            if packets {
+                assert!(taken > 1 << 20, "packets took only {taken} codes");
+            } else {
+                assert_eq!(taken, 0, "the packet forced off");
+            }
+        });
     }
 
     /// THE ESCAPE SEARCH's answer at every place: a run of every length

@@ -45,4 +45,4 @@ codegen-units = 1
 
 # The commit this tree was exported from: `rarfast --version` prints it.
 [env]
-RARFAST_BUILD_COMMIT = "a2ed2900a9f91acc4b180caea86d203a4bf83b4e"
+RARFAST_BUILD_COMMIT = "83bc6087806952cced67876c987ec1decd34b3f6"

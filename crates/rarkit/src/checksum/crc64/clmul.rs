@@ -163,8 +163,14 @@ mod arm {
     const LANES: usize = 8;
     const STEP: usize = 16 * LANES;
 
+    /// PMULL and AES both: the kernels are compiled with
+    /// `target_feature(enable = "neon,aes")`, and Rust's contract for
+    /// such a function is that EVERY feature it enables is present. The
+    /// two are reported separately, so detecting PMULL alone did not
+    /// establish AES (NEON is baseline on aarch64).
     pub(super) fn supported() -> bool {
         std::arch::is_aarch64_feature_detected!("pmull")
+            && std::arch::is_aarch64_feature_detected!("aes")
     }
 
     pub(super) fn update(register: u64, input: &[u8]) -> u64 {

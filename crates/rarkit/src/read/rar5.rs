@@ -440,25 +440,21 @@ pub(crate) fn parse_file_into(
             // Spec F 3.2.6.4: a flags vint and the version number. A
             // number of 0 is no version (V4). Of two records the last
             // decides. A service is no file. A record too short to hold
-            // both fields states no version and the header is read on:
-            // unrar 7.23 tests such a member and the next `OK`
-            // (SWEEP3-08OCT-14, measured 9 Oct 2026). The header is not
-            // one a writer makes (`incoherent` below).
+            // both fields states no version and the header is read on,
+            // unsound (V8): unrar 7.23 tests such a member and the next
+            // `OK` (SWEEP3-08OCT-14, measured 9 Oct 2026). The header is
+            // not one a writer makes (`incoherent` below). A number that
+            // ends inside the record is never refused and never makes the
+            // header unsound, whatever its size (V9): `version_number`.
             XF_VERSION if service.is_none() => {
                 let mut at = 0usize;
-                let (Some(_), Some(number)) =
-                    (vint::read(body, &mut at), vint::read(body, &mut at))
-                else {
+                let number = vint::read(body, &mut at)
+                    .and_then(|_| version_number(body.get(at..).unwrap_or_default()));
+                let Some(number) = number else {
                     incoherent = true;
                     return Ok(());
                 };
-                // rar numbers versions from 1; a number that does not
-                // fit the word below is refused with the record that
-                // holds no number at all.
-                file_version = u32::try_from(number)
-                    .ok()
-                    .filter(|&n| n != crate::read::block::VERSION_IN_NAME)
-                    .ok_or_else(corrupt)?;
+                file_version = number;
             }
             // Spec F 3.2.6.2. Nothing here fails the HEADER: a record the
             // engine cannot use is that member's `Corrupt(Redirection)`
@@ -819,6 +815,35 @@ fn check_cut(body: &[u8]) -> Option<Rar5Record> {
 pub(crate) fn parse_archive_crypt(head: &[u8], common: &Common) -> Result<Rar5Record> {
     let body = head.get(common.at..common.head_len).ok_or_else(corrupt)?;
     Rar5Record::parse(body, false)
+}
+
+/// The number of a version record (spec F 3.2.6.4 V9), read from the
+/// bytes after its flags: `None` when the vint does not end inside them
+/// (V8's "too short"), and otherwise its value modulo 2^32. A vint of up
+/// to eleven bytes gives its low 32 bits, whatever the value above them
+/// (so 2^32 is 0, a current file, and 2^64 - 1 is 4294967295); one of
+/// twelve bytes or more gives 0 whatever it holds. This is not
+/// [`vint::read`], which refuses a value above 2^63 - 1 and a vint above
+/// ten bytes: the reference reads both here, and the rule copies it.
+///
+/// The eleven byte case follows the rule as written. Reference unrar 7.23
+/// for macOS arm64, measured 1 Dec 2026, reads a number written in exactly
+/// eleven bytes as version 0, so there the two differ; which one the rule
+/// means is an open question of spec F (`tests/support/verrecord.rs` pins
+/// it).
+fn version_number(bytes: &[u8]) -> Option<u32> {
+    // The longest vint whose low 32 bits are taken (V9).
+    const LONGEST_TAKEN: usize = 11;
+    let end = bytes.iter().position(|&b| b & 0x80 == 0)?;
+    if end >= LONGEST_TAKEN {
+        return Some(0);
+    }
+    // Groups 0 to 4 hold bits 0 to 34; the low 32 bits come from them.
+    let mut low = 0u64;
+    for (i, &b) in bytes[..=end].iter().take(5).enumerate() {
+        low |= u64::from(b & 0x7F) << (7 * i);
+    }
+    Some(low as u32)
 }
 
 #[cfg(test)]

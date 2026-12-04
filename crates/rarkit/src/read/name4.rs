@@ -16,6 +16,9 @@
 //! this a run read past the fallback's end as `?`, one byte gave 129
 //! units, and a ceiling of 2,048 units was what bounded it.)
 
+/// The code units of scratch a thread keeps between names.
+const KEPT_UNITS: usize = 4096;
+
 /// Decode `field` (the stored name bytes) into `out`, appending. With no
 /// zero byte the field is the name and its bytes are appended unchanged.
 pub(crate) fn decode_into(field: &[u8], unicode: bool, out: &mut Vec<u8>) {
@@ -27,22 +30,54 @@ pub(crate) fn decode_into(field: &[u8], unicode: bool, out: &mut Vec<u8>) {
         out.extend_from_slice(field);
         return;
     };
-    let units = decode_units(field, zero);
-    if units.is_empty() {
-        // No unit at all is no name: the fallback stands.
-        out.extend_from_slice(&field[..zero]);
-    } else {
-        push_utf8(&units, out);
+    // The units are decoded into scratch this thread keeps, so a listing
+    // of many such names allocates nothing per name (spec API 2, promise
+    // 4). A name is never decoded inside another, but a scratch that is
+    // somehow in use is passed over for a fresh one rather than shared.
+    thread_local! {
+        static UNITS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let decode = |units: &mut Vec<u16>, out: &mut Vec<u8>| {
+        decode_units_into(field, zero, units);
+        if units.is_empty() {
+            // No unit at all is no name: the fallback stands.
+            out.extend_from_slice(&field[..zero]);
+        } else {
+            push_utf8(units, out);
+        }
+    };
+    let used = UNITS.try_with(|units| match units.try_borrow_mut() {
+        Ok(mut units) => {
+            decode(&mut units, out);
+            // A name of a few thousand units is already far past any a
+            // genuine writer stores; a hostile field's scratch (up to
+            // 256 KiB) is not kept by the thread for good.
+            units.shrink_to(KEPT_UNITS);
+            true
+        }
+        Err(_) => false,
+    });
+    if used != Ok(true) {
+        decode(&mut Vec::new(), out);
     }
 }
 
-/// The UTF-16 code units the encoded part of `field` names, the part
-/// after the separating zero at `zero`. Empty when there is no encoded
-/// part, or none of it makes a unit.
+/// [`decode_units_into`] into a fresh buffer.
+#[cfg(test)]
 fn decode_units(field: &[u8], zero: usize) -> Vec<u16> {
-    let mut out: Vec<u16> = Vec::new();
+    let mut out = Vec::new();
+    decode_units_into(field, zero, &mut out);
+    out
+}
+
+/// The UTF-16 code units the encoded part of `field` names, the part
+/// after the separating zero at `zero`, into `out`, which is cleared
+/// first. Empty when there is no encoded part, or none of it makes a
+/// unit.
+fn decode_units_into(field: &[u8], zero: usize, out: &mut Vec<u16>) {
+    out.clear();
     let Some(&shared) = field.get(zero + 1) else {
-        return out;
+        return;
     };
     let high = u16::from(shared) << 8;
     let body = field.get(zero + 2..).unwrap_or(&[]);
@@ -113,7 +148,6 @@ fn decode_units(field: &[u8], zero: usize) -> Vec<u16> {
             _ => break,
         }
     }
-    out
 }
 
 /// UTF-16 code units as UTF-8, with an unpaired surrogate replaced.

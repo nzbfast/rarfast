@@ -16,8 +16,10 @@
 //! `rv` and `s` write, and what they would write is named in the refusal.
 
 use super::super::unrar::{self, Exit, Out};
-use super::args::RecoveryVolumes;
-use std::path::Path;
+use super::args::{Options, RecoveryVolumes};
+use super::question::Question;
+use crate::safepath;
+use std::path::{Path, PathBuf};
 
 use super::create::unbuilt;
 
@@ -36,12 +38,23 @@ use super::create::unbuilt;
 /// same here and the exit is this tool's own for a wrong password, 11,
 /// as every other command gives it; with no password on the line the
 /// answer is as it was, exit 10.
+///
+/// A target that is already there is handled as every other file this
+/// side writes over ([`Question`]): measured against rar 7.23 on macOS,
+/// 17 Nov 2026 (`tests/comment_write_taken.rs`), `-o-` leaves it as it
+/// was and says nothing more, exit 0; `-o+` and `-y` replace it; `-or`
+/// writes `out(1).txt` beside it and names that; and with none of them
+/// the question `Overwrite <file>?` is asked on standard error, `n`
+/// leaving it (exit 0), `y` and `a` replacing it, `r` reading a new name,
+/// `q` ending the run (exit 255) and no answer at all ending it, exit 12.
+/// Until then the comment was written over whatever stood there.
 pub(crate) fn comment_write(
     out: &Out,
     archive: &str,
     target: Option<&str>,
-    password: Option<&str>,
+    opts: &Options,
 ) -> Exit {
+    let password = opts.shared.password.as_deref();
     let opened = match unrar::open(archive, password.map(str::as_bytes)) {
         Ok(opened) => opened,
         Err(failure) => {
@@ -64,8 +77,21 @@ pub(crate) fn comment_write(
             // complaint and exit 9 and no such line (measured against rar
             // 7.23, 30 Sep 2026, into `nodir/c.txt`, `nodir/sub/c.txt` and
             // a directory of mode 500).
+            let named;
+            let path = if super::repair::taken(path) {
+                match Question::new(out, opts).answer(path) {
+                    Ok(Some(answered)) => {
+                        named = answered;
+                        named.as_str()
+                    }
+                    Ok(None) => return Exit::Clean,
+                    Err(exit) => return exit,
+                }
+            } else {
+                path
+            };
             make_parents(out, Path::new(path));
-            if let Err(err) = std::fs::write(path, &comment) {
+            if let Err(err) = write_not_through_a_link(Path::new(path), &comment) {
                 out.complain(&format!("Cannot create {path}\n{}", unrar::io_reason(&err)));
                 return Exit::CannotCreate;
             }
@@ -75,6 +101,36 @@ pub(crate) fn comment_write(
         None => {
             out.say(&format!("\n{}\n", unrar::comment_text(&comment)));
             Exit::Clean
+        }
+    }
+}
+
+/// Writes `bytes` to a file at `path`, never THROUGH what stands there
+/// (SPEC-CLI 9.4 W8, SPEC-F 3.8.3): a free name gets one exclusive create;
+/// a taken one, a symbolic link to a file, to a directory or to nothing
+/// among them, gets a file beside it that takes the name by a rename once
+/// it is whole, so a link there is replaced as the link it is and what it
+/// leads to keeps its bytes. Until 19 Nov 2026 `cw -o+` (and `-y`, and the
+/// answer `y`) opened the name with `std::fs::write`, which follows a
+/// link: `out.txt -> ../outside/victim.txt` had the comment written over
+/// `victim.txt` and the link left (sweep item CLI-4). rar 7.23 replaces a
+/// link to a file and writes through a link to nothing; W8's rule, never
+/// through, holds for both.
+fn write_not_through_a_link(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let made = safepath::make_member_file(path, safepath::IfOutputExists::Replace, 0o666)?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists))?;
+    let mut file = made.file;
+    let written = file.write_all(bytes);
+    drop(file);
+    match (written, made.beside) {
+        (Ok(()), Some(beside)) => safepath::take_name(&beside, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&beside);
+        }),
+        (Ok(()), None) => Ok(()),
+        (Err(err), beside) => {
+            let _ = std::fs::remove_file(beside.as_deref().unwrap_or(path));
+            Err(err)
         }
     }
 }
@@ -119,12 +175,12 @@ fn volume_of(out: &Out, archive: &str) -> Result<bool, Exit> {
 }
 
 /// `rv[N] <archive>`: write `.rev` files beside an existing volume set,
-/// within `memory_cap`, the run's named `-mm<size>` if it has one.
+/// within the run's named `-mm<size>` (`opts.memory_cap`) if it has one.
 pub(crate) fn add_recovery_volumes(
     out: &Out,
     archive: &str,
     count: RecoveryVolumes,
-    memory_cap: Option<u64>,
+    opts: &Options,
 ) -> Exit {
     let volume = match volume_of(out, archive) {
         Ok(volume) => volume,
@@ -149,7 +205,7 @@ pub(crate) fn add_recovery_volumes(
         out.warn(&format!("\n{archive} is not the first volume\n"));
         return Exit::Clean;
     }
-    write_recovery_volumes(out, archive, count, memory_cap)
+    write_recovery_volumes(out, archive, count, opts)
 }
 
 /// Whether `archive`'s own headers say it is its set's first volume. An
@@ -173,18 +229,28 @@ fn write_recovery_volumes(
     out: &Out,
     archive: &str,
     count: RecoveryVolumes,
-    memory_cap: Option<u64>,
+    opts: &Options,
 ) -> Exit {
+    // The worker pool is sized from `-mt` before anything is made, as a
+    // create sizes it; a system that refuses its threads is answered here.
+    if let Err(why) = crate::workers::configure(opts.shared.threads, crate::workers::Work::Read) {
+        out.complain(&why);
+        out.abort();
+        return Exit::OutOfMemory;
+    }
+    let memory_cap = opts.memory_cap;
     // Where the set's own number stands in the first volume's name, when
     // the set is named by one (SPEC-L 3.6.4, V1); a set of the old names
     // (`set.rar`, `set.r00`) is walked and named as before.
     let numbered = SetNumber::of(archive).filter(|_| !old_names_follow(archive));
+    // Past `.r99` the old names part by family (SPEC-F 3.5.2).
+    let rar5 = numbered.is_none() && is_rar5(archive);
     let mut paths = vec![archive.to_string()];
     loop {
         let last = paths.last().expect("a first volume");
         let next = match &numbered {
             Some(number) => number.volume(paths.len() as u64 + number.first),
-            None => crate::dialect::unrar::extract::next_volume_name(last),
+            None => crate::dialect::unrar::extract::next_volume_present(last, rar5),
         };
         match next {
             Some(next) if std::path::Path::new(&next).exists() => paths.push(next),
@@ -246,37 +312,85 @@ fn write_recovery_volumes(
             width: paths.len().to_string().len(),
         },
     };
-    let rev_path_for_row = |row: u32| names.row(row);
+    // A recovery volume already at a row's name is asked about before
+    // anything is written, with the tool's one question: rar 7.23 asks it
+    // there too (measured 11 Nov 2026), and an answer other than yes
+    // keeps the old file and ends the run, `Program aborted`, exit 255
+    // (`-o-` included); standard input at its end is exit 12. A name
+    // typed to `r` is where that row is written. Until that day an
+    // existing `.rev` was replaced unasked under every switch.
+    let mut question = Question::new(out, opts);
+    let mut rows: Vec<String> = Vec::with_capacity(wanted as usize);
+    for row in 0..wanted {
+        let name = names.row(row);
+        if !super::repair::taken(&name) {
+            rows.push(name);
+            continue;
+        }
+        match question.answer(&name) {
+            Ok(Some(named)) => rows.push(named),
+            Ok(None) => {
+                out.say("\nProgram aborted\n");
+                return Exit::Interrupted;
+            }
+            Err(exit) => return exit,
+        }
+    }
 
     // The reference prints one `Creating` line per recovery volume BEFORE
     // it builds any of them, and hangs its one counter off the last of
     // them: `  0%` and `100%`, measured over sets of one, two, three and
     // five recovery volumes.
     out.say("\n");
-    for row in 0..wanted {
-        out.say(&format!("Creating {}", rev_path_for_row(row)));
-        if row + 1 < wanted {
+    for (row, name) in rows.iter().enumerate() {
+        out.say(&format!("Creating {name}"));
+        if row + 1 < rows.len() {
             out.say("\n");
         }
     }
     out.say("     ");
 
     let mut sink = RecoveryRowSink {
-        names: &names,
+        rows: &rows,
         failure: None,
+        made: Vec::new(),
     };
-    // A named `-mm` is the encoder's policy too, so the rows it holds at
-    // once stay inside that budget's repair share; with none, as before.
-    let options = rarkit::rev5::RevOptions {
-        memory: memory_cap.map_or_else(rarkit::MemoryPolicy::default, super::repair::repair_policy),
+    // A named `-mm` is the encoder's policy too: its working limit is the
+    // named size, which is the ceiling `refuse_for_named_memory` measured
+    // one recovery volume against above, and the library keeps the same
+    // rule (`rev5::create` refuses one row and its read buffer past a
+    // named working limit). The rows held at once stay inside that
+    // policy's repair share. With none, as before.
+    let mut options = rarkit::rev5::RevOptions {
+        memory: memory_cap.map_or_else(rarkit::MemoryPolicy::default, |cap| {
+            rarkit::MemoryPolicy::from_limit(cap)
+        }),
     };
+    // No wider than `-mt`, as `rc` is (`restore::policy`): until 11 Nov
+    // 2026 `rv` took no account of `-mt` at all.
+    if let Some(threads) = opts.shared.threads {
+        let threads = usize::try_from(threads).unwrap_or(usize::MAX).max(1);
+        options.memory.max_workers = options.memory.max_workers.min(threads);
+    }
     let built = rarkit::rev5::create(&data, wanted, &options, &mut sink);
     if built.is_err() || sink.failure.is_some() {
-        let reason = sink
-            .failure
-            .unwrap_or_else(|| "the recovery volumes could not be built".to_owned());
+        sink.remove_made();
+        // The row whose file could not be made is the one named; a build
+        // that failed otherwise says the library's own reason.
+        let (name, reason) = sink.failure.take().unwrap_or_else(|| {
+            let reason = match &built {
+                Err(err) => format!("{err}"),
+                Ok(_) => "the recovery volumes could not be built".to_owned(),
+            };
+            (rows[0].clone(), reason)
+        });
         out.say("\n");
-        out.warn(&format!("\nCannot write {}\n{reason}\n", names.row(0)));
+        out.warn(&format!("\nCannot write {name}\n{reason}\n"));
+        return Exit::WriteFailed;
+    }
+    if let Err(reason) = sink.give_names() {
+        out.say("\n");
+        out.warn(&format!("\nCannot write {reason}\n"));
         return Exit::WriteFailed;
     }
     out.say(&super::lines::counter(0));
@@ -435,6 +549,14 @@ fn old_names_follow(archive: &str) -> bool {
     })
 }
 
+/// Whether the archive at `path` opens as RAR 5. One that does not open
+/// is taken as the older container.
+fn is_rar5(path: &str) -> bool {
+    rarkit::Session::new(rarkit::ReadOptions::default().with_tolerant_tail(true))
+        .open_path(std::path::Path::new(path))
+        .is_ok_and(|opened| opened.format() == rarkit::Format::Rar5)
+}
+
 /// Whether the volume at `path` says another volume follows it. One that
 /// does not open, or does not say, is taken as the last.
 pub(super) fn another_follows(path: &str) -> bool {
@@ -462,22 +584,90 @@ impl RevNames {
     }
 }
 
-/// Writes each recovery row to the name [`RevNames`] gives it.
+/// Writes each recovery row to the name [`RevNames`] gives it, never
+/// THROUGH what stands at that name.
+///
+/// A name that is free gets one exclusive create; a taken one, whatever
+/// it is (an older `.rev`, a symbolic link, a second name of an input
+/// volume), gets a file BESIDE it that takes the name only once every
+/// row is built ([`RecoveryRowSink::give_names`]), by a rename that
+/// replaces a link as the link it is. This is the CLI's one output path
+/// for a name that may be taken ([`safepath::make_member_file`], SPEC-CLI
+/// 9.4 W7 and W8), the one extraction writes through. Until 11 Nov 2026
+/// each row was opened by `File::create`, which follows a symbolic link
+/// and empties a hard linked file: `arc.part1.rev -> arc.part1.rar` had
+/// `rv` write its parity into the data volume it was reading, exit 0.
 struct RecoveryRowSink<'a> {
-    names: &'a RevNames,
-    failure: Option<String>,
+    /// Each row's name, by row.
+    rows: &'a [String],
+    /// The first row whose file could not be made, and why.
+    failure: Option<(String, String)>,
+    /// Each row made so far: the file made, and the name it takes where
+    /// that is not where it was made.
+    made: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl RecoveryRowSink<'_> {
+    /// Every row is built: each file made beside its name takes it. The
+    /// first rename refused is the answer, and the files not yet renamed
+    /// are removed.
+    fn give_names(&mut self) -> Result<(), String> {
+        let mut made = std::mem::take(&mut self.made).into_iter();
+        while let Some((path, name)) = made.next() {
+            let Some(name) = name else { continue };
+            if let Err(err) = safepath::take_name(&path, &name) {
+                let _ = std::fs::remove_file(&path);
+                self.made = made.collect();
+                self.remove_made();
+                return Err(format!("{}\n{}", name.display(), unrar::io_reason(&err)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The build failed: every file this run made is removed, so a name
+    /// that was free is free again and a taken one keeps what stood there
+    /// (but for a row written in place, [`safepath::write_in_place`]'s one
+    /// case, which has nothing to keep).
+    fn remove_made(&mut self) {
+        for (path, _) in self.made.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl rarkit::VolumeOut for RecoveryRowSink<'_> {
     type W = std::fs::File;
 
     fn volume(&mut self, index: u32) -> rarkit::Result<std::fs::File> {
-        let path = self.names.row(index);
-        std::fs::File::create(&path).map_err(|err| {
-            // The first file that could not be made is the one reported.
-            self.failure.get_or_insert_with(|| unrar::io_reason(&err));
-            rarkit::Error::from(err)
-        })
+        let named = self
+            .rows
+            .get(index as usize)
+            .ok_or_else(|| rarkit::Error::caller(format!("no name for recovery row {index}")))?;
+        let name = PathBuf::from(named);
+        let made = safepath::make_member_file(&name, safepath::IfOutputExists::Replace, 0o666)
+            .and_then(|made| made.ok_or_else(|| std::io::ErrorKind::AlreadyExists.into()));
+        match made {
+            Ok(made) => {
+                let entry = match made.beside {
+                    Some(beside) => (beside, Some(name)),
+                    // At the name itself: a free name, or a file emptied in
+                    // place in a directory that lets nothing be made beside.
+                    None if made.in_place => {
+                        return Ok(made.file);
+                    }
+                    None => (name, None),
+                };
+                self.made.push(entry);
+                Ok(made.file)
+            }
+            Err(err) => {
+                // The first file that could not be made is the one reported.
+                self.failure
+                    .get_or_insert_with(|| (named.clone(), unrar::io_reason(&err)));
+                Err(rarkit::Error::from(err))
+            }
+        }
     }
 }
 
@@ -497,7 +687,9 @@ pub(crate) fn sfx(out: &Out, archive: &str, remove: bool, _module: Option<&str>)
     // stdout with no `Converting` line between them, the open failure on
     // stderr, exit 10. On ONE stream (`-ierr`, measured 30 Sep 2026) the
     // open failure comes FIRST, so the open is made before either line.
-    let mut session = rarkit::Session::new(rarkit::ReadOptions::default());
+    // With the run's password, as every command that changes an archive
+    // opens it (`edit::read_options`).
+    let mut session = rarkit::Session::new(super::edit::read_options());
     let opened = session.open_path(std::path::Path::new(archive));
     if let Err(err) = &opened {
         let reason = match err.kind() {

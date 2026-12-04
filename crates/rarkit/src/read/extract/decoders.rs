@@ -94,6 +94,12 @@ pub(crate) struct Decoders {
     /// worker's bench and on the walking thread alike, so the scratch is
     /// charged once, by whoever decodes with it.
     pub(super) scratch_charge: crate::memory::Held,
+    /// The head of the chain in front, where it was NOT decoded by these
+    /// decoders: handed to a worker or skipped unread in an archive whose
+    /// flag says it is not solid (`reading::note_away`). Forgotten where
+    /// the last compressed member was decoded here, or where its head
+    /// cannot be decoded again (encrypted, or split).
+    pub(super) chain_away: super::reading::Away,
 }
 
 /// A held RAR 5 ring is rebuilt smaller, not reused, when it reaches at
@@ -224,6 +230,16 @@ impl Decoders {
     /// largest reach among them and never larger than the dictionary. A
     /// solid archive's members all carry `reach == window`, so there the
     /// rule is exactly the declared dictionary's.
+    ///
+    /// A member that CONTINUES a chain is never given a fresh decoder: the
+    /// chain's state survives a change in the declared dictionary (spec F
+    /// 3.6.2 D12, 3.6.3 item 2). Its own dictionary is still checked
+    /// against `MemoryPolicy::max_window` and bounds its own distances;
+    /// the ring the decoder holds is kept where it is long enough and is
+    /// otherwise replaced by one for the member's dictionary that takes
+    /// the chain over (`Rar5Lz::carry_chain`). For that one member both
+    /// rings are held at once: the chain's bytes move from one to the
+    /// other.
     pub(super) fn rar5(
         &mut self,
         window: u64,
@@ -231,8 +247,6 @@ impl Decoders {
         solid: bool,
         policy: &crate::MemoryPolicy,
     ) -> Result<&mut Rar5Lz> {
-        // A solid member whose dictionary differs from the chain's cannot
-        // continue it: the chain IS the window the member before it left.
         #[cfg(feature = "parallel")]
         let budget = self.budget.clone();
         // A member whose reach fits the floor ring is built at the most the
@@ -261,7 +275,9 @@ impl Decoders {
             && self.rar5_window == window
             && self.rar5_reach >= reach
             && !far_larger;
-        if !reusable {
+        if !reusable && solid && self.rar5.is_some() {
+            self.carry_into(window, policy)?;
+        } else if !reusable {
             // The old ring goes first, so the two are never held at once.
             // A ring dropped for being far larger gives its pages back to
             // the kernel first (`crate::pages::release`, on
@@ -309,6 +325,50 @@ impl Decoders {
             .expect("built or reused just above")
             .set_lane_budget(budget);
         Ok(self.rar5.as_mut().expect("built above"))
+    }
+
+    /// Keep the held RAR 5 decoder's chain for a continuing member that
+    /// declares a `window` byte dictionary it was not built for ([`rar5`]'s
+    /// last paragraph). Cold: no genuine writer was seen to vary the
+    /// dictionary inside a chain (spec F 3.6.2 D12).
+    ///
+    /// [`rar5`]: Decoders::rar5
+    #[cold]
+    #[inline(never)]
+    fn carry_into(&mut self, window: u64, policy: &crate::MemoryPolicy) -> Result<()> {
+        if window > policy.max_window {
+            return Err(crate::Error::new(ErrorKind::LimitExceeded {
+                resource: crate::Resource::Window,
+                needed: window,
+                limit: policy.max_window,
+            }));
+        }
+        let held = self.rar5.as_mut().expect("asked only with a decoder held");
+        if held.redeclare(window, policy.max_window) {
+            self.rar5_window = window;
+            self.rar5_reach = window;
+            return Ok(());
+        }
+        let mut old = self.rar5.take().expect("asked only with a decoder held");
+        let built = Rar5Lz::with_reach(window, window, policy);
+        let mut fresh = match built {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                self.recharge();
+                return Err(e);
+            }
+        };
+        fresh.carry_chain(&mut old);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.shrink != Shrink::Wide {
+            old.release_ring();
+        }
+        drop(old);
+        self.rar5 = Some(fresh);
+        self.rar5_window = window;
+        self.rar5_reach = window;
+        self.recharge();
+        Ok(())
     }
 
     /// The RAR 5 decoder, with the members in front of this one offered
@@ -366,7 +426,7 @@ impl Decoders {
         match &mut self.rar3 {
             Some(stream) => {
                 if !solid {
-                    stream.begin_stream(dictionary);
+                    stream.begin_stream(dictionary)?;
                 }
             }
             slot => *slot = Some(Rar3Stream::new(dictionary, policy)?),
@@ -382,8 +442,20 @@ impl Decoders {
 
     /// Give the RAR 3 stream back, window and all, and bring the charge
     /// down with it.
-    pub(super) fn release_rar3(&mut self) {
+    pub(crate) fn release_rar3(&mut self) {
         self.rar3 = None;
+        self.recharge();
+    }
+
+    /// Give back every legacy stream, window, model and tables, and bring
+    /// the charge down with them: what a member preempted under SPEC-API
+    /// 8.4.1 item 8 (g) lets go of, and what a worker under that rule
+    /// keeps nothing of for a later member.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn release_legacy(&mut self) {
+        self.rar3 = None;
+        self.rar15 = None;
+        self.rar20 = None;
         self.recharge();
     }
 
@@ -458,6 +530,16 @@ impl Decoders {
 /// dictionary alone, whose slack over a smaller member hid the other terms;
 /// charged at the reach alone they let a third member in over the budget
 /// (`read_width::a_small_budget_binds_however_wide_the_dial_is_set`).
+///
+/// A RAR 3 member is priced with the most a text model can hold beside its
+/// window ([`crate::ppmd::MOST_HELD`]), under EVERY policy: SPEC-API 8.4.1
+/// item 8 (a), the floor. The size its model asks for is in its packed
+/// data, unknown until the decode has begun, and a member priced at its
+/// window alone let several workers each start a 256 MiB model over the
+/// limit, the default limit included (bug sweep item 4.2). The concurrent
+/// pool prices a member below it under its ledger of item 8 (g), at its
+/// first START block's size, and asks every growth past that of the ledger
+/// (`ppmd::growth`).
 #[cfg(feature = "parallel")]
 pub(crate) fn window_of(codec: &Codec, packed: u64, ceiling: u64) -> u64 {
     match codec {
@@ -471,7 +553,10 @@ pub(crate) fn window_of(codec: &Codec, packed: u64, ceiling: u64) -> u64 {
         }
         // Spec A's window is a fixed 64 KiB whatever the member declares.
         Codec::Rar15 => 64 * 1024,
-        Codec::Rar20 { dictionary } | Codec::Rar3 { dictionary } => u64::from(*dictionary),
+        // The ring a RAR 2.0 stream holds is the format maximum, whatever
+        // the header declares (spec H3 3.5, W1; [`Rar20Stream::held_bytes`]).
+        Codec::Rar20 { .. } => u64::from(RAR20_WINDOW),
+        Codec::Rar3 { dictionary } => u64::from(*dictionary).saturating_add(crate::ppmd::MOST_HELD),
     }
 }
 
@@ -490,12 +575,16 @@ pub(crate) fn member_reach(
     let Method::Compressed { dictionary, .. } = member.method else {
         return 0;
     };
-    match format {
-        Format::Rar5 if !solid_archive => member
-            .unpacked_size
-            .map_or(dictionary, |n| n.min(dictionary)),
+    // Spec F 4.2: outside a solid chain the smaller of the window and the
+    // unpacked size, for every format, as `decode` refuses it.
+    let window = match format {
         Format::Rar13 => 64 * 1024,
         _ => dictionary,
+    };
+    if solid_archive {
+        window
+    } else {
+        member.unpacked_size.map_or(window, |n| n.min(window))
     }
 }
 
@@ -771,6 +860,9 @@ pub(crate) fn decode<R: PackedRead, W: std::io::Write, T: Tally>(
         }
         Codec::Rar15 => {
             let target = member.unpacked_size.unwrap_or(UNTIL_ITS_END);
+            // Spec A's window is a fixed 64 KiB, whatever a RAR 4 header
+            // declares for a version 15 member.
+            admit_window(window_need(64 * 1024, member.unpacked_size, solid), policy)?;
             let mut source = Buffered::over(packed, std::mem::take(&mut scratch.packed), policy, 1);
             let outcome = {
                 let lz = decoders.rar15();
@@ -786,9 +878,22 @@ pub(crate) fn decode<R: PackedRead, W: std::io::Write, T: Tally>(
         }
         Codec::Rar3 { dictionary } => {
             let unpacked = member.unpacked_size.unwrap_or(UNTIL_ITS_END);
+            let need = window_need(u64::from(dictionary), member.unpacked_size, solid);
+            admit_window(need, policy)?;
+            // The window is the declared dictionary (SPEC-H1 Y1) wherever
+            // the policy admits that; where it does not, the member was
+            // admitted on what it needs, and the window is that much: no
+            // distance in it can reach past the bytes it produces (W4),
+            // and a member continuing the chain needs the whole dictionary
+            // and is refused above, so nothing ever reads past it.
+            let capacity = if u64::from(dictionary) > policy.max_window {
+                u32::try_from(need).unwrap_or(dictionary)
+            } else {
+                dictionary
+            };
             let mut source = Buffered::over(packed, std::mem::take(&mut scratch.packed), policy, 1);
             let outcome = (|| -> Result<()> {
-                let stream = decoders.rar3(dictionary, solid, policy)?;
+                let stream = decoders.rar3(capacity, solid, policy)?;
                 let mut bits = Rar3Bits::streaming(&mut source);
                 // The member is ONE stream to the reader and its end is
                 // the stream's; `usize::MAX` is the end it cannot know
@@ -819,6 +924,10 @@ pub(crate) fn decode<R: PackedRead, W: std::io::Write, T: Tally>(
         }
         Codec::Rar20 { dictionary } => {
             let unpacked = member.unpacked_size.unwrap_or(UNTIL_ITS_END);
+            admit_window(
+                window_need(u64::from(dictionary), member.unpacked_size, solid),
+                policy,
+            )?;
             let mut source = Buffered::over(packed, std::mem::take(&mut scratch.packed), policy, 1);
             let outcome = {
                 let stream = decoders.rar20(dictionary, solid);
@@ -887,10 +996,36 @@ pub(crate) fn decode<R: PackedRead, W: std::io::Write, T: Tally>(
     }
 }
 
+/// The window a member of the RAR 4 family or RAR 1.3 NEEDS (spec F 4.2):
+/// outside a solid chain the smaller of the window its codec declares and
+/// its unpacked size, inside one (`continues`) the declared window. A
+/// member of unknown size needs the whole of it.
+fn window_need(declared: u64, unpacked: Option<u64>, continues: bool) -> u64 {
+    match unpacked {
+        Some(n) if !continues => n.min(declared),
+        _ => declared,
+    }
+}
+
+/// Refuse a member whose window `need` is above the policy's
+/// `max_window`, before any allocation (promise 2.3, spec F 4.2), as the
+/// RAR 5 decoder refuses its own (`Rar5Lz::with_reach`).
+fn admit_window(need: u64, policy: &crate::MemoryPolicy) -> Result<()> {
+    if need > policy.max_window {
+        return Err(Error::new(ErrorKind::LimitExceeded {
+            resource: crate::Resource::Window,
+            needed: need,
+            limit: policy.max_window,
+        }));
+    }
+    Ok(())
+}
+
 /// Whether `err` is a decoder's name for a member whose data came to a
 /// VALID end before its declared size: in RAR 5, the block flagged last
-/// ending with the member short (spec H2 3.1, `IncompleteMember`). The
-/// RAR 3 family's decoders raise none and a stored member has none. Packed
+/// ending with the member short (spec H2 3.1, `IncompleteMember`); in a
+/// RAR 3 text model block, escape code 2 (spec I 3.3, `EndedShort`). The
+/// RAR 3 family's LZ data raises none and a stored member has none. Packed
 /// data that RUNS OUT is `Truncated` and is not this, nor is a kept
 /// filter span the stream never completed (`FilterRange`).
 #[cold]
@@ -898,7 +1033,10 @@ pub(crate) fn decode<R: PackedRead, W: std::io::Write, T: Tally>(
 fn ended_short(err: &Error) -> bool {
     matches!(
         err.kind(),
-        ErrorKind::Corrupt(Corruption::Rar5(crate::Rar5Fault::IncompleteMember))
+        ErrorKind::Corrupt(
+            Corruption::Rar5(crate::Rar5Fault::IncompleteMember)
+                | Corruption::Ppmd(crate::PpmFault::EndedShort)
+        )
     )
 }
 
@@ -932,15 +1070,12 @@ impl Rar20Stream {
         }
     }
 
-    /// Begin a new stream in the same allocations, re-allocating the
-    /// window (always the format maximum, whatever the header declares).
+    /// Begin a new stream in the same allocations (SPEC-API 2.4): the
+    /// ring is always the format maximum whatever the header declares, so
+    /// it is never allocated again, and the decoder is reset in place.
     pub(super) fn begin_stream(&mut self, dictionary: u32) {
-        self.decoder = Rar20Lz::new();
-        if self.dictionary == dictionary {
-            let held = self.window.held_bytes();
-            self.window.take(held);
-        }
-        self.window = Rar20Window::new(RAR20_WINDOW);
+        self.decoder.reset();
+        self.window.reset();
         self.dictionary = dictionary;
     }
 
@@ -1029,6 +1164,32 @@ impl Rar20Stream {
         match past {
             true => Err(crate::lz20::match_past_the_size()),
             false => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod rar20_tests {
+    use super::*;
+
+    /// Bug sweep item 4.4: a member that is not a solid continuation
+    /// starts a new stream (spec H3 3.5, W3) IN THE SAME ALLOCATIONS
+    /// (SPEC-API 2.4, decoders reuse what they hold across members): the
+    /// 1 MiB ring and the decoder's tables were built anew for every non
+    /// solid member, a megabyte allocated and zeroed per member.
+    #[test]
+    fn a_new_rar20_stream_reuses_its_ring_and_tables() {
+        let mut stream = Rar20Stream::new(64 << 10);
+        let (ring, table) = (stream.window.ring_at(), stream.decoder.main_table_at());
+        for dictionary in [64 << 10, 64 << 10, 256 << 10] {
+            stream.begin_stream(dictionary);
+            assert_eq!(stream.window.ring_at(), ring, "the ring, {dictionary}");
+            assert_eq!(
+                stream.decoder.main_table_at(),
+                table,
+                "a table, {dictionary}"
+            );
+            assert_eq!(stream.dictionary, dictionary);
         }
     }
 }

@@ -41,7 +41,9 @@
 
 use std::ffi::{OsStr, OsString};
 
-use super::super::unrar::args::{reference_threads, Options as Shared, Overwrite, Refusal};
+use super::super::unrar::args::{
+    read_mask_list, reference_threads, Options as Shared, Overwrite, Refusal, NO_NAME,
+};
 use super::super::unrar::Exit;
 
 /// Which listing layout an `l`/`v` spelling selects, in the decoder's
@@ -275,7 +277,7 @@ pub(crate) struct Options {
     /// `-ht[b|c]`.
     pub(crate) hash: HashType,
     /// `-qo`, `-qo+`, `-qo-`: the quick-open index.
-    pub(crate) quick_open: Option<bool>,
+    pub(crate) quick_open: QuickOpen,
     /// `-v<size>[u]`: volume size in bytes.
     pub(crate) volume_size: Option<u64>,
     /// `-rr[N]`: recovery-record percentage.
@@ -288,6 +290,14 @@ pub(crate) struct Options {
     pub(crate) comment_file: Option<String>,
     /// `-hp[password]`: encrypt the headers as well as the data.
     pub(crate) encrypt_headers: bool,
+    /// The first bare switch, `-p` or `-hp`, on which the reference asks
+    /// for a password (SPEC-CLI 15.1 W3a): the name a create or an edit
+    /// refuses the line by (W4, W5; `dispatch`). A bare `-p` asks wherever
+    /// it stands; a bare `-hp` only when no password came before it.
+    pub(crate) prompt_switch: Option<&'static str>,
+    /// Whether a password (`-p<pwd>`, `-hp<pwd>`) has been given so far
+    /// on the line, for the bare `-hp` that may follow it (15.1 W5).
+    pub(crate) password_given: bool,
     /// `-sfx[name]`: make a self-extracting archive with this module.
     pub(crate) sfx_module: Option<String>,
     /// `-vn`: the old `.rNN` volume naming rather than `.partN.rar`.
@@ -423,20 +433,36 @@ impl Options {
 
     /// The masks a list file holds, or none, with the file recorded in
     /// [`Options::unread_list`], when it cannot be read.
+    ///
+    /// The decoder's own list reader reads it ([`read_mask_list`]), for
+    /// every command: one reading of a list's bytes, a byte order mark, a
+    /// `//` remark, quotes and line ends included. Until 1 Dec 2026 this
+    /// side had a reader of its own that trimmed both ends of each line
+    /// and kept everything else, so `-x@` with a UTF-8 marked list, a
+    /// quoted name, a remark or carriage return line ends protected
+    /// nothing from `m` and `d`.
     fn mask_list(&mut self, source: &str) -> Vec<String> {
-        match read_mask_list(source) {
-            Ok(masks) => masks,
-            Err(err) => {
-                self.unread_list.get_or_insert_with(|| {
-                    format!(
-                        "Cannot open {source}\n{}",
-                        super::super::unrar::io_reason(&err)
-                    )
-                });
-                Vec::new()
-            }
+        let mut unreadable = None;
+        let masks = read_mask_list(source, &mut unreadable);
+        if let Some((shown, reason)) = unreadable {
+            self.unread_list
+                .get_or_insert_with(|| format!("Cannot open {shown}\n{reason}"));
         }
+        masks
     }
+}
+
+/// What `-qo` asked of the quick-open index (SPEC-G 3.6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum QuickOpen {
+    /// No switch, or `-qo`: an entry for each member whose data area is
+    /// longer than 4,096 bytes, and no block when none is.
+    #[default]
+    Large,
+    /// `-qo+`: an entry for every member, directories included.
+    Every,
+    /// `-qo-`: no block and no locator.
+    Off,
 }
 
 /// How `-r` was spelled.
@@ -465,7 +491,9 @@ pub(crate) struct Parsed {
     pub(crate) command_word: String,
     /// The archive path as spelled.
     pub(crate) archive: Option<String>,
-    /// The `<files...>` positional block.
+    /// The `<files...>` positional block, `@<list>` arguments expanded.
+    /// A block whose lists held no name at all is the one mask
+    /// [`NO_NAME`], which no name matches ([`Parsed::named_nothing`]).
     pub(crate) masks: Vec<String>,
     /// The trailing `<path_to_extract/>`, recognised by its separator.
     pub(crate) extract_path: Option<String>,
@@ -483,6 +511,15 @@ pub(crate) struct Parsed {
     pub(crate) sfx_name: Option<String>,
     /// Every switch, already folded into behaviour.
     pub(crate) opts: Options,
+}
+
+impl Parsed {
+    /// Whether the file arguments were lists that held no name: they
+    /// select nothing, and are never the implicit `*` of an omitted
+    /// argument (SPEC-CLI 15.2).
+    pub(crate) fn named_nothing(masks: &[String]) -> bool {
+        matches!(masks, [only] if only == NO_NAME)
+    }
 }
 
 /// How many `.rev` recovery volumes `rv[N]` and `-rv[N]` ask for.
@@ -583,16 +620,38 @@ fn parse_size(text: &str, default_unit: u64) -> Option<u64> {
 /// taken of the unit and cut to a whole byte; `.5m` and `1.m` are read
 /// too. A size with no point in it is read as it always was.
 fn volume_size(text: &str) -> Option<u64> {
+    fractional_size(text, 1000)
+}
+
+/// `-sm<size>` and `-sl<size>`: [`parse_size`] counting bytes, and a size
+/// with a fraction as [`volume_size`] reads one. Measured against rar 7.23
+/// on 11 Nov 2026 over files of known sizes: `-sm1.5m` is 1,572,864
+/// bytes, `-sm1.m` 1,048,576 and `-sm1.5k` 1,536, and `-sl1.5m` the same
+/// bound from below. A size that OPENS with its point (`.5m`) the
+/// reference reads as no size at all for these two, and takes every file;
+/// `-v` reads it. Until that day `-sm1.5m` stopped at the point and was a
+/// floor of one byte, and `m -sm1.5m` deleted every file under 1.5 MiB.
+fn filter_size(text: &str) -> Option<u64> {
+    if text.starts_with('.') {
+        return None;
+    }
+    fractional_size(text, 1)
+}
+
+/// A size that may carry a fraction of its unit, cut to a whole byte;
+/// `default_unit` is the switch's own count where no unit letter is
+/// given ([`parse_size`]).
+fn fractional_size(text: &str, default_unit: u64) -> Option<u64> {
     let Some((whole, rest)) = text.split_once('.') else {
-        return parse_size(text, 1000);
+        return parse_size(text, default_unit);
     };
     if !whole.bytes().all(|byte| byte.is_ascii_digit()) {
-        return parse_size(text, 1000);
+        return parse_size(text, default_unit);
     }
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     let (fraction, unit) = rest.split_at(digits);
     // The unit's size is what `1<unit>` reads as.
-    let unit = u128::from(parse_size(&format!("1{unit}"), 1000)?);
+    let unit = u128::from(parse_size(&format!("1{unit}"), default_unit)?);
     let whole: u128 = if whole.is_empty() {
         0
     } else {
@@ -614,7 +673,7 @@ fn volume_size(text: &str) -> Option<u64> {
 /// switch's lax reading of a stray letter; `-mm` has no reference reading
 /// to keep, and every `-mm` spelling this does not accept must stay rar
 /// 7.23's own `Unknown option`. Zero and an overflow are refused too.
-fn memory_cap(text: &str) -> Option<u64> {
+pub(crate) fn memory_cap(text: &str) -> Option<u64> {
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     let (number, unit) = text.split_at(digits);
     let unit: u64 = match unit {
@@ -650,35 +709,9 @@ fn dos_attributes(letters: &str) -> u64 {
         .fold(0, |mask, bit| mask | bit)
 }
 
-/// Reads a `-n@<list>` / `-x@<list>` list file, or standard input for the
-/// bare `@` form.
-///
-/// A list FILE that cannot be read is an error and not an empty list:
-/// measured against rar 7.23 on 4 Oct 2026, `rar a arc.rar a.txt b.txt`
-/// with an include list `keep.lst` that is not there answers `Cannot
-/// open keep.lst`, `No such file or directory`, `Program aborted`, exit
-/// 6, and writes nothing; an exclude list and a list given as an
-/// argument answer the same.
-fn read_mask_list(source: &str) -> std::io::Result<Vec<String>> {
-    let text = if source.is_empty() {
-        let mut buf = String::new();
-        use std::io::Read;
-        let _ = std::io::stdin().read_to_string(&mut buf);
-        buf
-    } else {
-        std::fs::read_to_string(source)?
-    };
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect())
-}
-
 /// The form `-ag` alone asks for, measured against rar 7.23 on 8 Oct
 /// 2026: `rar a -ag f.rar` writes `f20261008095812.rar`.
-const DEFAULT_NAME_FORM: &str = "YYYYMMDDHHMMSS";
+pub(crate) const DEFAULT_NAME_FORM: &str = "YYYYMMDDHHMMSS";
 
 /// Whether an `-ag` form is one the name generator renders as the
 /// reference does: the date letters `Y M D H S` and the separators `_`,
@@ -918,8 +951,14 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
                 if !value.is_empty() {
                     opts.shared.password = Some(value.to_owned());
                     opts.shared.prompt_password = false;
+                    opts.password_given = true;
                 } else {
                     opts.shared.prompt_password = true;
+                    // After a password the reference does not ask, and
+                    // encrypts the headers with that password (15.1 W3a).
+                    if !opts.password_given {
+                        opts.prompt_switch.get_or_insert("-hp");
+                    }
                 }
                 Ok(())
             }
@@ -1200,21 +1239,34 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
             if tail == "-" {
                 opts.shared.password = None;
                 opts.shared.prompt_password = false;
+                opts.password_given = false;
             } else if tail.is_empty() {
                 opts.shared.prompt_password = true;
+                // A bare `-p` asks wherever it stands (15.1 W3a).
+                opts.prompt_switch.get_or_insert("-p");
             } else {
                 opts.shared.password = Some(tail.to_owned());
                 opts.shared.prompt_password = false;
+                opts.password_given = true;
             }
             Ok(())
         }
         "q" => match tail {
-            "o" | "o+" => {
-                opts.quick_open = Some(true);
+            // `-qo+` forces an entry for every member and `-qo` is the
+            // default: SPEC-G 3.6.6. Until 1 Dec 2026 both read as the
+            // default, and `a -m0 -qo+` over two small files wrote no
+            // index where rar 7.23 writes one of both (measured that day,
+            // 233 bytes against 118, `unrar lta` lists the `QO` block).
+            "o" => {
+                opts.quick_open = QuickOpen::Large;
+                Ok(())
+            }
+            "o+" => {
+                opts.quick_open = QuickOpen::Every;
                 Ok(())
             }
             "o-" => {
-                opts.quick_open = Some(false);
+                opts.quick_open = QuickOpen::Off;
                 Ok(())
             }
             _ => Err(unknown_option(rest)),
@@ -1279,14 +1331,25 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
                 opts.create_refuses(rest, "which archives what arrives on standard input");
                 Ok(())
             }
+            // A text that is no size (`-slbad`, a bare `-sl`, `-sl.5m`)
+            // leaves an earlier size standing, as the decoder's parser
+            // reads it: measured against rar 7.23 on 19 Nov 2026, `d
+            // -sl17 -slbad`, `d -sl17 -sl` and `d -sl17 -sl.5m` delete
+            // only the member under 17 bytes, and `m -sm50 -smbad` moves
+            // only the file over 50. Until then the later text cleared
+            // the filter, and those lines deleted every member (CLI-5).
             _ if tail.starts_with('l') => {
-                opts.shared.size_less = parse_size(&tail[1..], 1);
+                if let Some(limit) = filter_size(&tail[1..]) {
+                    opts.shared.size_less = Some(limit);
+                }
                 opts.create_refuses(rest, "which takes only files under a size");
                 Ok(())
             }
             _ if tail.starts_with('m') => {
-                opts.size_more = parse_size(&tail[1..], 1);
-                opts.shared.size_more = opts.size_more;
+                if let Some(limit) = filter_size(&tail[1..]) {
+                    opts.size_more = Some(limit);
+                    opts.shared.size_more = opts.size_more;
+                }
                 Ok(())
             }
             // `-s<N>`, `-sd` and `-s+`, which the reference reads. Every
@@ -1301,12 +1364,17 @@ fn switch(rest: &str, opts: &mut Options) -> Result<(), Refusal> {
                 opts.test_after = true;
                 Ok(())
             }
+            // `-tk` and `-tl` each undo the other: the reference honours
+            // whichever of the two comes LAST, beside `a` and beside every
+            // command that rewrites an archive (rar 7.23, 19 Nov 2026).
             "l" => {
                 opts.archive_time_latest = true;
+                opts.keep_archive_time = false;
                 Ok(())
             }
             _ if tail.starts_with('k') => {
                 opts.keep_archive_time = true;
+                opts.archive_time_latest = false;
                 Ok(())
             }
             // The time filters and `-ts`, whose spellings and semantics
@@ -1546,19 +1614,41 @@ pub(crate) fn parse(argv: &[OsString]) -> Result<Parsed, Refusal> {
             _
         ))
     );
+    // Nor is it for `rn`, where every argument is a mask or a new name,
+    // and one that ends in `/` refuses the command (SPEC-CLI 11.4 point
+    // 5, on B8): until 11 Nov 2026 a last `q/` was taken off here, and
+    // `rn arc.rar a.txt q/` renamed nothing and said `Done`, exit 0.
+    let renames = matches!(found, Some((Command::Rename, _, _)));
     let extract_path = masks
         .last()
-        .is_some_and(|last| !creates && looks_like_dest(last))
+        .is_some_and(|last| !creates && !renames && looks_like_dest(last))
         .then(|| masks.pop())
         .flatten();
 
     if opts.shared.file_lists {
         let mut expanded = Vec::with_capacity(masks.len());
+        let mut listed = false;
         for mask in masks {
             match mask.strip_prefix('@') {
-                Some(list) if !list.is_empty() => expanded.extend(opts.mask_list(list)),
+                Some(list) if !list.is_empty() => {
+                    listed = true;
+                    expanded.extend(opts.mask_list(list));
+                }
                 _ => expanded.push(mask),
             }
+        }
+        // A list that holds no name selects NOTHING, where no file
+        // argument at all is the implicit `*` (SPEC-CLI 15.2 Z1 gives it
+        // to an OMITTED argument only). Measured against rar 7.23 on 1 Dec
+        // 2026: `a`, `m` and `u` with an empty list, a list of line ends
+        // only or of a remark only answer `WARNING: No files`, exit 10,
+        // write no archive and leave every file; `d` and `t` say `No
+        // files to delete` / `to extract`, exit 10. Until then the empty
+        // list read as no argument, and `m` archived and DELETED every
+        // file in the directory. The decoder's parser marks it the same
+        // way; the creator drops the mark ([`Parsed::named_nothing`]).
+        if listed && expanded.is_empty() {
+            expanded.push(NO_NAME.to_owned());
         }
         masks = expanded;
     }
@@ -1941,6 +2031,89 @@ mod tests {
             let mut opts = Options::default();
             assert!(switch(&format!("v{typed}"), &mut opts).is_ok(), "{typed}");
             assert_eq!(opts.volume_size, Some(bytes), "-v{typed}");
+        }
+    }
+
+    /// `-sm<size>` and `-sl<size>` read a fraction of their unit as `-v`
+    /// does, measured against rar 7.23 on 11 Nov 2026 over files of 100,
+    /// 614,400, 1,258,291, 1,600,000 and 2,097,152 bytes: `-sm1.5m` takes
+    /// the last two, `-sm1.m` the last three, `-sm0.5m` the last four,
+    /// `-sm1.5k` the last four and `-sl1.5m` the first three. Until then
+    /// `-sm1.5m` was a floor of ONE byte, so `m -sm1.5m` archived and
+    /// deleted every small file the switch was there to leave alone. A
+    /// size that opens with its point (`.5m`) is no size to the reference
+    /// for these two switches, which then take every file, as here.
+    #[test]
+    fn a_size_filter_may_carry_a_fraction() {
+        for (typed, bytes) in [
+            ("1.5m", Some(1_572_864)),
+            ("1.m", Some(1_048_576)),
+            ("0.5m", Some(524_288)),
+            ("1.5k", Some(1_536)),
+            ("1.5M", Some(1_500_000)),
+            ("1.5", Some(1)),
+            ("1m", Some(1_048_576)),
+            ("100", Some(100)),
+            (".5m", None),
+            ("", None),
+            ("foo", None),
+        ] {
+            let mut opts = Options::default();
+            assert!(switch(&format!("sm{typed}"), &mut opts).is_ok(), "{typed}");
+            assert_eq!(opts.size_more, bytes, "-sm{typed}");
+            assert_eq!(opts.shared.size_more, bytes, "-sm{typed}");
+            let mut opts = Options::default();
+            assert!(switch(&format!("sl{typed}"), &mut opts).is_ok(), "{typed}");
+            assert_eq!(opts.shared.size_less, bytes, "-sl{typed}");
+        }
+    }
+
+    /// A later `-sl`/`-sm` whose text is no size leaves the earlier size
+    /// standing (CLI-5, measured against rar 7.23 on 19 Nov 2026: `d -sl17
+    /// -slbad` deletes only the member under 17 bytes), and a later size
+    /// that is one still replaces it.
+    #[test]
+    fn a_size_filter_that_is_no_size_leaves_the_earlier_one() {
+        for later in ["bad", "", ".5m"] {
+            let mut opts = Options::default();
+            switch("sl17", &mut opts).unwrap();
+            switch(&format!("sl{later}"), &mut opts).unwrap();
+            assert_eq!(opts.shared.size_less, Some(17), "-sl17 -sl{later}");
+            let mut opts = Options::default();
+            switch("sm50", &mut opts).unwrap();
+            switch(&format!("sm{later}"), &mut opts).unwrap();
+            assert_eq!(opts.size_more, Some(50), "-sm50 -sm{later}");
+            assert_eq!(opts.shared.size_more, Some(50), "-sm50 -sm{later}");
+        }
+        let mut opts = Options::default();
+        switch("sl17", &mut opts).unwrap();
+        switch("sl9", &mut opts).unwrap();
+        assert_eq!(opts.shared.size_less, Some(9));
+        let mut opts = Options::default();
+        switch("sm50", &mut opts).unwrap();
+        switch("sm9", &mut opts).unwrap();
+        assert_eq!((opts.size_more, opts.shared.size_more), (Some(9), Some(9)));
+    }
+
+    /// Of `-tk` and `-tl` the later stands and the earlier is undone, as
+    /// rar 7.23 honours whichever of the two comes last (measured on 19 Nov
+    /// 2026 beside `a`, `d`, `rn`, `k`, `ch`, `c` and `rr`).
+    #[test]
+    fn the_later_of_tk_and_tl_stands() {
+        for (first, second, keep, latest) in [
+            ("tk", "tl", false, true),
+            ("tl", "tk", true, false),
+            ("tk", "tk", true, false),
+            ("tl", "tl", false, true),
+        ] {
+            let mut opts = Options::default();
+            switch(first, &mut opts).unwrap();
+            switch(second, &mut opts).unwrap();
+            assert_eq!(
+                (opts.keep_archive_time, opts.archive_time_latest),
+                (keep, latest),
+                "-{first} -{second}"
+            );
         }
     }
 

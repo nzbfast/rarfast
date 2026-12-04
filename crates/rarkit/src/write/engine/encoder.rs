@@ -177,7 +177,7 @@ impl Encoder {
         width::on_pool(move || match self {
             Encoder::Rar5(encoder, Some(plan)) => {
                 debug_assert_eq!(emit_from, 0, "a region is a whole member");
-                filters::detect(&span[emit_from..], 0, plan);
+                filters::detect(&span[emit_from..], 0, encoder.longest_filter_span(), plan);
                 encoder.encode_region_filtered(span, emit_from, last, out, plan, 0);
             }
             Encoder::Rar5(encoder, None) => encoder.encode_region(span, emit_from, last, out),
@@ -194,7 +194,7 @@ impl Encoder {
     pub(super) fn chunk(&mut self, chunk: &[u8], last: bool, out: &mut Vec<u8>, base: u64) {
         width::on_pool(move || match self {
             Encoder::Rar5(encoder, Some(plan)) => {
-                filters::detect(chunk, base, plan);
+                filters::detect(chunk, base, encoder.longest_filter_span(), plan);
                 encoder.encode_chunk_filtered(chunk, last, out, plan, base);
             }
             Encoder::Rar5(encoder, None) => encoder.encode_chunk(chunk, last, out),
@@ -218,7 +218,7 @@ impl Encoder {
         match self {
             // The judging is a pool sweep (`filters::detect`).
             Encoder::Rar5(encoder, Some(plan)) => width::on_pool(move || {
-                filters::detect(chunk, 0, plan);
+                filters::detect(chunk, 0, encoder.longest_filter_span(), plan);
                 encoder.stage_filtered(chunk, last, plan, 0);
             }),
             Encoder::Rar5(encoder, None) => encoder.stage(chunk, last),
@@ -233,7 +233,7 @@ impl Encoder {
     pub(super) fn stage_window(&mut self, window: &[u8], last: bool, base: u64) {
         match self {
             Encoder::Rar5(encoder, Some(plan)) => width::on_pool(move || {
-                filters::detect(window, base, plan);
+                filters::detect(window, base, encoder.longest_filter_span(), plan);
                 encoder.stage_filtered(window, last, plan, base);
             }),
             Encoder::Rar5(encoder, None) => encoder.stage(window, last),
@@ -246,6 +246,31 @@ impl Encoder {
     /// beside a flush.
     pub(super) fn plans_filters(&self) -> bool {
         matches!(self, Encoder::Rar5(_, Some(_)))
+    }
+
+    /// Drop whatever is staged and not flushed, as a walk that ended in
+    /// an error does before it puts the slack back or ends the run, both
+    /// of which want nothing staged. The staged chunks are parsed into a
+    /// buffer that is thrown away: the member they were for is not
+    /// written.
+    pub(super) fn drop_staged(&mut self) {
+        let staged = match self {
+            Encoder::Rar5(encoder, _) => encoder.has_staged(),
+            Encoder::Rar29(encoder) => encoder.has_staged(),
+        };
+        if staged {
+            let mut count = 1;
+            flush_windows(self, &mut Vec::new(), false, &mut count);
+        }
+    }
+
+    /// The longest filter span this encoder's members may be given
+    /// (`filters::longest_span`), which [`plan_ahead`] needs too.
+    pub(super) fn longest_filter_span(&self) -> usize {
+        match self {
+            Encoder::Rar5(encoder, _) => encoder.longest_filter_span(),
+            Encoder::Rar29(_) => crate::encode::filter::MAX_SPAN,
+        }
     }
 
     /// [`Encoder::stage_window`] with the window's filter plan already
@@ -334,7 +359,7 @@ impl Encoder {
                 encoder.resume_slid(kept);
                 for (index, chunk) in kept.chunks(window).enumerate() {
                     let at = index * window;
-                    filters::detect(chunk, base + at as u64, plan);
+                    filters::detect(chunk, base + at as u64, encoder.longest_filter_span(), plan);
                     encoder.filter_kept(at, plan, base + at as u64);
                 }
             }),
@@ -390,6 +415,33 @@ impl Encoder {
         match self {
             Encoder::Rar5(encoder, _) => encoder.reads_head(size),
             Encoder::Rar29(encoder) => encoder.reads_head(size),
+        }
+    }
+
+    /// Whether a solid run this encoder starts has its class weighed
+    /// (SPEC-H3 8.1): `Run::weigh_run` reads candidate heads, and the run
+    /// is started with [`Encoder::start_run`].
+    pub(super) fn weighs_run(&self) -> bool {
+        match self {
+            Encoder::Rar5(encoder, _) => encoder.weighs_run(),
+            Encoder::Rar29(encoder) => encoder.weighs_run(),
+        }
+    }
+
+    /// Whether a candidate member's head gives the tree.
+    pub(super) fn head_takes_tree(&self, head: &[u8]) -> bool {
+        match self {
+            Encoder::Rar5(encoder, _) => encoder.head_takes_tree(head),
+            Encoder::Rar29(encoder) => encoder.head_takes_tree(head),
+        }
+    }
+
+    /// End the carried run and start a solid run by its weighed class.
+    pub(super) fn start_run(&mut self, tree: bool) {
+        super::weigh::note_weighed(tree);
+        match self {
+            Encoder::Rar5(encoder, _) => encoder.start_run(tree),
+            Encoder::Rar29(encoder) => encoder.start_run(tree),
         }
     }
 
@@ -601,7 +653,7 @@ impl Encoder {
     pub(super) fn whole_run(&mut self, chunk: &[u8], out: &mut Vec<u8>) {
         width::on_pool(move || match self {
             Encoder::Rar5(encoder, Some(plan)) => {
-                filters::detect(chunk, 0, plan);
+                filters::detect(chunk, 0, encoder.longest_filter_span(), plan);
                 encoder.encode_whole_run(chunk, out, plan);
             }
             Encoder::Rar5(encoder, None) => encoder.encode_whole_run(chunk, out, &[]),

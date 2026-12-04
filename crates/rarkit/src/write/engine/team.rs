@@ -2,6 +2,7 @@
 //! while the writing thread places what they packed, in `add` order.
 
 use super::*;
+use crate::write::store::pull;
 
 /// What one parse block is allowed to add to a member's packed size when
 /// the encoder cannot compress it: the encoder's own figure,
@@ -573,7 +574,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         };
         let mut filled = 0;
         while filled < size {
-            let read = reader.read(&mut bytes[filled..]).map_err(Error::from)?;
+            let read = pull(reader, &mut bytes[filled..]).map_err(Error::from)?;
             if read == 0 {
                 return Err(Error::new(ErrorKind::Truncated));
             }

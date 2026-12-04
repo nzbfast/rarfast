@@ -92,6 +92,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "f_extract_raw"
+path = "fuzz_targets/f_extract_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "f_extract_parallel"
 path = "fuzz_targets/f_extract_parallel.rs"
 test = false

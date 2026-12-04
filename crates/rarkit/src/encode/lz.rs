@@ -30,7 +30,6 @@ use crate::carry::c_lz::codec::rar50::{
     OPTIMAL_REPEAT_LENGTH_BUDGET, OPTIMAL_SHORT_LENGTH_BUDGET, OPTIMAL_SUFFICIENT_LENGTH,
     OPTIMAL_WINDOW_POSITIONS, PRICE_MAX, PRICE_MIN, PRICE_SHIFT,
 };
-use crate::carry::h_ours::codec::rar50::tree::common_prefix_inlined;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -116,6 +115,50 @@ impl Repeats {
             .iter()
             .position(|&held| held == distance && held != 0)
             .map(|k| k as u8)
+    }
+
+    /// Whether a slot holds `distance`: [`Repeats::slot_of`] is some.
+    ///
+    /// Every slot compared and the answers or-ed, with no branch: a
+    /// position's hints are tested against the slots one by one, and a
+    /// test that leaves at the first slot holding the distance mispredicts
+    /// on the bytes.
+    #[inline(always)]
+    pub(crate) fn holds(&self, distance: u32) -> bool {
+        let mut any = false;
+        for held in self.distance {
+            any |= held == distance;
+        }
+        any & (distance != 0)
+    }
+
+    /// The slots a repeated match is scored at, at `at` of `span`, one bit
+    /// a slot in slot order (bit `k` for slot `k`): each slot that holds a
+    /// distance no earlier slot holds, and whose two bytes at that
+    /// distance are the two at `at`.
+    ///
+    /// These are the slots `best_scored` scores, and the same loads: a
+    /// slot's two bytes are read where it holds a distance (an empty slot
+    /// reads the two at `at` again, and a slot repeating an earlier one
+    /// the bytes that one read), so a distance past `at` stops the parse
+    /// here as it did there. Taken as a mask the tests are compares and
+    /// no branch, where a loop over the earlier slots and a test a byte
+    /// mispredicted on the bytes. `at + 1` lies inside `span`.
+    #[inline(always)]
+    pub(crate) fn live_at(&self, span: &[u8], at: usize) -> u32 {
+        let here = u16::from_le_bytes([span[at], span[at + 1]]);
+        let held = self.distance;
+        let mut live = 0;
+        for k in 0..REPEATS {
+            let mut first = held[k] != 0;
+            for earlier in &held[..k] {
+                first &= *earlier != held[k];
+            }
+            let source = at - held[k] as usize;
+            let there = u16::from_le_bytes([span[source], span[source + 1]]);
+            live |= u32::from(first & (there == here)) << k;
+        }
+        live
     }
 }
 
@@ -547,6 +590,9 @@ fn best_scored<F: Format, H: Hinted>(
 ) -> Option<Scored> {
     let span = block.span;
     let room = block.end - at;
+    // The literals' prices by byte, held to their 256 once: no byte's
+    // price is checked.
+    let literal_prices: &[u16; 256] = prices[..256].try_into().unwrap();
     let mut best: Option<Scored> = None;
     let mut consider = |arm: Arm, distance: u32, length: usize, price: u32| {
         if price >= UNPRICED {
@@ -558,7 +604,7 @@ fn best_scored<F: Format, H: Hinted>(
         let exact = length.min(LAZY_EXACT_LITERALS);
         let literals: i64 = span[at..at + exact]
             .iter()
-            .map(|&byte| i64::from(prices[byte as usize]))
+            .map(|&byte| i64::from(literal_prices[byte as usize]))
             .sum::<i64>()
             + i64::from(literal_price) * (length - exact) as i64;
         let gain = literals - i64::from(price);
@@ -573,15 +619,14 @@ fn best_scored<F: Format, H: Hinted>(
     };
     let limit = room.min(format.longest_repeat());
     if limit >= 2 {
-        for k in 0..REPEATS {
+        // The slots in order, each held first and agreeing on its first
+        // two bytes ([`Repeats::live_at`]).
+        let mut live = repeats.live_at(span, at);
+        while live != 0 {
+            let k = live.trailing_zeros() as usize;
+            live &= live - 1;
             let held = repeats.distance[k];
-            if held == 0 || repeats.distance[..k].contains(&held) {
-                continue;
-            }
             let source = at - held as usize;
-            if span[source] != span[at] || span[source + 1] != span[at + 1] {
-                continue;
-            }
             let length = common_prefix(span, source, at, 2, limit);
             let mut price = format.repeat_price(prices, k, length as u32);
             if k == 0 && length == repeats.last_length as usize {
@@ -593,7 +638,7 @@ fn best_scored<F: Format, H: Hinted>(
     let limit = room.min(format.longest());
     let mut found = [Found::default(); FOUND_MAX];
     for &Found { distance, length } in hints.hints(block, at, limit, &mut found) {
-        if repeats.slot_of(distance).is_some() {
+        if repeats.holds(distance) {
             continue;
         }
         let bonus = format.bonus(distance);
@@ -901,6 +946,35 @@ fn lazy_parse_as<F: Format, const EXTEND: bool, const PAIR: bool>(
     }
 }
 
+/// How many of the bytes before `at`, at most `most`, agree with the
+/// bytes `far` before each: [`extend_back`]'s reach. `most` is at most
+/// `at - far`.
+///
+/// Eight bytes a step back while eight are left of `most`: the word ending
+/// at `at - agree` against the one ending `far` before it, whose agreeing
+/// top bytes are the agreeing bytes nearest `at`. Then a byte at a time.
+#[inline(always)]
+fn agree_back(span: &[u8], at: usize, far: usize, most: usize) -> usize {
+    let mut agree = 0;
+    while agree + 8 <= most {
+        let here = u64::from_le_bytes(span[at - agree - 8..at - agree].try_into().unwrap());
+        let there = u64::from_le_bytes(
+            span[at - agree - 8 - far..at - agree - far]
+                .try_into()
+                .unwrap(),
+        );
+        let difference = here ^ there;
+        if difference != 0 {
+            return agree + (difference.leading_zeros() >> 3) as usize;
+        }
+        agree += 8;
+    }
+    while agree < most && span[at - agree - 1] == span[at - agree - 1 - far] {
+        agree += 1;
+    }
+    agree
+}
+
 /// The lazy parse's backward extension of a fresh match at `at`: take back
 /// what was sent over the bytes before it that agree at its distance, and
 /// return the arm and the length it goes out with.
@@ -925,10 +999,7 @@ fn extend_back<F: Format>(
         .min(at - block.start)
         .min(at - far)
         .min(format.longest() - length);
-    let mut agree = 0;
-    while agree < most && span[at - agree - 1] == span[at - agree - 1 - far] {
-        agree += 1;
-    }
+    let mut agree = agree_back(span, at, far, most);
     let mut length = length;
     let mut took_match = false;
     while agree != 0 && tokens.len() > first {
@@ -1523,8 +1594,8 @@ pub(crate) fn fast_parse<F: Format>(
         // position out of reach or its bytes another key's all turn on
         // the input, and a branch on each was guessed wrong too often.
         let back = links.nearest_back(at);
-        let from = at - back;
-        let there = u32::from_le_bytes(span[from..from + 4].try_into().unwrap());
+        let from = at - back.min(at);
+        let there = word_before(span, from, at);
         let chain_asked = (back != 0) & (there == word);
         // Most positions end here, with neither on offer: a literal, by
         // the same test [`fast_choose`] would make of them, and the loop
@@ -1687,6 +1758,61 @@ impl<'a> Blind<'a> {
     }
 }
 
+/// The four bytes at `from`, a position no later than `at`, where four
+/// bytes at `at` lie in `span`: the fast parse's chain candidate, read with
+/// no check. Each position's own four byte load proves the bound.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn word_before(span: &[u8], from: usize, at: usize) -> u32 {
+    debug_assert!(from <= at && at + 4 <= span.len());
+    // SAFETY: the fast parse calls this with `from = at - back.min(at)`,
+    // so `from <= at`, and only once `span.get(at..at + 4)` gave four
+    // bytes, so `at + 4 <= span.len()`: `from..from + 4` lies in `span`.
+    let word = unsafe { span.as_ptr().add(from).cast::<u32>().read_unaligned() };
+    u32::from_le(word)
+}
+
+/// [`common_prefix_inlined`](crate::carry::h_ours::codec::rar50::tree::common_prefix_inlined)
+/// with its bounds proved once: one test that
+/// `candidate` lies before `pos` and that `limit` bytes from `pos` lie in
+/// `span`, then every load unchecked. The same answer wherever `start` is
+/// at most `limit`, as every caller has it.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn common_prefix_proved(
+    span: &[u8],
+    candidate: usize,
+    pos: usize,
+    start: usize,
+    limit: usize,
+) -> usize {
+    assert!(candidate < pos && pos <= span.len() && limit <= span.len() - pos);
+    let base = span.as_ptr();
+    let mut length = start;
+    while length + 8 <= limit {
+        // SAFETY: `candidate < pos` and `length + 8 <= limit <=
+        // span.len() - pos`, both tested above, so each eight byte load
+        // ends at or before `pos + limit <= span.len()`.
+        let (left, right) = unsafe {
+            (
+                base.add(candidate + length).cast::<u64>().read_unaligned(),
+                base.add(pos + length).cast::<u64>().read_unaligned(),
+            )
+        };
+        let difference = u64::from_le(left) ^ u64::from_le(right);
+        if difference != 0 {
+            return length + (difference.trailing_zeros() >> 3) as usize;
+        }
+        length += 8;
+    }
+    // SAFETY: as above, with `length < limit`: one byte each, before
+    // `pos + limit`.
+    while length < limit && unsafe { *base.add(candidate + length) == *base.add(pos + length) } {
+        length += 1;
+    }
+    length
+}
+
 /// The fast parse's choice at a position where a held distance or the
 /// chain has something on offer: the arm, its distance and its length,
 /// [`Arm::Literal`] where neither pays. `held_asked` says some held
@@ -1698,7 +1824,8 @@ impl<'a> Blind<'a> {
 /// it holds no call.
 ///
 /// Its own two compares are INLINED into it on every architecture
-/// ([`common_prefix_inlined`]): this function is the call, so a second one
+/// ([`common_prefix_proved`], whose loads are proved once a call): this
+/// function is the call, so a second one
 /// inside it buys nothing. Counted 2 Oct 2026 at one thread, level 1
 /// retires 2.3 to 2.4 percent fewer instructions for it on x86-64 and 3.7
 /// to 4.2 on aarch64, in the plain and the `pinned` build alike.
@@ -1732,7 +1859,7 @@ fn fast_choose<F: Format>(
         {
             continue;
         }
-        let agree = common_prefix_inlined(span, from, at, 2, room.min(format.longest_repeat()));
+        let agree = common_prefix_proved(span, from, at, 2, room.min(format.longest_repeat()));
         let saves = literal * agree as i32 - FAST_HELD_PRICE;
         if saves > gain {
             gain = saves;
@@ -1744,7 +1871,7 @@ fn fast_choose<F: Format>(
     if length < FAST_HELD_ENOUGH {
         if let Some(from) = chained {
             let back = (at - from) as u32;
-            let agree = common_prefix_inlined(span, from, at, 4, room.min(format.longest()));
+            let agree = common_prefix_proved(span, from, at, 4, room.min(format.longest()));
             if agree >= FAST_LEAST
                 && agree >= 2 + format.bonus(back) as usize
                 && held.slot_of(back).is_none()
@@ -2170,4 +2297,97 @@ fn optimal_window<F: Format, const EXTEND: bool>(
         next += length;
     }
     (next, state)
+}
+
+/// The fast parse's proved compare and the backward extension's eight
+/// byte reach against the byte at a time walks they replace.
+#[cfg(test)]
+mod proved_compare_tests {
+    use super::{agree_back, common_prefix_proved};
+
+    /// Bytes with long repeats at many distances and short breaks in them.
+    fn sample(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize
+        };
+        let mut bytes: Vec<u8> = Vec::with_capacity(len);
+        while bytes.len() < len {
+            let pick = next();
+            if bytes.len() > 64 && pick % 3 != 0 {
+                let back = 1 + next() % bytes.len().min(300);
+                let run = next() % 40;
+                for _ in 0..run {
+                    let byte = bytes[bytes.len() - back];
+                    bytes.push(byte);
+                }
+            } else {
+                bytes.push((pick % 7) as u8);
+            }
+        }
+        bytes.truncate(len);
+        bytes
+    }
+
+    #[test]
+    fn the_proved_compare_gives_the_checked_lengths() {
+        for seed in 1..4 {
+            let span = sample(6000, seed);
+            for pos in 1..span.len() {
+                for back in [1usize, 2, 3, 7, 8, 9, 15, 16, 17, 64, 255] {
+                    let Some(candidate) = pos.checked_sub(back) else {
+                        continue;
+                    };
+                    let room = span.len() - pos;
+                    for limit in [room, room.min(258), room.min(9), room.min(4)] {
+                        for start in [0usize, 2, 4] {
+                            if start > limit {
+                                continue;
+                            }
+                            let mut expect = start;
+                            while expect != limit && span[candidate + expect] == span[pos + expect]
+                            {
+                                expect += 1;
+                            }
+                            assert_eq!(
+                                common_prefix_proved(&span, candidate, pos, start, limit),
+                                expect,
+                                "pos {pos} back {back} limit {limit} start {start}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_eight_byte_reach_back_gives_the_byte_reach() {
+        for seed in 1..4 {
+            let span = sample(6000, seed);
+            for at in 1..span.len() {
+                for far in [1usize, 2, 3, 7, 8, 9, 16, 33, 255] {
+                    if far > at {
+                        continue;
+                    }
+                    for back in [0usize, 1, 7, 8, 9, 31, 32, 100] {
+                        let most = back.min(at - far);
+                        let mut expect = 0;
+                        while expect < most && span[at - expect - 1] == span[at - expect - 1 - far]
+                        {
+                            expect += 1;
+                        }
+                        assert_eq!(
+                            agree_back(&span, at, far, most),
+                            expect,
+                            "at {at} far {far} most {most}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

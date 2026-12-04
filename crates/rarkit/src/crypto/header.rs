@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use super::cbc::{decrypt_run, encrypt_run};
 
 use super::rar5::read_vint;
-use super::{KeyCache, Rar4Key, Rar5Cipher, Rar5Keys};
+use super::{KeyCache, Rar4Cipher, Rar4Key, Rar5Cipher, Rar5Keys};
 use crate::error::{Corruption, Error, ErrorKind, Result};
 use crate::source::RangeSource;
 use crate::types::Password;
@@ -146,6 +146,13 @@ fn round16(n: u64) -> u64 {
     (n + 15) & !15
 }
 
+/// `pos + len`: a header whose bytes would run past the top of a u64 is
+/// one no source holds, `Truncated` as any header cut short is.
+fn header_end(pos: u64, len: u64) -> Result<u64> {
+    pos.checked_add(len)
+        .ok_or_else(|| Error::new(ErrorKind::Truncated).with_offset(pos))
+}
+
 /// Read exactly `buf.len()` bytes at `offset`; a short source is
 /// `Truncated`, a source error is `Source`.
 fn read_exact_at(src: &dyn RangeSource, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
@@ -155,7 +162,7 @@ fn read_exact_at(src: &dyn RangeSource, mut offset: u64, mut buf: &mut [u8]) -> 
             Ok(n) => {
                 let n = n.min(buf.len());
                 buf = &mut buf[n..];
-                offset += n as u64;
+                offset = offset.saturating_add(n as u64);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(Error::new(ErrorKind::Source(e)).with_offset(offset)),
@@ -200,6 +207,13 @@ impl HeaderReader {
         &self.buf[..self.len]
     }
 
+    /// The bytes the reader's buffer has grown to, for the tests of what
+    /// a header past the caller's limit is allowed to cost.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Put the first block's PLAINTEXT, already deciphered to learn the
     /// size, at the front, then read the rest of the padded ciphertext
     /// (from `at`) behind it. The caller deciphers `buf[16..padded]`
@@ -233,20 +247,27 @@ impl HeaderReader {
         password: &Password,
         cache: &mut KeyCache,
     ) -> Result<Rar4HeaderSpan> {
-        self.rar4_from(&mut src, pos, password, cache)
+        self.rar4_from(&mut src, pos, password, cache, u64::MAX)
     }
 
     /// [`HeaderReader::rar4`] over any [`HeaderBytes`]. A password with a
     /// character outside the basic plane is tried under both readings of
     /// spec B 3.2, the observed one first.
+    ///
+    /// `max_header` is the caller's header limit (spec F 4.1), which a
+    /// header is judged against before anything is sized by it, as
+    /// [`HeaderReader::rar5_from`] judges one.
     pub(crate) fn rar4_from(
         &mut self,
         src: &mut impl HeaderBytes,
         pos: u64,
         password: &Password,
         cache: &mut KeyCache,
+        max_header: u64,
     ) -> Result<Rar4HeaderSpan> {
-        cache.rar4_either_reading(password, |cache| self.rar4_under(src, pos, password, cache))
+        cache.rar4_either_reading(password, |cache| {
+            self.rar4_under(src, pos, password, cache, max_header)
+        })
     }
 
     /// One reading of the encrypted header at `pos`, under the key the
@@ -257,6 +278,7 @@ impl HeaderReader {
         pos: u64,
         password: &Password,
         cache: &mut KeyCache,
+        max_header: u64,
     ) -> Result<Rar4HeaderSpan> {
         self.len = 0;
         let mut head = [0u8; 24];
@@ -280,6 +302,27 @@ impl HeaderReader {
             return Err(corrupt().with_offset(pos));
         }
         let padded = round16(u64::from(size)) as usize;
+        let end = header_end(pos, 8 + padded as u64)?;
+        // Past the caller's header limit nothing is sized by the header
+        // (spec F 4.1). Without a check value a RAR 4 header's size is
+        // known to be the header's only once its CRC16 holds, and a wrong
+        // password shows as that CRC16 failing (spec K 3.6.4): so the
+        // checksum is still judged, over the deciphered bytes as they
+        // pass through a fixed buffer, and the limit is named only for a
+        // header that is sound. Until 19 Nov 2026 the header was read
+        // whole into a buffer of its size first, up to 64 KiB, under any
+        // limit.
+        if u64::from(size) > max_header {
+            if !self.rar4_checksum_streamed(src, pos, key, first, &open, size)? {
+                return Err(Error::new(ErrorKind::HeaderChecksum).with_offset(pos));
+            }
+            return Err(Error::new(ErrorKind::LimitExceeded {
+                resource: crate::error::Resource::HeaderSize,
+                needed: u64::from(size),
+                limit: max_header,
+            })
+            .with_offset(pos));
+        }
         self.fill(src, pos + 24, &open, padded)?;
         key.run(first, &mut self.buf[16..padded]);
         let plain = &self.buf[..usize::from(size)];
@@ -288,14 +331,44 @@ impl HeaderReader {
             return Err(Error::new(ErrorKind::HeaderChecksum).with_offset(pos));
         }
         self.len = usize::from(size);
-        Ok(Rar4HeaderSpan {
-            size,
-            end: pos + 8 + padded as u64,
-        })
+        Ok(Rar4HeaderSpan { size, end })
+    }
+
+    /// Whether the CRC16 of the RAR 4 encrypted header at `pos` holds,
+    /// judged without holding the header: `open` is its first block
+    /// deciphered, `first` that block's ciphertext, and the rest of the
+    /// padded ciphertext is read, deciphered and summed a fixed buffer at
+    /// a time. A source that ends inside the header is `Truncated`, as
+    /// the whole read's is.
+    fn rar4_checksum_streamed(
+        &mut self,
+        src: &mut impl HeaderBytes,
+        pos: u64,
+        key: &Rar4Cipher,
+        first: [u8; 16],
+        open: &[u8; 16],
+        size: u16,
+    ) -> Result<bool> {
+        let size = usize::from(size);
+        let padded = round16(size as u64) as usize;
+        let mut sum = crc32fast::Hasher::new();
+        sum.update(&open[2..size.min(16)]);
+        let mut chain = first;
+        let mut chunk = Zeroizing::new([0u8; 512]);
+        let mut done = 16usize;
+        while done < padded {
+            let take = (padded - done).min(chunk.len());
+            src.read_exact_at(pos + 8 + done as u64, &mut chunk[..take])?;
+            chain = key.run(chain, &mut chunk[..take]);
+            sum.update(&chunk[..take.min(size.saturating_sub(done))]);
+            done += take;
+        }
+        Ok(sum.finalize() as u16 == u16::from_le_bytes([open[0], open[1]]))
     }
 
     /// Read and decrypt the RAR 5 encrypted header at `pos` (its IV first).
-    /// The size is bounded (2 MiB) before any allocation; the CRC32 over
+    /// The size is bounded (2 MiB here; the walk passes the caller's
+    /// `max_header` to [`HeaderReader::rar5_from`]) before any allocation; the CRC32 over
     /// the plaintext is checked (`HeaderChecksum`).
     // The walk reads through its window (`rar4_from`, `rar5_from`); this
     // direct form serves the tests, the fuzz targets and the test walker.
@@ -306,7 +379,12 @@ impl HeaderReader {
         pos: u64,
         keys: &Rar5Keys,
     ) -> Result<Rar5HeaderSpan> {
-        self.rar5_from(&mut src, pos, &Rar5Cipher::new(keys.clone()))
+        self.rar5_from(
+            &mut src,
+            pos,
+            &Rar5Cipher::new(keys.clone()),
+            RAR5_MAX_HEADER,
+        )
     }
 
     /// [`HeaderReader::rar5`] over any [`HeaderBytes`].
@@ -315,6 +393,7 @@ impl HeaderReader {
         src: &mut impl HeaderBytes,
         pos: u64,
         keys: &Rar5Cipher,
+        max_header: u64,
     ) -> Result<Rar5HeaderSpan> {
         self.len = 0;
         let mut head = [0u8; 32];
@@ -326,12 +405,28 @@ impl HeaderReader {
         let mut open = first;
         keys.run(iv, &mut open);
         let mut at = 4;
-        let size = read_vint(&open[..4 + 3], &mut at).ok_or_else(|| corrupt().with_offset(pos))?;
-        if size == 0 || size > RAR5_MAX_HEADER {
+        // The size vint is read as a clear header's is, whole, from the
+        // first block: a bound of its own here would refuse a header the
+        // caller's limit allows, and pass one it does not.
+        let size = read_vint(&open, &mut at).ok_or_else(|| corrupt().with_offset(pos))?;
+        if size == 0 {
             return Err(corrupt().with_offset(pos));
         }
-        let len = at as u64 + size;
+        let len = (at as u64)
+            .checked_add(size)
+            .ok_or_else(|| corrupt().with_offset(pos))?;
+        // Spec F 4.1 and 3.2.11: the CALLER'S header limit, judged on the
+        // same figure a clear header is, before anything is sized by it.
+        if len > max_header {
+            return Err(Error::new(ErrorKind::LimitExceeded {
+                resource: crate::error::Resource::HeaderSize,
+                needed: len,
+                limit: max_header,
+            })
+            .with_offset(pos));
+        }
         let padded = round16(len) as usize;
+        let end = header_end(pos, 16 + padded as u64)?;
         self.fill(src, pos + 32, &open, padded)?;
         keys.run(first, &mut self.buf[16..padded]);
         let len = len as usize;
@@ -342,9 +437,6 @@ impl HeaderReader {
             return Err(Error::new(ErrorKind::HeaderChecksum).with_offset(pos));
         }
         self.len = len;
-        Ok(Rar5HeaderSpan {
-            len,
-            end: pos + 16 + padded as u64,
-        })
+        Ok(Rar5HeaderSpan { len, end })
     }
 }

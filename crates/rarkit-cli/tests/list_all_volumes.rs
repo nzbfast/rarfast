@@ -304,6 +304,30 @@ fn without_split_marks(listing: &str) -> String {
     out
 }
 
+/// A listing as the comparison below reads it. On Windows two things
+/// are taken out that SPEC-CLI records of the reference there but gives
+/// no rule for (9.8): the lines' carriage returns, and the separator in
+/// the name an `Archive:` line prints, which unrar spells with a
+/// backslash whatever was typed. The members' names are compared as
+/// printed: 9.8 rules them, a backslash between components on Windows.
+fn as_compared(listing: &str) -> String {
+    if !cfg!(windows) {
+        return listing.to_owned();
+    }
+    let listing = listing.replace("\r\n", "\n");
+    let mut out = String::with_capacity(listing.len());
+    for line in listing.split_inclusive('\n') {
+        match line.strip_prefix("Archive: ") {
+            Some(name) => {
+                out.push_str("Archive: ");
+                out.push_str(&name.replace('\\', "/"));
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// The reference's sets, listed by rarfast and by unrar: `l -v` and
 /// `lb -v` the same byte for byte, `lt -v` the same but for the split
 /// marks. Skipped, and says so, where no genuine `rar` and `unrar` are on
@@ -327,8 +351,8 @@ fn l_v_and_lt_v_match_unrar_on_the_reference_s_sets() {
                 let ours = run(&rarfast(), &dir, &[command, "-v", named]);
                 let theirs = run(&unrar, &dir, &[command, "-v", named]);
                 assert_eq!(ours.code, theirs.code, "`{command} -v {named}`");
-                let mut want = without_banner(&theirs.stdout);
-                let mut got = ours.stdout.clone();
+                let mut want = without_banner(&as_compared(&theirs.stdout));
+                let mut got = as_compared(&ours.stdout);
                 if command.starts_with("lt") {
                     want = without_split_marks(&want);
                     got = without_split_marks(&got);

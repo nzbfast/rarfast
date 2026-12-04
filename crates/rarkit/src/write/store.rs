@@ -243,7 +243,7 @@ pub(crate) fn seek_says_store(
         }
         let mut filled = 0;
         while filled < sample.len() {
-            let read = reader.read(&mut sample[filled..]).map_err(Error::from)?;
+            let read = pull(reader, &mut sample[filled..]).map_err(Error::from)?;
             if read == 0 {
                 return Err(Error::new(ErrorKind::Truncated));
             }
@@ -595,7 +595,7 @@ impl Prefix {
             piece.resize(to, 0);
             let mut filled = at;
             while filled < to {
-                let read = reader.read(&mut piece[filled..to]).map_err(Error::from)?;
+                let read = pull(reader, &mut piece[filled..to]).map_err(Error::from)?;
                 if read == 0 {
                     return Err(Error::new(ErrorKind::Truncated));
                 }
@@ -654,6 +654,34 @@ impl Prefix {
         Ok(&self.pieces[0][..bytes])
     }
 
+    /// Whether what is held is member `index`'s.
+    pub(crate) fn holds(&self, index: usize) -> bool {
+        self.member == Some(index)
+    }
+
+    /// Hands `each` up to `most` of member `index`'s held bytes not yet
+    /// served, in order, WITHOUT serving them: a later [`Prefix::read`]
+    /// still gives them back. How many were handed. For a member read
+    /// twice (`Run::peek_digest`): its checksum is taken first.
+    pub(crate) fn peek(&self, index: usize, most: u64, mut each: impl FnMut(&[u8])) -> u64 {
+        if self.member != Some(index) {
+            return 0;
+        }
+        let mut handed = 0u64;
+        let mut skip = self.served;
+        for piece in &self.pieces {
+            if handed == most {
+                break;
+            }
+            let rest = &piece[skip..];
+            skip = 0;
+            let n = rest.len().min((most - handed) as usize);
+            each(&rest[..n]);
+            handed += n as u64;
+        }
+        handed
+    }
+
     /// The bytes held and not yet served back, which is what they cost.
     pub(crate) fn held(&self) -> usize {
         self.pulled
@@ -707,7 +735,21 @@ impl Prefix {
                 }
             }
         }
-        reader.read(buf)
+        pull(reader, buf)
+    }
+}
+
+/// One read of a caller's payload reader, retried for as long as it
+/// answers `std::io::ErrorKind::Interrupted`, which `std::io::Read`'s
+/// contract makes a read to try again and never the end of a payload
+/// (spec G 3.7.2). Every pull of a payload goes
+/// through here, directly or through [`Prefix::read`].
+pub(crate) fn pull<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
     }
 }
 

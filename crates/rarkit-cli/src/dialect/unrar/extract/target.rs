@@ -46,11 +46,84 @@ pub(super) fn dest_base(dest: &str) -> &str {
 /// replaced, ONLY through [`KnownDirs::unmake`] and
 /// [`KnownDirs::set_before`], and both empty the memo: a yes the memo
 /// kept after its set took it back would be a wrong answer.
+///
+/// A directory this run made is also known by what the file system calls
+/// it ([`DirId`]), not only by the bytes of one spelling. macOS and Windows
+/// resolve names that differ only in letter case, and macOS names that
+/// differ only in NFC against NFD form, to ONE entry, and an archive may
+/// spell one directory both ways. Keyed by the bytes alone, the second
+/// spelling passed for a directory this run had just made, a refused
+/// member's clean-up then removed the real directory under it while the
+/// first spelling stayed "made", a link was planted in its place, and a
+/// later member was written through the link, outside the destination
+/// (spec F 3.8.3; measured 11 Nov 2026 on APFS, with and without `-ola`).
+/// So a second spelling of a directory already made is known as made
+/// but is never made again ([`KnownDirs::make_as`]), and removing a
+/// directory takes every spelling of it out ([`KnownDirs::unmake`]).
+/// What stood before the run needs none of this: the snapshot asks the
+/// file system for every spelling the archive uses.
 #[derive(Default)]
 pub(super) struct KnownDirs {
     before: HashSet<PathBuf>,
     made: HashSet<PathBuf>,
+    /// What the file system calls each directory this run made, where it
+    /// could say: one entry a directory, so an archive of many folders
+    /// pays a small key each and no second copy of its path.
+    ids: HashSet<DirId>,
+    /// Each LATER spelling of a directory already in `ids`, with it: rare,
+    /// so a list.
+    aliases: Vec<(DirId, PathBuf)>,
     memo: ParentMemo,
+}
+
+/// One directory as the file system knows it: device and inode on Unix;
+/// elsewhere the path the system resolves it to, which settles letter
+/// case. Taken from a real directory only, never through a link.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(super) struct DirId {
+    #[cfg(unix)]
+    node: (u64, u64),
+    #[cfg(not(unix))]
+    resolved: PathBuf,
+}
+
+impl DirId {
+    /// `path`'s identity, from its own `lstat` `meta`; `None` for anything
+    /// but a real directory.
+    pub(super) fn of(path: &Path, meta: &fs::Metadata) -> Option<Self> {
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let _ = path;
+            Some(Self {
+                node: (meta.dev(), meta.ino()),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            fs::canonicalize(path)
+                .ok()
+                .map(|resolved| Self { resolved })
+        }
+    }
+
+    /// The identity of what stands at `path`, by `lstat`.
+    pub(super) fn at(path: &Path) -> Option<Self> {
+        fs::symlink_metadata(path)
+            .ok()
+            .and_then(|meta| Self::of(path, &meta))
+    }
+}
+
+/// [`links::is_real_dir`] and the directory's identity from the same
+/// `lstat`: `None` where `path` is not a real directory, `Some(None)` for
+/// one whose identity the system would not give.
+pub(super) fn real_dir_id(path: &Path) -> Option<Option<DirId>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    (meta.is_dir() && !meta.file_type().is_symlink()).then(|| DirId::of(path, &meta))
 }
 
 impl KnownDirs {
@@ -69,15 +142,60 @@ impl KnownDirs {
         self.before.contains(path) || self.made.contains(path)
     }
 
-    /// This run made `path`; `false` where it already had. A path added
-    /// takes no yes back, so the memo stands.
+    /// Whether this run made the directory standing at `path`, under this
+    /// spelling or another the file system takes for it.
+    pub(super) fn made_here(&self, path: &Path) -> bool {
+        self.made.contains(path)
+            || (!self.ids.is_empty() && DirId::at(path).is_some_and(|id| self.ids.contains(&id)))
+    }
+
+    /// This run made `path`; `false` where it already had, under this
+    /// spelling or another (see [`KnownDirs::make_as`]). The identity is
+    /// read from the file system here.
     pub(super) fn make(&mut self, path: PathBuf) -> bool {
+        let id = DirId::at(&path);
+        self.make_as(path, id)
+    }
+
+    /// [`KnownDirs::make`] for a directory whose identity the caller has
+    /// read already. A spelling of a directory this run made before is
+    /// recorded as made, so the walk takes it as there, and answers
+    /// `false`: it is not made again, announced again, or removed with
+    /// a refused member that merely passed through it. A path added takes
+    /// no yes back, so the memo stands.
+    pub(super) fn make_as(&mut self, path: PathBuf, id: Option<DirId>) -> bool {
+        if self.made.contains(&path) {
+            return false;
+        }
+        if let Some(id) = id {
+            if self.ids.contains(&id) {
+                self.aliases.push((id, path.clone()));
+                self.made.insert(path);
+                return false;
+            }
+            self.ids.insert(id);
+        }
         self.made.insert(path)
     }
 
-    /// This run removed a directory it had made: the memo is emptied.
-    pub(super) fn unmake(&mut self, path: &Path) {
+    /// This run removed a directory it had made under `path`, the spelling
+    /// it was first made under (every directory a refused member's open
+    /// captured is one: [`KnownDirs::make_as`] answered `true` for it),
+    /// whose identity was `id` before it went: every other spelling of it
+    /// leaves the set too, and the memo is emptied.
+    pub(super) fn unmake(&mut self, path: &Path, id: Option<DirId>) {
         self.made.remove(path);
+        if let Some(id) = id {
+            self.ids.remove(&id);
+            let made = &mut self.made;
+            self.aliases.retain(|(other, spelling)| {
+                let same = *other == id;
+                if same {
+                    made.remove(spelling);
+                }
+                !same
+            });
+        }
         self.memo.forget();
     }
 
@@ -446,7 +564,7 @@ impl Run<'_> {
                 }
                 continue;
             };
-            if self.dirs.make(dir.clone()) {
+            if self.dirs.make_as(dir.clone(), DirId::of(&dir, &made)) {
                 if let Some(capture) = self.capture.as_mut() {
                     capture.dirs.push(dir.clone());
                 }
@@ -538,7 +656,7 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::dest_base;
-    use super::{KnownDirs, ParentMemo};
+    use super::{DirId, KnownDirs, ParentMemo};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
@@ -560,7 +678,7 @@ mod tests {
         assert!(dirs.parent_known(made) && dirs.parent_known(other));
         // The run removes one directory it made: no yes is kept, not the
         // other's either, and the sets answer for both.
-        dirs.unmake(made);
+        dirs.unmake(made, None);
         assert!(!dirs.parent_known(made) && !dirs.parent_known(other));
         assert!(
             !dirs.parent_exists(made),
@@ -578,6 +696,31 @@ mod tests {
         dirs.set_before(HashSet::new());
         assert!(!dirs.parent_known(before) && !dirs.parent_known(other));
         assert!(!dirs.parent_exists(before) && dirs.parent_exists(other));
+    }
+
+    /// TWO SPELLINGS OF ONE DIRECTORY ARE ONE DIRECTORY. The second
+    /// spelling of a directory already made is there for the walk but is
+    /// not made again, so no refused member owns it; and removing the
+    /// directory under the spelling it was made under takes both out, so
+    /// neither answers yes for a directory that is gone. One identity stands for what the
+    /// file system would give both spellings on macOS or Windows.
+    #[test]
+    fn two_spellings_of_one_directory_are_made_and_removed_together() {
+        let id = DirId::at(&std::env::temp_dir()).expect("the temporary directory");
+        let (first, twin) = (Path::new("out/Sub"), Path::new("out/sub"));
+        let mut dirs = KnownDirs::default();
+        assert!(dirs.make_as(first.to_path_buf(), Some(id.clone())));
+        assert!(!dirs.make_as(twin.to_path_buf(), Some(id.clone())));
+        assert!(dirs.made(first) && dirs.made(twin));
+        assert!(dirs.parent_exists(first) && dirs.parent_exists(twin));
+        dirs.unmake(first, Some(id.clone()));
+        assert!(!dirs.made(first) && !dirs.made(twin));
+        assert!(!dirs.parent_exists(first) && !dirs.parent_exists(twin));
+        // Gone, it is new again under either spelling.
+        assert!(dirs.make_as(first.to_path_buf(), Some(id)));
+        // A path whose identity was not read is known by its bytes alone.
+        assert!(dirs.make_as(PathBuf::from("out/other"), None));
+        assert!(!dirs.make_as(PathBuf::from("out/other"), None));
     }
 
     /// AN ARCHIVE MADE TO CROWD THE MEMO GETS THE OLD SPEED AND NEVER A

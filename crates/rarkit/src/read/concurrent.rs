@@ -96,6 +96,8 @@ mod range;
 use range::*;
 mod handoff;
 use handoff::*;
+mod behind;
+pub(crate) use behind::{behind_floor, writes_behind, Behind};
 pub(crate) use handoff::{next_on, Done, Handoff, PoolOut, Unfinished};
 mod bench;
 pub(crate) use bench::Bench;

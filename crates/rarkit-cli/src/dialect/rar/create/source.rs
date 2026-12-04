@@ -121,6 +121,47 @@ pub(super) const WINDOWS_COLD_INPUT: bool = cfg!(all(target_os = "macos", featur
 /// with a winning row ([`WINDOWS_COLD_INPUT`]).
 pub(super) const WINDOWED_FROM: u64 = 2 << 30;
 
+/// The smallest member read through a window where it is the command's
+/// ONLY file ([`windowed_from_of`]): a gibibyte.
+///
+/// **Why the lone member and not the rest.** The floor at 2 GiB is the
+/// cost at each member's END, where the reader waits for the writer to
+/// take the last slabs and open the next file ([`WINDOWS_COLD_INPUT`]):
+/// eight members of a gibibyte lost with a window. A command of one file
+/// has one end, after which nothing is read, so that cost is not paid at
+/// all. Counted on two media files of about 1.1 GB, an H.264 episode
+/// (1,137,604,758 bytes) and Sintel at 1080p (1,172,428,172), each stored
+/// alone from a cold source, the floor at 2 GiB against this one (paired
+/// medians, K=15, 18 Nov 2026): an M3 Ultra 0.89x and 0.91x the wall, an
+/// M1 Ultra 0.87x on both; warm, where no window is taken, level. The
+/// archives are byte-identical. What it costs, as at 2 GiB: peak resident
+/// memory 17 MiB to 274 MiB, and about 0.1 s more CPU.
+pub(super) const WINDOWED_ALONE_FROM: u64 = 1 << 30;
+
+/// The least member length windowed when found cold, or `None` for no
+/// window: [`windows_cold_input`] where the command adds more than one
+/// file, and [`WINDOWED_ALONE_FROM`] in its place where the command adds
+/// ONE regular file and no directory, the size it falls to only where a
+/// window is taken at all and nothing has stated a floor.
+pub(super) fn windowed_from_of(shipped: Option<u64>, said: bool, lone: bool) -> Option<u64> {
+    match shipped {
+        Some(from) if lone && !said => Some(from.min(WINDOWED_ALONE_FROM)),
+        other => other,
+    }
+}
+
+/// Whether `RARFAST_CREATE_WINDOW_MIB` states the floor (a `reserve-knob`
+/// build only): a stated floor holds for a lone member too, so one binary
+/// counts the shipped floor and the old one.
+pub(super) fn window_floor_said() -> bool {
+    #[cfg(all(not(test), feature = "reserve-knob"))]
+    {
+        return std::env::var("RARFAST_CREATE_WINDOW_MIB").is_ok();
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 /// The least member length windowed when found cold, or `None` for no
 /// window: [`WINDOWS_COLD_INPUT`] and [`WINDOWED_FROM`]; in a `reserve-knob`
 /// build what `RARFAST_CREATE_WINDOW_MIB` says (`0` none, else the floor in

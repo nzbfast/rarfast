@@ -407,6 +407,9 @@ pub(crate) struct LaneBudget {
     /// ([`LaneBudget::held_at`]): where they do, a member waiting is
     /// counted in a chunk's share.
     gated: bool,
+    /// Members decoding right now whose writes may go behind them, onto a
+    /// writer thread of their own ([`LaneBudget::behind_in`]).
+    behind: AtomicUsize,
 }
 
 impl LaneBudget {
@@ -432,6 +435,55 @@ impl LaneBudget {
             cores: None,
             grant_bytes: u64::MAX,
             gated: false,
+            behind: AtomicUsize::new(0),
+        }
+    }
+
+    /// Count one member whose writes may go behind it for as long as the
+    /// returned guard lives: a large member written to a file of its own
+    /// (`concurrent::writes_behind`).
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn behind_in(self: &Arc<Self>) -> BehindIn {
+        self.behind.fetch_add(1, Ordering::AcqRel);
+        BehindIn {
+            budget: Arc::clone(self),
+        }
+    }
+
+    /// The members [`LaneBudget::behind_in`] counts right now.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn behind(&self) -> usize {
+        self.behind.load(Ordering::Acquire)
+    }
+
+    /// One unit of the ceiling for a WRITER thread, if one is free now:
+    /// never waited for, and never taken while a member waits for a unit
+    /// of its own. Given back when the returned guard drops. A writer
+    /// waits on nothing but the caller's writer, so a unit it holds is
+    /// always given back on its own (this module's header, why the wait
+    /// cannot deadlock).
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn writer_unit(self: &Arc<Self>) -> Option<WriterUnit> {
+        if self.place.wanted() {
+            return None;
+        }
+        let mut now = self.units.load(Ordering::SeqCst);
+        loop {
+            let (members, held) = split(now);
+            if members.max(1) + held >= self.ceiling {
+                return None;
+            }
+            match self
+                .units
+                .compare_exchange_weak(now, now + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => {
+                    return Some(WriterUnit {
+                        budget: Arc::clone(self),
+                    })
+                }
+                Err(seen) => now = seen,
+            }
         }
     }
 
@@ -701,6 +753,28 @@ impl LaneBudget {
             spilled,
             _here: PhantomData,
         }
+    }
+}
+
+/// One member counted by [`LaneBudget::behind_in`].
+pub(crate) struct BehindIn {
+    budget: Arc<LaneBudget>,
+}
+
+impl Drop for BehindIn {
+    fn drop(&mut self) {
+        self.budget.behind.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A writer thread's unit of the ceiling ([`LaneBudget::writer_unit`]).
+pub(crate) struct WriterUnit {
+    budget: Arc<LaneBudget>,
+}
+
+impl Drop for WriterUnit {
+    fn drop(&mut self) {
+        self.budget.give_back(1);
     }
 }
 

@@ -38,7 +38,8 @@
 //!
 //! **Where it is armed** ([`Run::arm_ahead`]): `x` and `e` on the pool's
 //! walk, on Linux, where no member of the archive is a link or a copy and
-//! no rule looks at a name before creating it (`-o-`); for a member that
+//! no rule looks at a name before creating it (`-o-`) or numbers a name
+//! by what stands on disk (`-or`); for a member that
 //! is a plain file, not encrypted (or encrypted with a password check
 //! record, below), not split, not of an unknown version,
 //! and no larger than a member held in memory ([`output::HOLD_BOUND`]),
@@ -531,6 +532,17 @@ impl Run<'_> {
         if !asked.on || !matches!(self.mode, Mode::Extract { .. }) || self.keeps_silently() {
             return;
         }
+        // `-or`: a taken name sends a member to the next free numbered
+        // name, judged by what stands on disk when the walk reaches it, so
+        // a file made ahead for a LATER member can be what takes that
+        // name. Then `a.txt` over an existing file skipped `a(1).txt`,
+        // made ahead for the member of that name, went to `a(2).txt`, and
+        // the two swapped places (8 runs in 20 at `-mt2`, counted 11 Nov
+        // 2026 on an Apple M5 Max; unrar 7.23 names them in archive
+        // order every time). Under that rule no file is made ahead.
+        if self.opts.overwrite == Overwrite::Rename {
+            return;
+        }
         // A link or a copy anywhere: their opens and closes read and make
         // names of other members, so nothing is made ahead of them.
         if self.plan.iter().any(|p| p.member.redirect.is_some()) {
@@ -721,7 +733,7 @@ impl Run<'_> {
         made.sort_by_key(|&range| std::cmp::Reverse(range.1 - range.0));
         for range in made {
             let dir = Path::new(ahead.text(range));
-            if !self.dirs.made(dir) {
+            if !self.dirs.made_here(dir) {
                 let _ = fs::remove_dir(dir);
             }
         }

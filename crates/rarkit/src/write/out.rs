@@ -191,6 +191,11 @@ impl<V: VolumeSource> Out<V> {
         self.opened
     }
 
+    /// The bytes held now for a correction still outstanding.
+    pub(crate) fn holding(&self) -> u64 {
+        self.hold.len() as u64
+    }
+
     /// The most bytes held at once for a correction.
     pub(crate) fn held_peak(&self) -> u64 {
         self.held_peak

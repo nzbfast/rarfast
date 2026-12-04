@@ -186,7 +186,11 @@ struct ServiceRec {
 /// the decoder tables and one copy buffer. Counted 29 Sep 2026: a 300 KB RAR 5
 /// member read alone peaks at 1.4 MiB of engine working memory, its 1 MiB
 /// floor ring included; 1 MiB covers the rest with room.
-const ONE_MEMBER_FIXED: u64 = 1 << 20;
+///
+/// The concurrent pool prices a never-started worker's first member with
+/// it too (`read::concurrent`), since that worker's decoder builds the
+/// same tables beside its window (SPEC-API 8.4.1 item 1's fixed part).
+pub(crate) const ONE_MEMBER_FIXED: u64 = 1 << 20;
 
 /// One volume, read.
 ///
@@ -222,6 +226,13 @@ pub struct Archive {
     /// two or three of the blocks, and storing them twice is 32 bytes a
     /// member against a 4 MiB ceiling (spec F 7.2, 7.3.7).
     other_blocks: Vec<(u32, BlockInfo)>,
+    /// The bytes held in the five tables above that grow only on rare
+    /// headers (`services`, `blakes`, `redirects`, `versions` and
+    /// `other_blocks`), kept as each push is made, so the member-table
+    /// budget (spec F 4.2, 4.3 item 2) counts all five while the check
+    /// run once per header reads one word and not five lengths: that
+    /// check is on the per-header loop of the open.
+    side_bytes: u64,
     /// Bytes this archive has charged to the process-wide working-memory
     /// counter, released when it is dropped.
     charged: u64,
@@ -236,6 +247,20 @@ pub struct Archive {
     /// done FROM the archive later (a rewrite), which owes the caller the
     /// limit they named here.
     memory: crate::MemoryPolicy,
+    /// The main header and the end record as the walk parsed them, which
+    /// an extraction from this archive replays ([`Archive::replay_into`]).
+    main: Option<crate::read::block::Main>,
+    end: Option<crate::read::block::EndHdr>,
+    /// Whether the tables above give back EVERY field the extraction walk
+    /// reads of every block of this volume, so that walk may take them
+    /// from here instead of reading and parsing the headers again
+    /// (SPEC-API 3.2). Cleared by anything the tables do not keep whole:
+    /// an enciphered header or member, a damaged header, a stopped walk,
+    /// a RAR 1.3 volume, and the rarer field values listed at
+    /// [`Archive::note_replay`].
+    replayable: bool,
+    /// [`Archive::tables_replay`]'s answer, once asked.
+    tables_replay: std::sync::OnceLock<bool>,
 }
 
 /// Which format a RAR 4 container's members make it: `Rar15` when every
@@ -261,10 +286,28 @@ pub(crate) fn require_signature(
     detect::detect_in(src, sfx_scan)?.ok_or_else(|| Error::new(ErrorKind::NotAnArchive))
 }
 
+/// One record's bytes in a side table, for `Archive::side_bytes`.
+fn side_size<T>() -> u64 {
+    std::mem::size_of::<T>() as u64
+}
+
 impl Archive {
     /// Walk one volume's headers to its end record (or its end of file, for
     /// a container with no end record).
     pub(crate) fn open_with(src: Arc<dyn RangeSource>, ctx: &mut ReadCtx) -> Result<Archive> {
+        // The cancel flag is polled at every block boundary (SPEC-API
+        // 4.3), the open's as well as an extraction's: until 19 Nov 2026 a
+        // cancelled open walked the whole volume and returned `Ok`.
+        let cancel = ctx.options.cancel.clone();
+        let cancelled = || -> Result<()> {
+            match &cancel {
+                Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => {
+                    Err(Error::new(ErrorKind::Cancelled))
+                }
+                _ => Ok(()),
+            }
+        };
+        cancelled()?;
         let found = require_signature(src.as_ref(), ctx.options.sfx_scan)?;
         let mut archive = Archive {
             src: src.clone(),
@@ -288,16 +331,23 @@ impl Archive {
             redirects: Vec::new(),
             versions: Vec::new(),
             other_blocks: Vec::new(),
+            side_bytes: 0,
             memory: ctx.options.memory,
             charged: 0,
             tail: None,
             damaged: Vec::new(),
+            main: None,
+            end: None,
+            replayable: matches!(found.format, Format::Rar5 | Format::Rar4Family),
+            tables_replay: std::sync::OnceLock::new(),
         };
         let mut highest: Option<u32> = None;
         let mut first_member_split_before = None;
         let mut comment_span = None;
         // The CRC32 a RAR 5 comment's own header states over its text.
         let mut comment_crc32 = None;
+        // How the comment's data is enciphered, when its block says so.
+        let mut comment_crypt = None;
         let table_limit = ctx.options.memory.max_member_table;
         let tolerant = ctx.options.tolerant_tail;
         {
@@ -312,6 +362,7 @@ impl Archive {
                 // `tolerant_tail` the reason is the open's, and with it the
                 // reason is kept and the members are handed over: nothing
                 // is parsed more permissively either way.
+                cancelled()?;
                 let block = match reader.next_into(&mut slot) {
                     Ok(true) => &slot,
                     Ok(false) => {
@@ -320,6 +371,7 @@ impl Archive {
                         // says another volume follows.
                         if reader.cut_after_split() {
                             archive.volume.next_follows = Some(true);
+                            archive.replayable = false;
                         }
                         // Spec F 3.2.8 rule 2: the walk was made whole,
                         // and the locator's quick open offset is judged
@@ -329,11 +381,13 @@ impl Archive {
                                 return Err(wrong);
                             }
                             archive.tail = Some(wrong);
+                            archive.replayable = false;
                         }
                         break;
                     }
                     Err(err) if tolerant && tail_stops_the_walk(&err) => {
                         archive.tail = Some(err);
+                        archive.replayable = false;
                         break;
                     }
                     Err(err) => return Err(err),
@@ -351,6 +405,7 @@ impl Archive {
                             range: block.header.start..block.end(),
                         },
                     ));
+                    archive.side_bytes += side_size::<(u32, BlockInfo)>();
                 }
                 match &block.fields {
                     Fields::Main(main) => {
@@ -376,6 +431,12 @@ impl Archive {
                                     h.max(file.unpack_version)
                                 }));
                             archive.push_member(block, file)?;
+                            // Asked here, in the branch the member is
+                            // already in: per member it is the whole of
+                            // what the replay costs the listing.
+                            if archive.replayable && !archive.file_replays(file) {
+                                archive.replayable = false;
+                            }
                         }
                         Some(name) => {
                             // A service block is not a member: it never
@@ -385,21 +446,24 @@ impl Archive {
                             // (spec F 3.2.9).
                             archive.push_service(block, file, name)?;
                             match name {
-                                // Spec F 3.2.9 S3: in RAR 5 the comment is
-                                // the FIRST `CMT` block met before any file
+                                // Spec F 3.2.9 S3 (RAR 5) and 3.3.9 (RAR
+                                // 1.5 to 4.x): the comment is the FIRST
+                                // met, a `CMT` block before any file header
+                                // or the old comment embedded in the main
                                 // header. One after the members is not the
                                 // comment, and of two the first is.
                                 ServiceName::Comment
-                                    if matches!(found.format, Format::Rar5)
-                                        && (comment_span.is_some()
-                                            || !archive.members.is_empty()) => {}
+                                    if comment_span.is_some() || !archive.members.is_empty() => {}
                                 ServiceName::Comment => {
-                                    if matches!(found.format, Format::Rar5) {
-                                        comment_crc32 = match file.checksum {
-                                            Some(crate::types::Checksum::Crc32(crc)) => Some(crc),
-                                            _ => None,
-                                        };
-                                    }
+                                    // Its own check, in both families the
+                                    // CRC32 field of the file header layout,
+                                    // over the comment's text (3.2.9 S3,
+                                    // 3.3.9); unrar 7.23 calls a RAR 4 `CMT`
+                                    // with a wrong one corrupt.
+                                    comment_crc32 = match file.checksum {
+                                        Some(crate::types::Checksum::Crc32(crc)) => Some(crc),
+                                        _ => None,
+                                    };
                                     // The RAW method code is NOT the test:
                                     // it is 0x30 for a STORED RAR 1.5 to
                                     // 4.x record and 0 for a RAR 5 one, and
@@ -435,6 +499,7 @@ impl Archive {
                                             )
                                         },
                                     });
+                                    comment_crypt = crypt_of_comment(file, found.format);
                                 }
                                 ServiceName::Recovery => archive.recovery = true,
                                 _ => {}
@@ -451,6 +516,9 @@ impl Archive {
                     // `f08_hp.rar`); its main block carries no such flag.
                     Fields::Encryption => archive.headers_encrypted = true,
                     _ => {}
+                }
+                if archive.replayable && !matches!(block.kind, crate::read::BlockKind::File) {
+                    archive.note_replay(block);
                 }
                 // The names are still the reader's until the walk ends.
                 archive.check_budget(table_limit, reader.arena().len())?;
@@ -480,25 +548,37 @@ impl Archive {
             // set (OBSERVED on `multivol_oldnaming_rar300.*` and
             // `multivol_newnaming_rar300.part0*`), so believing it makes
             // every continuation volume claim to be the first.
-            _ => !first_member_split_before.unwrap_or(false),
+            //
+            // An end block's volume number, where the walk read one, says
+            // which volume this is (spec F 3.5.3, case 2): a continuation
+            // volume whose first member starts on a member boundary
+            // carries no "continues from" flag, and until 19 Nov 2026 it
+            // claimed to be the first. With no number anywhere (the DOS
+            // writers, RAR 1.3) the first member's flag decides (case 3).
+            _ => match archive.volume.number {
+                Some(number) => number == 0,
+                None => !first_member_split_before.unwrap_or(false),
+            },
         };
         if archive.volume.is_volume && archive.volume.number.is_none() && archive.volume.is_first {
             archive.volume.number = Some(0);
         }
         if let Some(span) = comment_span {
-            archive.comment = archive.read_comment(&span, ctx);
-            // Spec F 3.2.9 S3: a comment that fails the checksum its
-            // header states is no comment, and never fails the open.
-            if let (Some(text), Some(stated)) = (&archive.comment, comment_crc32) {
-                if crate::checksum::crc32(text) != stated {
-                    archive.comment = None;
-                }
-            }
+            cancelled()?;
+            archive.comment =
+                archive.read_comment(&span, comment_crypt.as_ref(), comment_crc32, ctx)?;
             // And a RAR 5 comment's final zero byte is not part of the
-            // text.
+            // text. An enciphered one is padded to whole cipher blocks
+            // after it, with whatever the writer's buffer held: reference
+            // rar 7.23 writes `-hp` comments so, and unrar shows the text
+            // up to its first zero byte.
             if matches!(found.format, Format::Rar5) {
                 if let Some(text) = archive.comment.as_mut() {
-                    if text.last() == Some(&0) {
+                    if comment_crypt.is_some() {
+                        if let Some(end) = text.iter().position(|&b| b == 0) {
+                            text.truncate(end);
+                        }
+                    } else if text.last() == Some(&0) {
                         text.pop();
                     }
                 }
@@ -533,6 +613,7 @@ impl Archive {
             }
             Some(Checksum::Blake2sp(digest)) => {
                 self.blakes.push(digest);
+                self.side_bytes += side_size::<[u8; 32]>();
                 (0, (self.blakes.len() - 1) as u32)
             }
             None => (0, u32::MAX),
@@ -555,9 +636,11 @@ impl Archive {
         if let Some(r) = file.redirect {
             flags |= M_REDIRECT;
             self.redirects.push((self.members.len() as u32, r));
+            self.side_bytes += side_size::<(u32, Redirect)>();
         }
         if let Some(version) = file.file_version() {
             self.versions.push((self.members.len() as u32, version));
+            self.side_bytes += side_size::<(u32, crate::read::FileVersion)>();
         }
         let mtime = file.mtime.unwrap_or(Timestamp {
             unix_seconds: 0,
@@ -604,7 +687,304 @@ impl Archive {
             recovery_percent: file.recovery_percent.map(std::num::NonZeroU32::get),
             rec,
         });
+        self.side_bytes += side_size::<ServiceRec>();
         Ok(())
+    }
+
+    /// Keep what the extraction walk will want of `block` that the tables
+    /// do not already hold, and clear [`Archive::replayable`] when the
+    /// tables cannot give the block back whole. Called once per block of
+    /// the open's walk other than a member's own, after the tables have
+    /// taken it; a member's header is asked in the open's member branch
+    /// ([`Archive::file_replays`]).
+    ///
+    /// The tables are lossy by design (a member record is 72 bytes, spec F
+    /// 7.1 item 3), so every block is checked against what
+    /// [`Archive::replay_into`] would make of it, and the first field it
+    /// would not give back exactly sends the whole volume down the raw
+    /// path: a header field the tables round, a second main header or end
+    /// record, a block with a data area the tables do not place, a file
+    /// comment, a salt, or an unpack version past 254.
+    #[inline]
+    fn note_replay(&mut self, block: &Block) {
+        let bare = block.data == (block.header.end..block.header.end);
+        let ok = match &block.fields {
+            Fields::Main(main) => {
+                let first = self.main.is_none();
+                self.main = Some(main.clone());
+                first && bare && !main.headers_encrypted
+            }
+            Fields::End(end) => {
+                let first = self.end.is_none();
+                self.end = Some(*end);
+                first && bare
+            }
+            Fields::Marker | Fields::Other => {
+                // A kind the replay builds other fields for (an old-style
+                // comment block listed as a service, say) is not bare.
+                bare && matches!(block.kind, crate::read::BlockKind::Other(_))
+                    && matches!(
+                        (&block.fields, self.bare_fields(block.kind)),
+                        (Fields::Marker, Fields::Marker) | (Fields::Other, Fields::Other)
+                    )
+            }
+            Fields::Encryption => false,
+            Fields::File(file) => self.file_replays(file),
+        };
+        if !ok {
+            self.replayable = false;
+        }
+    }
+
+    /// Whether the tables give `file` back whole ([`Archive::file_of`]),
+    /// as far as the header itself must be asked.
+    ///
+    /// Asked once per member on the listing path, so it asks nothing the
+    /// tables can answer later ([`Archive::tables_replay`]: a cipher, an
+    /// unpack version past 254) or the open keeps anyway (a header whose
+    /// checksum failed is in `damaged`), and nothing the parsers already
+    /// give in the tables' own form: a dictionary the record keeps
+    /// exactly (a power of two, or RAR 5's power and 32nds), a RAR 5
+    /// method code that is the level, a data area that starts where its
+    /// header ends, a raw checksum word that is the CRC32 field. A RAR 5
+    /// member costs one test here; rebuilding the header and comparing it
+    /// whole cost a 20,000 member listing about a fifth of its time. What
+    /// is left varies only in the RAR 4 family (a method byte outside
+    /// 0x30 to 0x3F or of level 0 compressed, a salt or file comment on
+    /// a member that is not enciphered) and in a service record (its own
+    /// link or version, which the tables drop). That this is enough is
+    /// the work of `replay_tests`, which rebuilds and compares every
+    /// header of every archive in the repository.
+    #[inline]
+    fn file_replays(&self, file: &crate::read::block::FileHdr) -> bool {
+        // A parser marks a header unsound for a malformed record as well
+        // as for a failed checksum, so `damaged` does not hold them all.
+        if file.unsound() {
+            return false;
+        }
+        if file.service.is_some() && (file.redirect.is_some() || file.file_version().is_some()) {
+            return false;
+        }
+        // Without short-circuits: four cheap tests cost less than the
+        // branches between them on a path that runs once per member.
+        matches!(self.format, Format::Rar5)
+            || ((file.method_code & !0x0F == 0x30)
+                & ((file.method_code == 0x30) == matches!(file.method, Method::Stored))
+                & file.rar4_salt.is_none()
+                & file.comment.is_none())
+    }
+
+    /// The part of [`Archive::replays_under`] the tables answer, worked
+    /// out at the first extraction that asks and kept: no member or
+    /// service record is enciphered (its cipher record is not kept), and
+    /// none names an unpack version the record's byte cannot hold.
+    fn tables_replay(&self) -> bool {
+        *self.tables_replay.get_or_init(|| {
+            self.members
+                .iter()
+                .chain(self.services.iter().map(|svc| &svc.rec))
+                .all(|rec| rec.flags & M_ENCRYPTED == 0 && rec.unpack_version != u8::MAX)
+        })
+    }
+
+    /// The fields of a block the tables keep as a kind and a range alone.
+    fn bare_fields(&self, kind: crate::read::BlockKind) -> Fields {
+        match kind {
+            crate::read::BlockKind::Other(0x72) if self.format != Format::Rar5 => Fields::Marker,
+            _ => Fields::Other,
+        }
+    }
+
+    /// A member's or service record's header as the tables give it back,
+    /// its name and any link target as spans of THIS archive's arena.
+    /// `index` is the member's own, which the side tables are keyed by.
+    fn file_of(
+        &self,
+        rec: &MemberRec,
+        index: u32,
+        service: Option<&ServiceRec>,
+        name: Option<ServiceName>,
+    ) -> crate::read::block::FileHdr {
+        // Read off the record directly: during the open the names are
+        // still the reader's, so `MemberRec::info` cannot slice them yet.
+        let has = |bit: u16| rec.flags & bit != 0;
+        let checksum = if rec.blake != u32::MAX {
+            self.blakes
+                .get(rec.blake as usize)
+                .copied()
+                .map(Checksum::Blake2sp)
+        } else if has(M_HAS_CRC32) {
+            Some(Checksum::Crc32(rec.crc32))
+        } else {
+            None
+        };
+        let method = if rec.method_code == 0 {
+            Method::Stored
+        } else {
+            Method::Compressed {
+                level: rec.method_code,
+                dictionary: rec.dictionary_bytes(),
+            }
+        };
+        let rar5 = matches!(self.format, Format::Rar5);
+        let redirect = match service {
+            Some(_) => None,
+            None if rec.flags & M_REDIRECT != 0 => self
+                .redirects
+                .binary_search_by_key(&index, |r| r.0)
+                .ok()
+                .map(|at| self.redirects[at].1),
+            None => None,
+        };
+        let version = match service {
+            Some(_) => None,
+            None => self
+                .versions
+                .binary_search_by_key(&index, |v| v.0)
+                .ok()
+                .map(|at| self.versions[at].1),
+        };
+        let (version, version_in_name) = match version {
+            Some(crate::read::FileVersion::Numbered(n)) => (n, false),
+            Some(crate::read::FileVersion::InName) => (0, true),
+            None => (0, false),
+        };
+        let mut file = crate::read::block::FileHdr::empty();
+        file.name = rec.name_start..rec.name_start + rec.name_len;
+        file.service = name;
+        file.is_directory = has(M_DIRECTORY);
+        file.unpacked_size = has(M_HAS_UNPACKED).then_some(rec.unpacked_size);
+        file.packed_size = rec.packed_size;
+        file.split_before = has(M_SPLIT_BEFORE);
+        file.split_after = has(M_SPLIT_AFTER);
+        file.encrypted = has(M_ENCRYPTED);
+        file.solid = has(M_SOLID);
+        file.mtime = has(M_HAS_MTIME).then_some(Timestamp {
+            unix_seconds: rec.mtime_seconds,
+            nanos: rec.mtime_nanos,
+        });
+        file.header_mtime = file.mtime;
+        file.attributes = rec.attributes;
+        file.host_os = rec.host_os;
+        file.checksum = checksum;
+        file.raw_checksum = match checksum {
+            Some(Checksum::Crc32(v)) => v,
+            _ => 0,
+        };
+        file.method = method;
+        file.dictionary = rec.dictionary();
+        file.method_code = match (rar5, method) {
+            (true, Method::Stored) => 0,
+            (true, Method::Compressed { level, .. }) => u32::from(level),
+            (false, Method::Stored) => 0x30,
+            (false, Method::Compressed { level, .. }) => 0x30 | u32::from(level),
+        };
+        file.unpack_version = u32::from(rec.unpack_version);
+        file.recovery_percent = service
+            .and_then(|svc| svc.recovery_percent)
+            .and_then(std::num::NonZeroU32::new);
+        file.redirect = redirect;
+        file.version = version;
+        file.mark_version_in_name(version_in_name);
+        file
+    }
+
+    /// Whether an extraction under `opts` may walk this volume from the
+    /// tables ([`Archive::replay_into`]) instead of reading its headers
+    /// again: the tables hold every block whole, and these options walk
+    /// the volume as the open walked it. A search that stops short of
+    /// where the open found the signature finds none, and reading through
+    /// damage asks questions of the walk (the locator's verdict, spec F
+    /// 3.2.8) that only a real walk answers; both go the raw way.
+    pub(crate) fn replays_under(&self, opts: &ReadOptions) -> bool {
+        self.replayable
+            && self.damaged.is_empty()
+            && !opts.read_damaged
+            && opts.sfx_scan >= self.start
+            && self.tables_replay()
+    }
+
+    /// The generation the signature named, before a RAR 4 container's
+    /// members refined it: what detection answers for this volume.
+    pub(crate) fn signature_format(&self) -> Format {
+        match self.format {
+            Format::Rar5 => Format::Rar5,
+            Format::Rar13 => Format::Rar13,
+            _ => Format::Rar4Family,
+        }
+    }
+
+    /// The next block of the walk this archive's open made, from the
+    /// tables, into `into`; `false` after the last. Names and link targets
+    /// are copied into `reader`'s arena, where the walk keeps and resets
+    /// them as it does for a header it parsed. Only for an archive that
+    /// [`Archive::replays_under`] the walk's options.
+    pub(crate) fn replay_into(
+        &self,
+        pos: &mut Replay,
+        reader: &mut BlockReader<'_, '_>,
+        into: &mut Block,
+    ) -> bool {
+        into.checksum_ok = true;
+        if let Some((at, info)) = self.other_blocks.get(pos.other) {
+            if *at as usize <= pos.member {
+                pos.other += 1;
+                into.kind = info.kind;
+                let end = info.range.end;
+                into.header = info.range.clone();
+                into.data = end..end;
+                into.fields = match info.kind {
+                    crate::read::BlockKind::Main => {
+                        Fields::Main(self.main.clone().unwrap_or_default())
+                    }
+                    crate::read::BlockKind::End => Fields::End(self.end.unwrap_or_default()),
+                    crate::read::BlockKind::Service(_) => {
+                        let svc = &self.services[pos.service];
+                        pos.service += 1;
+                        let rec = &svc.rec;
+                        let span =
+                            rec.name_start as usize..(rec.name_start + rec.name_len) as usize;
+                        let name = ServiceName::from_name(&self.arena[span]);
+                        let file = self.file_of(rec, pos.member as u32, Some(svc), Some(name));
+                        into.header = rec.header_start..rec.data_start;
+                        into.data = rec.data_start..rec.data_start + rec.packed_size;
+                        Fields::File(self.rebased(file, reader))
+                    }
+                    kind => self.bare_fields(kind),
+                };
+                return true;
+            }
+        }
+        let Some(rec) = self.members.get(pos.member) else {
+            return false;
+        };
+        let file = self.file_of(rec, pos.member as u32, None, None);
+        pos.member += 1;
+        into.kind = crate::read::BlockKind::File;
+        into.header = rec.header_start..rec.data_start;
+        into.data = rec.data_start..rec.data_start + rec.packed_size;
+        into.fields = Fields::File(self.rebased(file, reader));
+        true
+    }
+
+    /// `file` with its name and link target moved from this archive's
+    /// arena into `reader`'s.
+    fn rebased(
+        &self,
+        mut file: crate::read::block::FileHdr,
+        reader: &mut BlockReader<'_, '_>,
+    ) -> crate::read::block::FileHdr {
+        let name = &self.arena[file.name.start as usize..file.name.end as usize];
+        file.name = reader.push_arena(name);
+        if let Some(r) = file.redirect.as_mut() {
+            if !r.in_content {
+                let target = self.arena.get(r.target()).unwrap_or(&[]);
+                let span = reader.push_arena(target);
+                r.target_start = span.start;
+                r.target_len = span.end - span.start;
+            }
+        }
+        file
     }
 
     /// The member table and the name arena share one budget, counted in
@@ -621,10 +1001,26 @@ impl Archive {
 
     /// The table against `limit` with `names` bytes of names beside it:
     /// one budget for both, not the whole limit for each (spec F 4.2).
+    ///
+    /// EVERY table the walk fills per header is counted, the service
+    /// records, the BLAKE2sp digests, the redirection and version records
+    /// as well as the members and the other blocks: 4.3 item 2 makes this
+    /// budget the ceiling on all of it, and a table left out lets a few
+    /// bytes of header each hold memory the caller never allowed.
     fn check_budget(&self, limit: u64, names: usize) -> Result<()> {
-        let needed = (self.members.len() * std::mem::size_of::<MemberRec>()) as u64
-            + names as u64
-            + (self.other_blocks.len() * std::mem::size_of::<(u32, BlockInfo)>()) as u64;
+        fn bytes<T>(table: &[T]) -> u64 {
+            std::mem::size_of_val(table) as u64
+        }
+        debug_assert_eq!(
+            self.side_bytes,
+            bytes(&self.other_blocks)
+                + bytes(&self.services)
+                + bytes(&self.blakes)
+                + bytes(&self.redirects)
+                + bytes(&self.versions),
+            "side_bytes must be every push to the five side tables"
+        );
+        let needed = bytes(&self.members) + names as u64 + self.side_bytes;
         if needed > limit {
             return Err(Error::new(ErrorKind::LimitExceeded {
                 resource: Resource::MemberTable,
@@ -641,21 +1037,92 @@ impl Archive {
     /// decoder claims, is NOT an error: it is `None`, because a caller
     /// asked to open an archive and not to read a comment (spec F 3.2.9,
     /// 3.4.5, question 5).
-    fn read_comment(&self, span: &CommentSpan, ctx: &ReadCtx) -> Option<Vec<u8>> {
-        let len = span.data.end.checked_sub(span.data.start)?;
+    ///
+    /// A SOURCE that fails while the comment's bytes are fetched is the
+    /// open's error, as it is for any other block (SPEC-API 2.1): until 19
+    /// Nov 2026 it was swallowed and the open returned `Ok` with no
+    /// comment. A source that ENDS inside the comment is a damaged
+    /// comment and stays `None`.
+    ///
+    /// Spec F 3.2.9 S3: a comment that fails the checksum its header
+    /// states (`stated`) is no comment, and never fails the open. Under a
+    /// RAR 5 record that says so the stated word is the MAC conversion of
+    /// the CRC32 (spec K 3.7.6), as a member's is: until 19 Nov 2026 a
+    /// comment enciphered under `-p` was compared with the plain CRC32
+    /// and lost.
+    fn read_comment(
+        &self,
+        span: &CommentSpan,
+        crypt: Option<&CommentCrypt>,
+        stated: Option<u32>,
+        ctx: &mut ReadCtx,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(len) = span.data.end.checked_sub(span.data.start) else {
+            return Ok(None);
+        };
         let limit = ctx.options.memory.max_comment;
         if len == 0 || len > limit {
-            return None;
+            return Ok(None);
         }
         // The DECODED size is bounded before anything is decoded, as well
         // as the packed one, because a comment's header declares it and a
         // caller asked to open an archive rather than to fill memory.
         if span.unpacked > limit {
-            return None;
+            return Ok(None);
         }
         let mut packed = vec![0u8; len as usize];
-        read_exact_at(self.src.as_ref(), span.data.start, &mut packed).ok()?;
+        match read_exact_at(self.src.as_ref(), span.data.start, &mut packed) {
+            Ok(()) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::Source(_)) => return Err(e),
+            Err(_) => return Ok(None),
+        }
+        let Some(text) = self.comment_text(span, crypt, packed, ctx) else {
+            return Ok(None);
+        };
+        if let Some(stated) = stated {
+            let plain = crate::checksum::crc32(&text);
+            let computed = match crypt {
+                Some(CommentCrypt::Rar5(record)) if record.mac() => {
+                    match comment_keys(record, ctx) {
+                        Some(keys) => keys.stored_word_under_key(plain),
+                        None => return Ok(None),
+                    }
+                }
+                _ => plain,
+            };
+            if computed != stated {
+                return Ok(None);
+            }
+        }
+        Ok(Some(text))
+    }
+
+    /// The comment's text from its packed bytes, or `None` where they do
+    /// not give one (spec F question 5).
+    fn comment_text(
+        &self,
+        span: &CommentSpan,
+        crypt: Option<&CommentCrypt>,
+        mut packed: Vec<u8>,
+        ctx: &mut ReadCtx,
+    ) -> Option<Vec<u8>> {
+        if let Some(crypt) = crypt {
+            // Under header encryption the comment's data is enciphered
+            // under its block's own record, as a member's is (spec G
+            // 3.12). Without a password, or with one that does not key it,
+            // there is no comment, and never an error (spec F question 5).
+            decipher_comment(crypt, span, &mut packed, ctx)?;
+        }
         if matches!(span.codec, CommentCodec::Stored) {
+            // What a STORED comment's header declares is the plaintext's
+            // length: the cipher's padding is not the comment's. A
+            // compressed comment's declared size is its OUTPUT, and its
+            // padded stream goes to the decoder whole, which stops at that
+            // size: until 19 Nov 2026 it was cut to the output's length
+            // first, and an enciphered compressed comment was lost.
+            if crypt.is_some() {
+                packed.truncate(usize::try_from(span.unpacked).ok()?.min(packed.len()));
+            }
             return Some(packed);
         }
         // A comment is a stream like a member's, so the same decoders
@@ -663,8 +1130,11 @@ impl Archive {
         // bounded, never solid and never split, which is why it is driven
         // here rather than through the extract path. A comment that does
         // not decode is `None` and never an error: a caller asked to open
-        // an archive, not to read a comment (spec F question 5).
-        decode_comment(span, &packed)
+        // an archive, not to read a comment (spec F question 5). It is
+        // decoded under the CALLER'S policy, as a member is: a stated
+        // budget is hard (spec I 4.2), and a comment whose model or window
+        // does not fit it is `None` before anything is allocated for it.
+        decode_comment(span, &packed, &ctx.options.memory)
     }
 
     /// The archive's format.
@@ -988,6 +1458,144 @@ impl Iterator for Blocks<'_> {
     }
 }
 
+/// Where a replay of an archive's walk has reached
+/// ([`Archive::replay_into`]).
+#[derive(Debug, Default)]
+pub(crate) struct Replay {
+    member: usize,
+    other: usize,
+    service: usize,
+}
+
+/// Whether two headers agree on every field the extraction walk reads:
+/// all but the block dump's own (the raw name, the flags word, the host
+/// byte, the header's own time field and the dictionary bits as stored),
+/// which only `read/dump.rs` reads. The names are compared as spans of
+/// one arena.
+#[cfg(all(test, feature = "repo-tests"))]
+fn same_for_the_walk(
+    parsed: &crate::read::block::FileHdr,
+    again: &crate::read::block::FileHdr,
+) -> bool {
+    parsed.name == again.name
+        && parsed.service == again.service
+        && parsed.is_directory == again.is_directory
+        && parsed.unpacked_size == again.unpacked_size
+        && parsed.packed_size == again.packed_size
+        && parsed.split_before == again.split_before
+        && parsed.split_after == again.split_after
+        && !parsed.encrypted
+        && !again.encrypted
+        && parsed.solid == again.solid
+        && parsed.mtime == again.mtime
+        && parsed.attributes == again.attributes
+        && parsed.host_os == again.host_os
+        && parsed.checksum == again.checksum
+        && parsed.raw_checksum == again.raw_checksum
+        && parsed.method == again.method
+        && parsed.dictionary == again.dictionary
+        && parsed.method_code == again.method_code
+        && parsed.unpack_version == again.unpack_version
+        && parsed.rar4_salt.is_none()
+        && parsed.crypt.is_none()
+        && parsed.comment.is_none()
+        && parsed.recovery_percent == again.recovery_percent
+        && parsed.redirect == again.redirect
+        && parsed.version == again.version
+        && parsed.version_in_name() == again.version_in_name()
+        && !parsed.unsound()
+}
+
+/// The cipher of an enciphered comment's data, from its block's header.
+/// Under header encryption reference rar 7.23 enciphers a RAR 5 comment's
+/// data under the comment block's own encryption record, as a member's
+/// (spec G 3.12: nothing after the archive encryption header is readable
+/// without the password). Kept beside the comment's span rather than in
+/// it: a span rides in every file header (a RAR 1.3 member's own comment),
+/// whose size `read::extract::tests::no_member_header_travels_by_value`
+/// bounds.
+enum CommentCrypt {
+    /// The RAR 5 file encryption record (spec K 3.7.2).
+    Rar5(crate::crypto::Rar5Record),
+    /// The RAR 4 family cipher its unpack version selects, under its salt.
+    Rar4 { salt: Option<[u8; 8]> },
+}
+
+/// How a comment block's data is enciphered, from its header: `None` for
+/// one in clear.
+fn crypt_of_comment(file: &crate::read::block::FileHdr, format: Format) -> Option<CommentCrypt> {
+    if !file.encrypted {
+        return None;
+    }
+    Some(match format {
+        // A record the header parse could not key from is no cipher, and
+        // the comment is then not read.
+        Format::Rar5 => CommentCrypt::Rar5(file.crypt.clone()?),
+        _ => CommentCrypt::Rar4 {
+            salt: file.rar4_salt,
+        },
+    })
+}
+
+/// The RAR 5 keys a comment's record names under the caller's password,
+/// from the session's cache (the decipher above derived them already).
+fn comment_keys(
+    record: &crate::crypto::Rar5Record,
+    ctx: &mut ReadCtx,
+) -> Option<crate::crypto::Rar5Keys> {
+    let ReadCtx { options, keys, .. } = ctx;
+    let password = options.password.as_ref()?;
+    keys.rar5_judged(password, &record.salt, record.log2, record.check.as_ref())
+        .ok()
+        .map(|cipher| cipher.keys().clone())
+}
+
+/// Decipher a comment's packed bytes in place under the caller's password:
+/// `None` when there is no password, the password does not key the
+/// comment's record, or the cipher's blocks do not fit the bytes.
+fn decipher_comment(
+    crypt: &CommentCrypt,
+    span: &CommentSpan,
+    packed: &mut [u8],
+    ctx: &mut ReadCtx,
+) -> Option<()> {
+    use crate::crypto::{MemberCipher, MemberDecryptor};
+    let ReadCtx { options, keys, .. } = ctx;
+    let password = options.password.as_ref()?;
+    let cipher = match crypt {
+        CommentCrypt::Rar5(record) => {
+            record.refusal().map_or(Some(()), |_| None)?;
+            let iv = record.iv?;
+            let keys = keys
+                .rar5_judged(password, &record.salt, record.log2, record.check.as_ref())
+                .ok()?;
+            MemberCipher::aes256_on(keys, &iv)
+        }
+        CommentCrypt::Rar4 { salt } => {
+            let key = if span.version >= 29 {
+                Some(keys.rar4_cipher(password, *salt).ok()?)
+            } else {
+                None
+            };
+            crate::crypto::rar4_family_cipher_on(span.version, password.as_bytes(), key).ok()?
+        }
+    };
+    // Every block cipher here deciphers whole blocks only, and an
+    // enciphered data area is a whole number of them.
+    let block = matches!(
+        cipher,
+        MemberCipher::V20(_) | MemberCipher::Aes128Cbc(_) | MemberCipher::Aes256Cbc(_)
+    );
+    if block && !packed.len().is_multiple_of(16) {
+        return None;
+    }
+    let mut decryptor = MemberDecryptor::new(cipher);
+    let plain = decryptor.update(packed);
+    // Whole blocks from the first byte: nothing straddles, and the
+    // plaintext lies in place.
+    (plain.head.is_empty() && plain.body == packed.len()).then_some(())
+}
+
 /// One comment's packed bytes, decoded by the algorithm its header names.
 ///
 /// The window is sized from the comment's own DECLARED size rather than
@@ -995,7 +1603,11 @@ impl Iterator for Blocks<'_> {
 /// the bytes already produced, so a window that covers the output covers
 /// every distance in it, and the alternative is allocating a format's
 /// widest dictionary to read a line of text on every `open`.
-fn decode_comment(span: &CommentSpan, packed: &[u8]) -> Option<Vec<u8>> {
+fn decode_comment(
+    span: &CommentSpan,
+    packed: &[u8],
+    policy: &crate::memory::MemoryPolicy,
+) -> Option<Vec<u8>> {
     /// The smallest window any of these decoders is asked for.
     const FLOOR: u64 = 64 << 10;
     let unpacked = span.unpacked;
@@ -1003,6 +1615,11 @@ fn decode_comment(span: &CommentSpan, packed: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let window = u32::try_from(unpacked.max(FLOOR).next_power_of_two()).ok()?;
+    // The window is judged against the caller's figure before any
+    // decoder sizes one, as a member's is (spec F 4.2).
+    if u64::from(window) > policy.max_window {
+        return None;
+    }
     let out = match span.codec {
         CommentCodec::Stored => return Some(packed.to_vec()),
         CommentCodec::Missing => return None,
@@ -1017,8 +1634,7 @@ fn decode_comment(span: &CommentSpan, packed: &[u8]) -> Option<Vec<u8>> {
             .decode_next(packed, unpacked)
             .ok()?,
         CommentCodec::Rar29 => {
-            let policy = crate::memory::MemoryPolicy::default();
-            let mut stream = crate::rar3_lz::Rar3Stream::new(window, &policy).ok()?;
+            let mut stream = crate::rar3_lz::Rar3Stream::new(window, policy).ok()?;
             let mut bits = crate::rar3_lz::bits::Bits::new(packed);
             /// A `StreamOut` that keeps the bytes.
             struct Keep(Vec<u8>);
@@ -1044,8 +1660,7 @@ fn decode_comment(span: &CommentSpan, packed: &[u8]) -> Option<Vec<u8>> {
             out.0
         }
         CommentCodec::Rar5(algorithm) => {
-            let policy = crate::memory::MemoryPolicy::default();
-            let mut lz = crate::rar5_lz::Rar5Lz::new(u64::from(window), &policy).ok()?;
+            let mut lz = crate::rar5_lz::Rar5Lz::new(u64::from(window), policy).ok()?;
             let mut source = crate::rar5_lz::SliceSource::new(packed);
             let mut out: Vec<u8> = Vec::with_capacity(unpacked as usize);
             lz.member(&mut source, unpacked, algorithm, &mut out).ok()?;
@@ -1054,6 +1669,11 @@ fn decode_comment(span: &CommentSpan, packed: &[u8]) -> Option<Vec<u8>> {
     };
     (out.len() as u64 == unpacked).then_some(out)
 }
+
+/// The replay of an opened archive's walk against the walk itself, over
+/// every archive in the repository (SPEC-API 3.2).
+#[cfg(all(test, feature = "repo-tests"))]
+mod replay_tests;
 
 #[cfg(test)]
 mod tests {

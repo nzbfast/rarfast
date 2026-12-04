@@ -12,6 +12,7 @@
 //! reads a partial byte and never gives a byte back.
 
 mod arena;
+pub(crate) mod growth;
 mod model;
 mod range;
 mod tables;
@@ -28,6 +29,14 @@ use range::RangeDecoder;
 /// Everything this package holds beside the arena: the two tables, the
 /// per-symbol scratch and the filter-record buffer (spec I 4.2).
 pub(crate) const OVERHEAD: u64 = 84 * 1024;
+
+/// The most a text model of any stream can hold: the largest arena a
+/// START block can ask for, 256 MiB (spec I 3.2), its base, and
+/// [`OVERHEAD`]. What a member's text model will ask for is in its packed
+/// data and unknown before its decode, so a price that must hold for any
+/// RAR 3 member takes this.
+#[cfg(feature = "parallel")]
+pub(crate) const MOST_HELD: u64 = (256 << 20) + arena::BASE as u64 + OVERHEAD;
 
 /// The largest filter-record body a code 3 can frame.
 const MAX_RECORD_BODY: usize = 65_535;
@@ -228,7 +237,6 @@ impl PpmDecoder {
                 2..=16 => code,
                 _ => 16 + 3 * (code - 16),
             };
-            budget.judge(size)?;
         } else if self.ran_out_past_end {
             // This block would continue from a point the reference had
             // passed on bytes the member did not hold (3.10.1), whether
@@ -239,11 +247,26 @@ impl PpmDecoder {
         }
         let mut rc = RangeDecoder::default();
         rc.init(input)?;
+        // The header is whole: only now is its size in force, and only now
+        // is it judged (spec I 4.2: a cut header is `Truncated`, never
+        // `LimitExceeded`, though its memory byte is there).
+        if starting {
+            budget.judge(size)?;
+        }
 
         self.rc = rc;
         self.escape = escape;
         if starting {
-            self.model.reserve(size);
+            // A model the host refused memory for is no model.
+            self.started = false;
+            // In a pool, a growth past the member's price is asked of the
+            // operation's ledger first (SPEC-API 8.4.1 item 8 (g) step 2),
+            // after spec I's refusals and 4.2's check above.
+            growth::before_arena(
+                u64::from(arena::BASE) + u64::from(size),
+                self.model.arena_bytes(),
+            )?;
+            self.model.reserve(size)?;
             self.size = size;
             self.model.start(order);
             self.started = true;

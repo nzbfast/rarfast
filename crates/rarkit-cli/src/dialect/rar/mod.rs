@@ -41,6 +41,7 @@ mod create;
 mod edit;
 mod help;
 mod lines;
+mod question;
 mod repair;
 mod restore;
 mod select;
@@ -69,7 +70,26 @@ use args::{Command, Parsed};
 use super::unrar::{self, Exit, Out};
 
 /// Runs a `rar` command line, `argv[0]` already removed.
+///
+/// A READ command (`x`, `e`, `t`, `p`, `l`, `v` and their kin) is read by
+/// the decoder's parser first, as under rarfast's own name
+/// ([`run_shared_command`]): the two references read these lines alike,
+/// and the decoder's parser is the one that honours `-ol-`, an empty list
+/// file (`No files to extract`), `-ep1`, a bare destination directory and
+/// a UTF-16 list file. Until 11 Nov 2026 `rar x -ol- arc.rar` extracted
+/// the links, and `rar x arc.rar @empty.lst` the whole archive (measured
+/// against rar 7.23 that day). A line the decoder refuses, a switch only
+/// `rar` has among them, is read by this dialect's parser as before, and
+/// its refusal is this dialect's. A read line this dialect's parser
+/// accepts is still read the decoder's way ([`read_beside_creator`]).
 pub(crate) fn run(argv: &[OsString]) -> Exit {
+    let read_only = args::command(&crate::command_word(argv))
+        .is_some_and(|(command, _, _)| command.is_read_only());
+    if read_only {
+        if let Ok(parsed) = unrar::args::parse(argv) {
+            return unrar::dispatch(parsed);
+        }
+    }
     let parsed = match args::parse(argv) {
         Ok(parsed) => parsed,
         Err(refusal) => {
@@ -77,7 +97,37 @@ pub(crate) fn run(argv: &[OsString]) -> Exit {
             return refusal.exit;
         }
     };
-    dispatch(parsed)
+    read_beside_creator(argv, parsed)
+}
+
+/// Runs a line the decoder's parser refused and this dialect's accepted:
+/// a READ command is still read by the decoder's parser, passing over
+/// only the switches it refused ([`unrar::args::parse_beside_creator`]),
+/// and anything else goes to this dialect's [`dispatch`].
+///
+/// Until 19 Nov 2026 the creator's parse ran the read, so one switch the
+/// decoder did not know (`-hp<pwd>`, `-m3`, a switch in upper case)
+/// silently dropped `-ol-`, `-ver<n>`, an empty list file, a bare
+/// destination directory and the `-ep1` refusal from the same line:
+/// `rarfast x -hpsecret -ol- arc.rar` wrote links and `rarfast x
+/// -hpsecret arc.rar @empty.lst` extracted everything (CLI-3, measured
+/// against rar 7.23 that day, which honours all of them).
+fn read_beside_creator(argv: &[OsString], creator: Parsed) -> Exit {
+    if !creator.command.is_some_and(Command::is_read_only) {
+        return dispatch(creator);
+    }
+    let Ok(mut parsed) = unrar::args::parse_beside_creator(argv) else {
+        return dispatch(creator);
+    };
+    // The two selections only the creator's parser keeps on a read: the
+    // decoder's parser swallows `-ed` and `-e[+]<attr>` with the
+    // reference `unrar`, and this line was read the `rar` way.
+    parsed.opts.attribute_filter = creator.opts.shared.attribute_filter;
+    parsed.opts.skip_directories |= creator.opts.shared.skip_directories;
+    // The process policies [`dispatch`] sets before any worker starts.
+    crate::alloc_policy::on_command(parsed.opts.memory_cap, false);
+    crate::one_node::on_command(parsed.opts.threads, false);
+    unrar::dispatch(parsed)
 }
 
 /// Runs a command line typed against `rarfast`'s OWN name.
@@ -102,7 +152,7 @@ pub(crate) fn run_shared_command(argv: &[OsString]) -> Exit {
     match unrar::args::parse(argv) {
         Ok(parsed) => unrar::dispatch(parsed),
         Err(refusal) => match args::parse(argv) {
-            Ok(parsed) => dispatch(parsed),
+            Ok(parsed) => read_beside_creator(argv, parsed),
             // Both dialects refuse it, so the decoder's wording stands:
             // it is the one the `stop-switch-scan` rows of BOTH legs
             // compare against, and the two agree on it.
@@ -254,6 +304,24 @@ fn dispatch(parsed: Parsed) -> Exit {
         });
     }
 
+    // A bare `-p` or a bare `-hp` asks for the password at a prompt, and
+    // the creator has none: until 9 Nov 2026 `a -p -df` wrote an archive
+    // that was NOT encrypted, deleted the sources and exited 0. The rule
+    // since (interim, until SPEC-CLI gains a create-side prompt
+    // section): every command that creates or modifies an archive
+    // refuses it before anything is read, written or deleted, in the
+    // words and with the code the read commands give a bare `-p` (SPEC-CLI
+    // 15.1 W4). Which lines are refused is decided as the reference
+    // decides when to ask (W5): a bare `-p` anywhere, a bare `-hp` with no
+    // password before it. `-psecret -hp` runs with `secret` and encrypted
+    // headers, as the reference's does.
+    if let Some(named) = opts.prompt_switch {
+        Out::new(&opts.shared).warn(&format!(
+            "rarfast: {named} is read and not honoured yet; refused, and nothing was written\n"
+        ));
+        return Exit::BadCommandLine;
+    }
+
     // The creator's output is built the same way the decoder's is:
     // `-idq` silences the stdout stream and nothing narrower, so one
     // constructor serves both halves, with the creator's stand-in for the
@@ -273,8 +341,55 @@ fn dispatch(parsed: Parsed) -> Exit {
         Command::Add | Command::Move { .. } | Command::Update | Command::Freshen => archive,
         _ => unrar::default_extension(&archive),
     };
-    // `-n` and `-x` beside `d` and `rn`.
-    let screens = edit::Screens::new(&opts.shared.include, &opts.shared.exclude);
+    // `a`, `m` and `u` with no file argument take the mask `*` in the
+    // directory they run in, under section 3's rules (SPEC-CLI 15.2 Z1,
+    // Z2): the files directly there, everything below under `-r`, and `m`
+    // deletes what it stored. Until 9 Nov 2026 they took nothing and
+    // exited 10. `u` took nothing until 1 Dec 2026: 15.2's rule gives it
+    // the same `*`, and rar 7.23 (measured that day) archives the
+    // directory for `u -m0 arc` with no archive there, exit 0. `f` keeps
+    // taking nothing: with no archive it is `No files` either way, and
+    // over one the reference refreshes only what is newer. `mf` is not
+    // measured by 15.2 and keeps taking nothing.
+    //
+    // OMITTED only: file arguments that were lists holding no name
+    // select nothing (`args::parse`), and a creator drops their mark so
+    // its selection is empty and it answers `WARNING: No files`, exit
+    // 10, writing and deleting nothing.
+    let masks = if Parsed::named_nothing(&masks)
+        && matches!(
+            command,
+            Command::Add | Command::Move { .. } | Command::Update | Command::Freshen
+        ) {
+        Vec::new()
+    } else if masks.is_empty()
+        && matches!(
+            command,
+            Command::Add | Command::Move { files_only: false } | Command::Update
+        )
+    {
+        vec!["*".to_owned()]
+    } else {
+        masks
+    };
+    // Every archive a command opens to change it is opened with the run's
+    // password (`edit::opened`).
+    edit::given_password(opts.shared.password.as_deref());
+    edit::given_quick_open(opts.quick_open);
+    // Every selecting switch beside `d` and `rn` (`edit::Screens`), and a
+    // filter on a time no command judges refused by name first, as the
+    // read commands refuse it, before the archive is opened.
+    if matches!(command, Command::Delete | Command::Rename) {
+        if let Some(named) = unrar::unjudged_time_filter(&opts.shared) {
+            out.warn(&format!(
+                "rarfast: {named} is read and not honoured yet; refused, and nothing was \
+                 written\n"
+            ));
+            return Exit::BadCommandLine;
+        }
+    }
+    let screens = edit::Screens::new(&opts.shared);
+    let along = edit::Alongside::new(&opts);
     let exit = match command {
         Command::Add => create::add(&out, &archive, &masks, &opts, create::AddMode::Add),
         Command::Move { files_only } => create::add(
@@ -288,13 +403,11 @@ fn dispatch(parsed: Parsed) -> Exit {
                 create::AddMode::Move
             },
         ),
-        Command::Delete => edit::delete(&out, &archive, &masks, &screens),
-        Command::Rename => edit::rename(&out, &archive, &masks, &screens),
-        Command::Lock => edit::lock(&out, &archive),
-        Command::ChangeParameters => {
-            edit::change_parameters(&out, &archive, opts.lock_after, opts.recovery_percent)
-        }
-        Command::Comment => edit::comment(&out, &archive, opts.comment_file.as_deref()),
+        Command::Delete => edit::delete(&out, &archive, &masks, &screens, &along),
+        Command::Rename => edit::rename(&out, &archive, &masks, &screens, &along),
+        Command::Lock => edit::lock(&out, &archive, &along),
+        Command::ChangeParameters => edit::change_parameters(&out, &archive, &along),
+        Command::Comment => edit::comment(&out, &archive, opts.comment_file.as_deref(), &along),
         Command::Update | Command::Freshen => create::add(
             &out,
             &archive,
@@ -306,12 +419,9 @@ fn dispatch(parsed: Parsed) -> Exit {
                 create::AddMode::Freshen
             },
         ),
-        Command::CommentWrite => commands::comment_write(
-            &out,
-            &archive,
-            masks.first().map(String::as_str),
-            opts.shared.password.as_deref(),
-        ),
+        Command::CommentWrite => {
+            commands::comment_write(&out, &archive, masks.first().map(String::as_str), &opts)
+        }
         Command::ReconstructVolumes => restore::restore(&out, &archive, &opts),
         Command::AddRecoveryRecord => edit::add_recovery_record(
             &out,
@@ -322,6 +432,7 @@ fn dispatch(parsed: Parsed) -> Exit {
             // SWITCH spelled beside the command names the same thing, so
             // it stands in when the command word carries no number.
             command_number.or(opts.recovery_percent).unwrap_or(3),
+            &along,
         ),
         Command::AddRecoveryVolumes => commands::add_recovery_volumes(
             &out,
@@ -330,7 +441,7 @@ fn dispatch(parsed: Parsed) -> Exit {
             // this field, so the command and the switch have one home.
             opts.recovery_volumes
                 .unwrap_or(args::RecoveryVolumes::Default),
-            opts.memory_cap,
+            &opts,
         ),
         Command::Sfx { .. } => {
             let (remove, module) = sfx;

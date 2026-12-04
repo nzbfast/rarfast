@@ -420,8 +420,8 @@ impl Plan {
         // generated text): there the tree is the faster finder at width.
         // Every other member that is not lone takes the level's other
         // effort, the same chains one step deeper than level 4's, and a
-        // solid run takes its first member's class for every member of it
-        // ([`Plan::solid_run`]). On a 4 GiB set
+        // solid run takes the class most of its planned bytes take for
+        // every member of it ([`Plan::solid_run`]). On a 4 GiB set
         // of real binaries at the default width on a Zen 4 (16 threads,
         // to the archive on disk) level 5 went from 60.1 s, level with
         // reference `rar`'s 59.1 s, to 38.4 s. [`Plan::tree_level5`]
@@ -766,19 +766,19 @@ impl Plan {
     /// The optimal plan
     /// [`Plan::optimal_tree`] gives back is not touched.
     ///
-    /// **A solid run has ONE plan, and at level 5 it is the chains at
-    /// [`LEVEL5_SOLID_LINKS`] unless its FIRST MEMBER says otherwise** (decided
-    /// 1 Oct 2026, SPEC-H3 8.1). A run's finder
-    /// carries its index from member to member, so a run has one class,
-    /// and it is its first member's, read exactly as a non-solid member is
-    /// (that member too starts from no history): a first member of a
-    /// megabyte or more whose head reads AT OR OVER [`LEVEL5_CHAINS_UNDER`]
-    /// keeps the one-slot tree for the whole run, the level 5 of before;
-    /// a first member that reads under it, or is under a megabyte and has
-    /// no reading, leaves the run on the chains. So the plan this gives is
+    /// **A solid run has ONE plan, and at level 5 it is the class that most
+    /// of its planned bytes take** (SPEC-H3 8.1). A run's finder carries
+    /// its index from member to member, so a run has one class. The
+    /// writer weighs it before the run's first byte: the heads of up to
+    /// sixteen of the run's largest members of a megabyte or more, each
+    /// read exactly as a non-solid member's is ([`Plan::head_takes_tree`]),
+    /// against every planned member under a megabyte, which weighs to the
+    /// chains unread; the run takes the one-slot tree where its tree-class
+    /// bytes are MORE than the rest, and the chains otherwise
+    /// ([`Plan::run_plan`], `Engine::start_run`). So the plan this gives is
     /// the chains with the tree as its other effort
-    /// ([`Takes::RunAtOrOver`]), and a run nobody starts through
-    /// [`Engine::start_member`] is on the chains.
+    /// ([`Takes::RunAtOrOver`]), and a run nobody weighs is on the chains.
+    /// A run of one member takes that member's class, as before.
     ///
     /// Timed against the one-slot tree on both architectures
     /// (measured 1 Oct 2026), 72 links are faster at
@@ -787,9 +787,9 @@ impl Plan {
     /// word list (0.80, 0.72, 0.78 on aarch64) and generated far-link text
     /// (0.82 at four threads on aarch64, 0.90 at one on x86-64). The head's
     /// reading does not separate those from prose, so a run is not given a
-    /// cut-off of its own: the first member's class sends both back to the
-    /// tree, and with them a solid archive of one large prose file, which
-    /// then writes what the same file writes outside a solid run.
+    /// cut-off of its own: their class sends both back to the tree, and
+    /// with them a solid archive of one large prose file, which then
+    /// writes what the same file writes outside a solid run.
     ///
     /// The chains a step deeper than level 4's keep the solid rows ordered
     /// where the one-slot tree wrote more than level 4 on solid source
@@ -835,6 +835,45 @@ impl Plan {
             wide_ring: true,
             candidates,
             ..run
+        }
+    }
+
+    /// Whether this is a solid run's plan whose class is WEIGHED
+    /// (SPEC-H3 8.1, "A SOLID RUN TAKES THE CLASS THAT MOST OF ITS BYTES
+    /// TAKE"): [`Plan::solid_run`]'s level 5 plan, the chains with the tree
+    /// as the run's other effort. A run of any other plan (another level,
+    /// or an option that keeps one finder) reads nothing.
+    pub(crate) fn weighs_run(self) -> bool {
+        self.other.is_some_and(Other::is_runs)
+    }
+
+    /// The HEAD CLASS of a candidate member of a weighed run (SPEC-H3 8.1,
+    /// WHAT IS READ): whether `head`, a member's first bytes as they are,
+    /// read exactly as a non-solid member's head is, gives the TREE. The
+    /// reading is taken on up to `workers` threads, which moves no figure.
+    pub(super) fn head_takes_tree(self, head: &[u8], workers: usize) -> bool {
+        let other = self
+            .other
+            .expect("a weighed run's plan has the tree as its other");
+        other.takes(class::of_head_wide(head, workers))
+    }
+
+    /// The plan every member of a weighed run is written by: the run's
+    /// other effort, the one-slot tree, where most of its weighed bytes
+    /// take the tree; its own, the chains at [`LEVEL5_SOLID_LINKS`],
+    /// otherwise. A plan that weighs nothing is returned as it is.
+    pub(super) fn run_plan(self, tree: bool) -> Plan {
+        if !self.weighs_run() {
+            return self;
+        }
+        if tree {
+            self.other()
+                .expect("a weighed run's plan has the tree as its other")
+        } else {
+            Plan {
+                other: None,
+                ..self
+            }
         }
     }
 

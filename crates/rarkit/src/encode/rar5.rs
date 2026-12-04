@@ -222,6 +222,17 @@ impl Rar5Encoder {
         self.engine.may_stage(chunk)
     }
 
+    /// Whether any chunk is staged and not yet flushed.
+    pub(crate) fn has_staged(&self) -> bool {
+        self.engine.has_staged()
+    }
+
+    /// The longest filter span a member of this encoder's dictionary may
+    /// be given (`write::filters::longest_span`).
+    pub(crate) fn longest_filter_span(&self) -> usize {
+        crate::write::filters::longest_span(self.engine.dictionary() as u64)
+    }
+
     /// Stage one chunk of a carried run. See [`Rar5Encoder::may_stage`].
     pub(crate) fn stage(&mut self, chunk: &[u8], last: bool) {
         self.engine.stage(chunk, last);
@@ -295,6 +306,24 @@ impl Rar5Encoder {
     /// bytes.
     pub(crate) fn reads_head(&self, size: u64) -> bool {
         self.engine.reads_head(size)
+    }
+
+    /// Whether a solid run is started by its weighed class
+    /// (`encode::drive::Engine::weighs_run`).
+    pub(crate) fn weighs_run(&self) -> bool {
+        self.engine.weighs_run()
+    }
+
+    /// Whether a candidate's head gives the tree
+    /// (`encode::drive::Engine::head_takes_tree`).
+    pub(crate) fn head_takes_tree(&self, head: &[u8]) -> bool {
+        self.engine.head_takes_tree(head)
+    }
+
+    /// End the carried run and start a solid run by its weighed class
+    /// (`encode::drive::Engine::start_run`).
+    pub(crate) fn start_run(&mut self, tree: bool) {
+        self.engine.start_run(tree);
     }
 
     /// The carried history's slack, in dictionaries.
@@ -1303,13 +1332,29 @@ impl Wire {
         codes: &[Code],
         aligned: bool,
     ) {
-        let distance_codes = &codes[self.alphabets[DISTANCE].clone()];
-        let align_codes = &codes[self.alphabets[ALIGN].clone()];
-        let length_codes = &codes[self.alphabets[LENGTH].clone()];
+        // Each alphabet as an array of its own size, so a slot needs no
+        // check against a length known only at run time. A distance of
+        // 32 bits names a slot under 64 on either ladder.
+        let distance_codes: &[Code; 64] = codes[self.alphabets[DISTANCE].clone()]
+            .first_chunk()
+            .expect("a ladder holds 64 slots or more");
+        let align_codes: &[Code; ALIGN_SYMBOLS] = codes[self.alphabets[ALIGN].clone()]
+            .try_into()
+            .expect("the alignment alphabet");
+        let length_codes: &[Code; LENGTH_SLOTS] = codes[self.alphabets[LENGTH].clone()]
+            .try_into()
+            .expect("the length alphabet");
+        let repeat_codes: &[Code; SYMBOL_FRESH - SYMBOL_REPEAT] = codes
+            [SYMBOL_REPEAT..SYMBOL_FRESH]
+            .try_into()
+            .expect("the main alphabet's repeats");
+        let fresh_codes: &[Code; LENGTH_SLOTS] = codes[SYMBOL_FRESH..MAIN_SYMBOLS]
+            .try_into()
+            .expect("the main alphabet's fresh lengths");
         // A literal's code is found by its byte, with no check, and the
         // writer's accumulator stays in registers across the loop (`out`
         // is a [`BitWriter`] held for it). The same fields in the same
-        // order.
+        // order, several of them joined into one push where they fit.
         let (literal_codes, _) = codes
             .split_first_chunk::<SYMBOL_FILTER>()
             .expect("the main alphabet holds every byte");
@@ -1321,13 +1366,13 @@ impl Wire {
                     // Two literals in a row go out as one field, the
                     // first's code ahead of the second's: the same bits in
                     // the same order, and half the writer's checks on a
-                    // block of literals. Two codes of at most
-                    // `MAX_CODE_LEN` bits fit one push.
+                    // block of literals.
                     match tokens.as_slice().first() {
                         Some(next) if next.arm == Arm::Literal => {
                             tokens.next();
                             let second = literal_codes[usize::from(next.distance as u8)];
-                            out.push(code.bits << second.len | second.bits, code.len + second.len);
+                            let (value, count) = joined(code, u64::from(second.bits), second.len);
+                            out.push_u56(value, count);
                         }
                         _ => out.push_code(code),
                     }
@@ -1339,24 +1384,31 @@ impl Wire {
                     // short at large distances.
                     let wanted = u32::from(token.length) - gained(token.distance);
                     let (slot, extra, bits) = length_fields(wanted);
-                    out.push_code(codes[SYMBOL_FRESH + slot]);
-                    out.push(extra, bits);
+                    let (value, count) = joined(fresh_codes[slot], u64::from(extra), bits);
+                    out.push_u56(value, count);
                     let (slot, extra, bits) = distance_fields(token.distance);
-                    out.push_code(distance_codes[slot]);
-                    if bits >= ALIGN_BITS && aligned {
+                    let code = distance_codes[slot];
+                    let (value, count) = if bits >= ALIGN_BITS && aligned {
                         // H2 section 3.5: the high part as plain bits,
                         // then one alignment symbol as the low four.
-                        out.push(extra >> ALIGN_BITS, bits - ALIGN_BITS);
-                        out.push_code(align_codes[(extra & 0xf) as usize]);
+                        let (high, high_count) =
+                            joined(code, u64::from(extra >> ALIGN_BITS), bits - ALIGN_BITS);
+                        let low = align_codes[(extra & 0xf) as usize];
+                        (high << low.len | u64::from(low.bits), high_count + low.len)
                     } else {
-                        out.push(extra, bits);
-                    }
+                        joined(code, u64::from(extra), bits)
+                    };
+                    out.push_u56(value, count);
                 }
                 Arm::Repeat(k) => {
-                    out.push_code(codes[SYMBOL_REPEAT + k as usize]);
                     let (slot, extra, bits) = length_fields(u32::from(token.length));
-                    out.push_code(length_codes[slot]);
-                    out.push(extra, bits);
+                    let length = length_codes[slot];
+                    let (value, count) = joined(
+                        repeat_codes[k as usize],
+                        u64::from(length.bits) << bits | u64::from(extra),
+                        length.len + bits,
+                    );
+                    out.push_u56(value, count);
                 }
                 Arm::Last => out.push_code(codes[SYMBOL_LAST_LENGTH]),
             }
@@ -1364,8 +1416,30 @@ impl Wire {
     }
 }
 
-// Two literal codes go out as one field (`Wire::write_tokens_through`).
-const _: () = assert!(2 * super::huffman::MAX_CODE_LEN as u32 <= 32);
+/// A code with `count` bits of `value` after it, as one field.
+#[inline(always)]
+fn joined(code: Code, value: u64, count: u8) -> (u64, u8) {
+    (u64::from(code.bits) << count | value, code.len + count)
+}
+
+/// The most extra bits a length slot carries, and a distance slot: the
+/// longest length, and the farthest distance of 32 bits.
+const LENGTH_EXTRA_MOST: u32 = u32::BITS - (MAX_MATCH - 2).leading_zeros() - 3;
+const DISTANCE_EXTRA_MOST: u32 = u32::BITS - (u32::MAX - 1).leading_zeros() - 2;
+
+// The fields `Wire::write_tokens_through` joins fit one push of 56 bits:
+// two literal codes; a repeat's code, its length's code and extra bits; a
+// fresh length's code and extra bits; a distance's code with its extra
+// bits, or with their high part and an alignment code.
+const _: () = {
+    let code = super::huffman::MAX_CODE_LEN as u32;
+    assert!(2 * code <= 56);
+    assert!(2 * code + LENGTH_EXTRA_MOST <= 56);
+    assert!(code + DISTANCE_EXTRA_MOST <= 56);
+    assert!(2 * code + DISTANCE_EXTRA_MOST - ALIGN_BITS as u32 <= 56);
+    assert!(LENGTH_EXTRA_MOST == 9 && DISTANCE_EXTRA_MOST == 30);
+    assert!(SYMBOL_FRESH + LENGTH_SLOTS == MAIN_SYMBOLS);
+};
 
 /// One block: the header H2 section 3.2 specifies, then the payload.
 fn write_block(out: &mut Vec<u8>, payload: &[u8], valid_bits: u8, last: bool) {

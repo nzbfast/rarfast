@@ -12,6 +12,13 @@
 //! one archive. Without a way to set the depth from a test, the only
 //! evidence for that would be the argument for it.
 
+/// Each weighed solid level 5 run written on this thread since the last
+/// call (SPEC-H3 8.1), in order: the member it was planned from and its
+/// class, `true` the tree; and forget them.
+pub fn take_weighed_runs() -> Vec<(usize, bool)> {
+    crate::write::engine::take_weighed_runs()
+}
+
 /// Runs `work` with this thread's pipelining depth set to `depth`
 /// members, and puts the depth back afterwards.
 ///
@@ -310,7 +317,7 @@ pub fn reset_readers_batched() {
 /// For the filter count's diagnostics (the filter count script).
 pub fn filter_plan(bytes: &[u8]) -> Vec<(usize, usize, String)> {
     let mut plan = Vec::new();
-    crate::write::filters::detect(bytes, 0, &mut plan);
+    crate::write::filters::detect(bytes, 0, crate::encode::filter::MAX_SPAN, &mut plan);
     plan.into_iter()
         .map(|span| (span.start, span.len, format!("{:?}", span.kind)))
         .collect()

@@ -1391,10 +1391,22 @@ fn a_repair_reports_the_working_memory_it_used() {
     let (out, report) = repair(&volume).unwrap();
     assert_eq!(out, volume_repaired(&volume, &data));
     assert_eq!(report.rebuilt, vec![0]);
-    // Three damaged slices of one group: `(2d + 2) w` for the stripe plus
-    // the three rebuilt slices held for their checks.
+    // The report is the most the CALL held at once (API 5.6; since 1 Dec
+    // 2026 the scan and the copy count, where only the rebuild did):
+    // - the scan, its window (a quarter of the limit, at most 1 MiB) and
+    //   one record, 72 bytes of fixed fields, a table of `8k` and the
+    //   parity;
+    // - the rebuild, the group's table beside `(2d + 2) w` for the stripe
+    //   and the three rebuilt slices held for their checks;
+    // - the copy, the table, the three slices and a copy block the length
+    //   of the volume.
     let group = shard.min(65_536);
-    assert_eq!(report.peak_working_memory, (2 * 3 + 2) * group + 3 * group);
+    let table = 8 * u64::from(k);
+    let scan = (1 << 20) + 72 + table + group;
+    let rebuild = table + (2 * 3 + 2) * group + 3 * group;
+    let copy = table + 3 * group + (volume.len() as u64).min(1 << 20);
+    assert_eq!(report.peak_working_memory, scan.max(rebuild).max(copy));
+    assert!(report.peak_working_memory >= rebuild);
 }
 
 /// The volume as it should come back: the protected prefix intact, the

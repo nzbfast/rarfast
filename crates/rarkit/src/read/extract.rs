@@ -80,6 +80,8 @@ pub(crate) use walk::Walking;
 use walk::*;
 #[cfg(feature = "parallel")]
 pub(crate) use walk::{batchable, offloadable, split_job_kind, worth_a_worker};
+#[cfg(all(feature = "parallel", target_arch = "x86_64"))]
+pub(crate) use walk::{batches_for, WRITTEN_BATCHED_BY_DEFAULT};
 mod driver;
 pub(crate) use driver::{Closed, Direct, Driver};
 #[cfg(feature = "parallel")]
@@ -108,6 +110,11 @@ pub(crate) struct Member<W> {
     /// size of a buffer (spec F 4.2).
     unpacked_size: Option<u64>,
     pub(crate) written: u64,
+    /// The bytes of output NOT handed to the writer: a member preempted
+    /// under SPEC-API 8.4.1 item 8 (g) decodes again from its first byte
+    /// and hands its writer nothing until its output passes what it handed
+    /// before. 0 everywhere else.
+    pub(crate) skip: u64,
     /// Whether the decoder failed this member by a filter span of its own
     /// (spec J 3.8): the one failure that is a member's verdict even when
     /// it declares no bytes (spec F 3.6.3 item 4). Set by the RAR 3
@@ -384,9 +391,10 @@ impl<W> Member<W> {
             // RESET rather than rebuilt: a hasher owns a heap stage, so
             // building one per member is an allocation per member
             // (API promise 2.4).
-            blake_state
-                .get_or_insert_with(|| Box::new(Blake2sp::with_workers(armed.workers)))
-                .arm_member(armed, matches!(file.method, Method::Stored));
+            let hasher =
+                blake_state.get_or_insert_with(|| Box::new(Blake2sp::with_workers(armed.workers)));
+            hasher.arm_member(armed, matches!(file.method, Method::Stored));
+            hasher.declare(file.unpacked_size);
         }
         let crc_wanted = matches!(file.checksum, Some(Checksum::Crc32(_)))
             || (unknown && !matches!(format, Format::Rar13));
@@ -394,6 +402,7 @@ impl<W> Member<W> {
             out,
             unpacked_size: file.unpacked_size,
             written: 0,
+            skip: 0,
             span_left_member: false,
             crc: Crc32::new(),
             crc_wanted,
@@ -441,6 +450,7 @@ impl<W> Member<W> {
             out,
             unpacked_size: self.unpacked_size,
             written: self.written,
+            skip: self.skip,
             span_left_member: self.span_left_member,
             crc: self.crc,
             crc_wanted: self.crc_wanted,
@@ -633,15 +643,24 @@ pub(crate) fn budget_floor<V: Volumes>(
             None,
         ));
     };
-    let floor = crate::read::Archive::open(std::sync::Arc::clone(&src), &ctx.options)
-        .ok()
-        .map(|archive| {
-            (
-                archive.minimum_working_memory(&policy),
-                archive.fixed_working_memory(&policy),
-                archive.largest_member_need(&policy),
-            )
-        });
+    let needs = |archive: &crate::read::Archive| {
+        (
+            archive.minimum_working_memory(&policy),
+            archive.fixed_working_memory(&policy),
+            archive.largest_member_need(&policy),
+        )
+    };
+    // An archive the caller opened is not opened again: its tables are
+    // the ones a fresh open would build, where the walk replays them.
+    let floor = match volumes
+        .opened(0)
+        .filter(|archive| archive.replays_under(&ctx.options))
+    {
+        Some(archive) => Some(needs(archive)),
+        None => crate::read::Archive::open(std::sync::Arc::clone(&src), &ctx.options)
+            .ok()
+            .map(|archive| needs(&archive)),
+    };
     let volumes = First {
         first: Some(src),
         rest: volumes,
@@ -703,6 +722,10 @@ impl<V: Volumes> Volumes for First<V> {
             (0, Some(src)) => Ok(Some(std::sync::Arc::clone(src))),
             _ => self.rest.volume(index),
         }
+    }
+
+    fn opened(&self, index: u32) -> Option<&crate::read::Archive> {
+        self.rest.opened(index)
     }
 }
 
@@ -874,6 +897,7 @@ fn member<V: Volumes, D: Driver, P: Progress>(
             redirect,
             chain_started,
             decoders,
+            cancel,
         );
     }
 
@@ -887,6 +911,9 @@ fn member<V: Volumes, D: Driver, P: Progress>(
     let info = info_of(name, file, &block.data);
     if file.encrypted {
         reading::quiesce(run, walk, file, format)?;
+    }
+    if walk.runs_past_source(block.data.end) {
+        run.driver.note_past_source();
     }
     let disposition = run.driver.open(&info)?;
     let wanted = !matches!(disposition, Disposition::Skip);
@@ -922,7 +949,14 @@ fn member<V: Volumes, D: Driver, P: Progress>(
     // 28 Sep 2026; the fuzz finds `orphan-chain-start-*.rar`, which
     // `unrar` 7.23 tests OK with their checksums verified).
     let solid_member = solid_member && !(walk.at_set_start && !*chain_started);
-    let solid_chain = solid_archive && solid_member;
+    // THE MEMBER BIT DECIDES, and the archive flag is not consulted (spec
+    // F 3.6.2 D1, 3.6.3 item 1): for RAR 5 and unpack versions 20 and up
+    // `solid_member` is the bit, and for version 15 and RAR 1.3, which
+    // carry no bit the reference reads, it is already the archive flag
+    // (D2). Until 9 Nov 2026 this also asked the archive flag, so a chain
+    // in an archive whose main header says it is not solid was decoded
+    // from a fresh state at every member.
+    let solid_chain = solid_member;
     // A solid chain whose first member is missing is not repairable: the
     // caller opened a LATER volume of a set and asked to extract, and
     // nothing here can rebuild the dictionary the chain needs (spec F 3.6).
@@ -934,7 +968,8 @@ fn member<V: Volumes, D: Driver, P: Progress>(
         *chain_started = true;
     }
 
-    let (codec, refused) = match codec_of(file, format, solid_archive) {
+    // A continuing member's ring is a chain's, whatever the archive flag.
+    let (codec, refused) = match codec_of(file, format, solid_archive || solid_chain) {
         Codec::Missing(kind) => (None, Some(kind)),
         other => (Some(other), None),
     };
@@ -949,8 +984,16 @@ fn member<V: Volumes, D: Driver, P: Progress>(
     // decoded: the chain is broken as if its head were missing, and its
     // members fail `Corrupt(Stream)` until one with its bit clear starts
     // the next (spec F 3.2.6, decided 28 Sep 2026).
-    if refused.is_some() && solid_archive {
+    if refused.is_some() {
         *chain_started = false;
+        // AND IN AN ARCHIVE WHOSE FLAG SAYS IT IS NOT SOLID, which may
+        // still carry chains (3.6.2 D1): until 12 Nov 2026 a refused head
+        // left the chain open, and the member continuing it was decoded on
+        // the window of the chain BEFORE it, its bytes delivered under the
+        // later member's name. Nothing is held for a head now.
+        if !solid_archive {
+            reading::broken_here(walk, gate, decoders)?;
+        }
     }
     // A non-solid member the sink skips is never read at all; a member of
     // a SOLID archive still costs its decode, because the member after it
@@ -966,7 +1009,34 @@ fn member<V: Volumes, D: Driver, P: Progress>(
     // panicked in the text model rather than producing wrong bytes, which
     // is the only reason it was not a silent corruption
     // (`tests/selection.rs`).
-    let must_read = refused.is_none() && (wanted || solid_archive);
+    //
+    // A member that CONTINUES a chain is read whatever the archive flag
+    // says, as the head of its chain is below (spec F 3.6.3 item 5).
+    let must_read = refused.is_none() && (wanted || solid_archive || solid_chain);
+    // AN ARCHIVE WHOSE FLAG SAYS IT IS NOT SOLID may still carry chains,
+    // since the member bit decides (3.6.2 D1); no genuine writer makes one
+    // (F3). Its members are dispatched and skipped as independent ones,
+    // which a member with its bit clear is, and the head of each is noted
+    // (`reading::Away`). A member that turns out to continue it has that
+    // head decoded here first, to no output, so the chain it continues is
+    // in these decoders.
+    //
+    // A head that cannot be replayed refuses the member continuing it, and
+    // breaks the chain as a refused member does above: until 11 Nov 2026
+    // that member was decoded against whatever window the decoders had,
+    // and a member with no CRC32 came out `Ok` with other bytes.
+    if solid_chain && must_read {
+        if let Err(e) = reading::replay_head(run, walk, decoders, cancel)? {
+            *chain_started = false;
+            return refuse(run, walk, gate, block, file, name, e, !wanted);
+        }
+    }
+    if !solid_archive {
+        reading::reached(run, walk, gate, file, decoders, cancel)?;
+    }
+    if !must_read && refused.is_none() && !solid_archive {
+        reading::note_away(walk, block, file, format, solid_chain, decoders);
+    }
     // ONE test for "its packed bytes are read" and "its key is fetched".
     // They were two, and the key's asked the member's own solid bit: the
     // skipped head of an encrypted chain was then read with no cipher, its
@@ -976,7 +1046,7 @@ fn member<V: Volumes, D: Driver, P: Progress>(
         let probe = Probe {
             block,
             solid_archive,
-            continues: solid_chain || (solid_archive && file.unpacked_size == Some(0)),
+            continues: continues_chain(format, solid_archive, solid_chain, file),
             decoders: &mut *decoders,
         };
         match member_crypto(run, walk, file, format, Some(probe)) {
@@ -985,13 +1055,23 @@ fn member<V: Volumes, D: Driver, P: Progress>(
             // value refuses is withheld like any refused member, and is
             // still decoded for the members after it (spec K 3.7.3).
             Err(e) if solid_archive && check_refused(&e, format) => {
-                let continues = solid_chain || (solid_archive && file.unpacked_size == Some(0));
+                let continues = continues_chain(format, solid_archive, solid_chain, file);
                 return refused_in_chain(
                     run, walk, gate, block, file, name, format, codec, continues, decoders, cancel,
                     e, !wanted,
                 );
             }
-            Err(e) => return refuse(run, walk, gate, block, file, name, e, !wanted),
+            // Refused for its key under a cleared flag: never decoded, so
+            // no member continues past it, as a member refused above. (A
+            // solid archive's later members are each refused for their own
+            // key, and say so.)
+            Err(e) => {
+                if !solid_archive {
+                    *chain_started = false;
+                    reading::broken_here(walk, gate, decoders)?;
+                }
+                return refuse(run, walk, gate, block, file, name, e, !wanted);
+            }
         }
     } else {
         None
@@ -1006,6 +1086,11 @@ fn member<V: Volumes, D: Driver, P: Progress>(
     let mut disposition = disposition;
     let mut codec = codec;
     let mut crypto = crypto;
+    // Noted BEFORE it is offered, so that its bytes are held before the
+    // walk passes them; a member decoded here lets them go at once below.
+    if must_read && !solid_archive {
+        reading::note_away(walk, block, file, format, solid_chain, decoders);
+    }
     if offer(
         run,
         walk,
@@ -1021,6 +1106,11 @@ fn member<V: Volumes, D: Driver, P: Progress>(
         &mut crypto,
     )? {
         return Ok(());
+    }
+    // Decoded here, so the chain it heads or continues is in these
+    // decoders.
+    if must_read && matches!(codec, Some(ref c) if !matches!(c, Codec::Stored)) {
+        reading::decoded_here(walk, gate, decoders)?;
     }
 
     let out = match disposition {
@@ -1042,7 +1132,10 @@ fn member<V: Volumes, D: Driver, P: Progress>(
     // state the member before it left, and after a DAMAGED member that
     // state is a faulted stream, so an intact empty member failed with it.
     // Spec F section 0 item 12 says it is reported OK.
-    let continues = solid_chain || (solid_archive && file.unpacked_size == Some(0));
+    //
+    // NOT IN RAR 5, where the member bit decides for an empty member too
+    // (spec F 3.6.3 item 1; [`continues_chain`]).
+    let continues = continues_chain(format, solid_archive, solid_chain, file);
 
     // THE SEAM of spec F 3.7.7: this member's read, decrypt, decode and
     // checksum on a scoped thread while this thread writes. It is a
@@ -1418,6 +1511,22 @@ fn settle<V: Volumes, D: Driver, P: Progress>(
     closed
 }
 
+/// Whether a member that declares NO bytes passes a failed decode: its
+/// packed bytes were read for the chain's sake, and its outcome is its
+/// checksum's against the zero bytes it produced (spec F 3.6.3 item 4;
+/// [`close_member`] says why each condition is there). ONE predicate for
+/// every driver that judges a member, the pool's workers included, so a
+/// member of zero bytes passes or fails alike on every entry point
+/// (SPEC-API 4.4: output per member is identical to the sequential form).
+pub(crate) fn empty_member_passes<W>(member: &Member<W>, broken: bool, err: &Error) -> bool {
+    member.unpacked_size == Some(0)
+        && member.written == 0
+        && !broken
+        && decoder_verdict(err)
+        && !span_past_the_member(err)
+        && !member.span_left_member
+}
+
 /// Report one member through the driver, from a `MemberInfo` the caller
 /// has already built.
 ///
@@ -1475,14 +1584,7 @@ fn close_member<D: Driver>(
         // completed past the declared size (spec J 3.8), by the member's
         // own mark: its error is `Corrupt`, record, as a damaged record's
         // is, and that one is not this member's.
-        Err(e)
-            if member.unpacked_size == Some(0)
-                && member.written == 0
-                && !broken
-                && decoder_verdict(&e)
-                && !span_past_the_member(&e)
-                && !member.span_left_member =>
-        {
+        Err(e) if empty_member_passes(&member, broken, &e) => {
             finish(run, member, last, info, refused, mismatches)
         }
         Err(e) => {
@@ -1491,7 +1593,16 @@ fn close_member<D: Driver>(
             // (spec F 8). Only an error that belongs to the CALLER or that
             // ends the whole operation is raised straight away.
             if broken || ends_operation(&e) {
-                return Err(e);
+                // A text model refused in the member's decode ends the call
+                // and names the member being processed (SPEC-API 6, 8.4.1
+                // item 8), as the pool's workers name theirs.
+                return Err(match e.kind() {
+                    ErrorKind::LimitExceeded {
+                        resource: crate::error::Resource::TextModel,
+                        ..
+                    } if e.member().is_none() => e.with_member(info.name),
+                    _ => e,
+                });
             }
             let value = match member.out {
                 Some(Out::Write(w)) => Some(w),
@@ -1554,6 +1665,20 @@ fn decoder_verdict(err: &Error) -> bool {
 
 /// The one decoder verdict a member of zero bytes is failed for: a kept
 /// RAR 5 filter span that the decoder refuses (spec H2 3.1 says which).
+/// Whether a member continues the chain before it: its own solid bit,
+/// or, in a solid archive of an OLDER format, a member that declares no
+/// bytes, which the genuine RAR 2.0 `d250_sol.rar` puts mid-chain with
+/// its bit clear (`EMPTY.DAT`). Not in RAR 5: there a compressed member
+/// begins afresh when its bit is clear, empty or not (spec F 3.6.3 item
+/// 1), as reference unrar 7.23 does, and genuine rar 7.23 and this
+/// crate's writer set the bit on an empty member inside a solid chain
+/// (found 14 Nov 2026 by `fuzz:rar5_oracle_stream`,
+/// `tests/rar5_empty_member_bit_clear.rs`).
+fn continues_chain(format: Format, solid_archive: bool, solid_chain: bool, file: &FileHdr) -> bool {
+    solid_chain
+        || (solid_archive && file.unpacked_size == Some(0) && !matches!(format, Format::Rar5))
+}
+
 fn span_past_the_member(err: &Error) -> bool {
     matches!(
         err.kind(),

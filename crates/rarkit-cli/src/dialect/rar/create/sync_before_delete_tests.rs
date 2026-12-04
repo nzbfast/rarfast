@@ -55,7 +55,7 @@ fn a_sync_that_fails_keeps_every_source_and_is_an_error() {
             Ok(())
         }
     });
-    assert_eq!(exit, Exit::WriteFailed);
+    assert_eq!(exit, Err(Exit::WriteFailed));
     assert_eq!(asked.into_inner(), written);
     assert!(dir.join("a.txt").exists() && dir.join("b.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -73,7 +73,7 @@ fn every_file_written_is_synced_before_the_first_source_goes() {
         asked.borrow_mut().push(path.to_path_buf());
         Ok(())
     });
-    assert_eq!(exit, Exit::Clean);
+    assert_eq!(exit, Ok(Exit::Clean));
     assert_eq!(asked.into_inner(), written);
     assert!(!dir.join("a.txt").exists() && !dir.join("b.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);

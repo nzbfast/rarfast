@@ -606,3 +606,33 @@ fn spec_a_4_8_the_wide_copy_may_touch_its_last_block_and_nothing_past_it() {
         }
     }
 }
+
+/// Bug sweep item 4.6: a member whose decode fails by its own bytes, and
+/// whose held output the sink then refuses, ends the OPERATION with the
+/// sink's refusal: a caller that failed or cancelled is the operation's
+/// and outranks one member's verdict (`read::extract::ends_operation`).
+/// The member's fault stood in front of it, and the walk went on.
+#[test]
+fn a_sink_refusal_at_the_end_outranks_the_members_own_fault() {
+    struct Refuse(bool);
+
+    impl LzSink for Refuse {
+        fn put(&mut self, _: &[u8]) -> Result<()> {
+            Err(Error::new(match self.0 {
+                true => ErrorKind::Cancelled,
+                false => ErrorKind::Caller,
+            }))
+        }
+    }
+    for cancelled in [false, true] {
+        let mut out = Refuse(cancelled);
+        // Two bytes held, then a match past the declared size.
+        let ran = Rar1x::new().member(&mut SliceSource::new(&[0, 0, 0]), 3, false, &mut out);
+        let got = ran.expect_err("a refused member");
+        let right = match cancelled {
+            true => matches!(got.kind(), ErrorKind::Cancelled),
+            false => matches!(got.kind(), ErrorKind::Caller),
+        };
+        assert!(right, "{got:?}");
+    }
+}

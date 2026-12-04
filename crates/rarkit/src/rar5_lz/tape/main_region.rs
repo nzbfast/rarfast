@@ -20,12 +20,16 @@ use super::super::bits::BitReader;
 use super::super::filters::{self, RawRecord};
 use super::super::ladders::fresh_match_length;
 use super::super::tables::Tables;
+use super::super::tables::{PAIR_BITS, PAIR_FLAG};
 use super::super::{
     lut_symbol, SYMBOL_FILTER, SYMBOL_MATCH_BASE, SYMBOL_REPEAT_BASE, SYMBOL_REPEAT_LAST,
 };
+use super::decode::{close_room, open_room, PAIR_SHIFT};
 use super::{cold_path, flush_run, push_after, tape_kind, BlockTape, Region, TapeOp};
 use crate::carry::c_lz::codec::rar50::lut_entry_is_literal;
+use crate::carry::c_lz::codec::rar50::HUFF_LUT_MISS;
 use crate::Result;
+use std::mem::MaybeUninit;
 
 /// Whether this process walks the control's region: `RARKIT_FRESH_MATCH=0`, read
 /// once a process and said once on stderr, so a timed run can show the knob
@@ -44,11 +48,12 @@ pub(crate) fn use_main() -> bool {
 }
 
 #[inline(always)]
-pub(super) fn fast_region_main(
+pub(super) fn fast_region_main<const PAIRS: bool>(
     tables: &Tables,
     bits: &mut BitReader<'_>,
     tape: &mut BlockTape,
     literal_run: &mut usize,
+    pairs: &[u32; 1 << PAIR_BITS],
 ) -> Region {
     let shortest = tables.main.shortest_literal() as usize;
     let fast_end = bits.fast_end();
@@ -68,26 +73,56 @@ pub(super) fn fast_region_main(
     } = tape;
     let base = literals.len();
     let room = bits.remaining() / shortest + 1;
-    literals.resize(base + room, 0);
     // THE BUFFER AS A SLICE CURSOR: a fat pointer held in registers for
     // the loop, where a `&mut Vec` is memory the compiler re-read at every
     // literal (counted 29 Sep 2026: two loads a literal); and a literal
     // takes its head, so the loop carries the cursor's pointer and length
     // and nothing else per literal. Where it stands is `end - lits.len()`,
     // asked only at a control symbol.
+    // The room is unwritten and every way out closes it where the cursor
+    // stands (`tape::decode::open_room`, `close_room`): the cursor writes
+    // a slot before it moves past it, which is the SAFETY of each close.
     let end = base + room;
-    let mut lits: &mut [u8] = &mut literals[base..end];
+    let mut lits: &mut [MaybeUninit<u8>] = open_room(literals, room);
     let mut run_start = base - *literal_run;
     let fold = super::fold();
     let region = loop {
         if bits.next_byte() >= fast_end {
             break Region::Tail;
         }
-        let entry = match tables.main.lookup_filled_in_region(bits) {
+        // THE PAIR LOOKUP (`PAIRS`, [`super::super::tables::Pairs`]): two
+        // literals at once where the next twelve bits hold two literal
+        // codes and the room has two slots; one code of twelve bits or
+        // fewer by its entry; anything else, and a pair with one slot left,
+        // by the table's own lookup, as the region without it reads.
+        let entry = if PAIRS {
+            let pair = pairs[(bits.peek_code_in_region() >> PAIR_SHIFT) as usize];
+            if pair & PAIR_FLAG != 0 && lits.len() >= 2 {
+                let cursor = std::mem::take(&mut lits);
+                cursor[0].write((pair >> 8) as u8);
+                cursor[1].write((pair >> 16) as u8);
+                lits = &mut cursor[2..];
+                bits.advance_in_region(pair & 0xff);
+                continue;
+            }
+            if pair != HUFF_LUT_MISS && pair & PAIR_FLAG == 0 {
+                bits.advance_in_region(pair & 0xff);
+                Ok(pair)
+            } else {
+                tables.main.lookup_filled_in_region(bits)
+            }
+        } else {
+            tables.main.lookup_filled_in_region(bits)
+        };
+        let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
                 let at = end - lits.len();
-                literals.truncate(at);
+                // SAFETY: the cursor stands at `at`, past written slots only.
+                #[allow(unsafe_code)]
+                unsafe {
+                    close_room(literals, at);
+                }
                 flush_run(ops, at - run_start);
                 *literal_run = 0;
                 *failure = Some(err);
@@ -98,7 +133,7 @@ pub(super) fn fast_region_main(
             let byte = lut_symbol(entry) as u8;
             match std::mem::take(&mut lits).split_first_mut() {
                 Some((slot, rest)) => {
-                    *slot = byte;
+                    slot.write(byte);
                     lits = rest;
                 }
                 None => {
@@ -106,6 +141,12 @@ pub(super) fn fast_region_main(
                     // region ends here with the literal pushed the slow
                     // way, and the checked loop takes the rest.
                     debug_assert!(false, "a literal past the region's bound");
+                    // SAFETY: the cursor is used up, so it wrote every slot
+                    // to `end`.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        close_room(literals, end);
+                    }
                     literals.push(byte);
                     *literal_run = end + 1 - run_start;
                     bits.leave_fast_region();
@@ -128,14 +169,22 @@ pub(super) fn fast_region_main(
                 // symbol's first bit, which is the bit after its main
                 // code (`decode_control_in_region` names it) less that
                 // code's length.
-                literals.truncate(at);
+                // SAFETY: the cursor stands at `at`, past written slots only.
+                #[allow(unsafe_code)]
+                unsafe {
+                    close_room(literals, at);
+                }
                 flush_run(ops, at - run_start);
                 *literal_run = 0;
                 *parked_at = Some(after_main - (entry & 0xff) as usize);
                 return Region::Stopped;
             }
             Err(err) => {
-                literals.truncate(at);
+                // SAFETY: the cursor stands at `at`, past written slots only.
+                #[allow(unsafe_code)]
+                unsafe {
+                    close_room(literals, at);
+                }
                 flush_run(ops, at - run_start);
                 *literal_run = 0;
                 *failure = Some(err);
@@ -144,7 +193,11 @@ pub(super) fn fast_region_main(
         }
     };
     let at = end - lits.len();
-    literals.truncate(at);
+    // SAFETY: the cursor stands at `at`, past written slots only.
+    #[allow(unsafe_code)]
+    unsafe {
+        close_room(literals, at);
+    }
     *literal_run = at - run_start;
     bits.leave_fast_region();
     region

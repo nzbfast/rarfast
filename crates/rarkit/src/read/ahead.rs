@@ -728,10 +728,11 @@ impl Lookahead {
             let Some(offset) = at.checked_add(self.window_len as u64) else {
                 return;
             };
-            match feed
-                .source
-                .read_at(offset, &mut self.window[self.window_len..ask])
-            {
+            match crate::read::cursor::read_some_at(
+                &*feed.source,
+                offset,
+                &mut self.window[self.window_len..ask],
+            ) {
                 Ok(0) | Err(_) => return,
                 Ok(got) => self.window_len += got,
             }
@@ -749,7 +750,7 @@ fn read_exact(source: &Arc<dyn RangeSource>, at: u64, buf: &mut [u8]) -> Option<
     let mut done = 0usize;
     while done < buf.len() {
         let offset = at.checked_add(done as u64)?;
-        match source.read_at(offset, &mut buf[done..]) {
+        match crate::read::cursor::read_some_at(&**source, offset, &mut buf[done..]) {
             Ok(0) => return None,
             Ok(got) => done += got,
             Err(_) => return None,
@@ -893,6 +894,9 @@ mod tests {
         most: usize,
         reads: std::sync::atomic::AtomicUsize,
         furthest: std::sync::atomic::AtomicU64,
+        /// Every other read is `Interrupted`, and a full read says it
+        /// gave one byte more: a caller's source the engine must take.
+        lies: bool,
     }
 
     impl Counted {
@@ -903,6 +907,7 @@ mod tests {
                 most: usize::MAX,
                 reads: std::sync::atomic::AtomicUsize::new(0),
                 furthest: std::sync::atomic::AtomicU64::new(0),
+                lies: false,
             }
         }
         fn reads(&self) -> usize {
@@ -916,12 +921,19 @@ mod tests {
     impl RangeSource for Counted {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
             use std::sync::atomic::Ordering::Relaxed;
-            self.reads.fetch_add(1, Relaxed);
+            let call = self.reads.fetch_add(1, Relaxed);
+            if self.lies && call.is_multiple_of(2) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
             self.furthest.fetch_max(offset + buf.len() as u64, Relaxed);
             let start = (offset as usize).min(self.bytes.len());
             let got = buf.len().min(self.bytes.len() - start).min(self.most);
             buf[..got].copy_from_slice(&self.bytes[start..start + got]);
-            Ok(got)
+            Ok(if self.lies && got == buf.len() && got > 0 {
+                got + 1
+            } else {
+                got
+            })
         }
         fn available(&self) -> u64 {
             self.ready
@@ -937,6 +949,39 @@ mod tests {
             volume: 0,
             from,
             declared: None,
+        }
+    }
+
+    /// A source interrupted on every other read, and claiming one byte
+    /// more than it was asked for on every full one, fills the window and
+    /// the exact reads with its own bytes and no more (API 2.1), where an
+    /// honest one would: the interruption is asked again, the claim held
+    /// to the ask.
+    #[test]
+    fn an_interrupted_and_overclaiming_source_fills_its_own_bytes() {
+        for reach in [WINDOW, 0] {
+            let mut source = Counted::new(WINDOW + 4_000);
+            source.lies = true;
+            let source = Arc::new(source);
+            let feed = counted_feed(&source, 100);
+            let mut cursor = Lookahead::default();
+            cursor.arrive(&feed);
+            cursor.reach = reach;
+            for (at, len) in [
+                (100u64, 14usize),
+                (100, 300),
+                (9_000, 77),
+                (WINDOW as u64, 3_000),
+            ] {
+                cursor.fill(&feed, at, len).expect("the fill");
+                let from = at as usize;
+                assert_eq!(
+                    &cursor.head[..len],
+                    &source.bytes[from..from + len],
+                    "reach {reach} at {at}"
+                );
+            }
+            assert!(cursor.window_len <= cursor.window.len(), "reach {reach}");
         }
     }
 

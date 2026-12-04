@@ -119,6 +119,12 @@ pub(crate) struct Inner<'scope, 'env, 'k, K: Sink> {
     /// selecting caller pays for members it never wanted is bounded by
     /// the look-ahead it had at that moment.
     pub(super) selecting: bool,
+    /// The member about to be opened runs past its volume's end
+    /// (`Driver::note_past_source`): it stays on the walk, which breaks
+    /// inside it as the sequential path does (found by `f_extract_any`
+    /// and `f_extract_raw`, 14 Nov 2026: decode-ahead closed such a member
+    /// failed, the sequential path ends with it opened).
+    pub(super) past_source: bool,
     /// The member the walk is decoding was taken out of the look-ahead
     /// ([`Inner::here`]) and the caller skipped it.
     pub(super) skipped_here: bool,
@@ -241,6 +247,7 @@ impl<'scope, 'env, 'k, K: Sink> Inner<'scope, 'env, 'k, K> {
             spare_names: Vec::with_capacity(outputs + breadth),
             peak_reserved: 0,
             selecting: false,
+            past_source: false,
             skipped_here: false,
             mismatches: Vec::new(),
             floor_compressed: extract::offload_floor_compressed(),
@@ -323,7 +330,12 @@ impl<'scope, 'env, 'k, K: Sink> Inner<'scope, 'env, 'k, K> {
 
     /// Where a member the walk has reached goes.
     pub(super) fn route(&self, info: &MemberInfo<'_>) -> Option<u64> {
-        if self.selecting || self.solid_archive || info.split_before || info.split_after {
+        if self.selecting
+            || self.past_source
+            || self.solid_archive
+            || info.split_before
+            || info.split_after
+        {
             return None;
         }
         let size = info.unpacked_size?;
@@ -739,6 +751,7 @@ impl<'scope, 'env, 'k, K: Sink> Inner<'scope, 'env, 'k, K> {
             fatal,
             writer: gives_writer,
             mismatches,
+            ..
         } = finish;
         let checksum_ok = match (verdict, crc) {
             (Some(v), Some(c)) => v.finish(c),
@@ -935,6 +948,8 @@ impl<'scope, 'env, 'k, K: Sink> Inner<'scope, 'env, 'k, K> {
             fatal: false,
             writer: out.is_some(),
             mismatches: std::mem::take(&mut self.mismatches),
+            // The look-ahead takes no split member.
+            last: None,
         };
         match out {
             Some(SeqOut::Ahead(mut boxed)) => {

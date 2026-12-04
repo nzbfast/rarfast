@@ -1703,6 +1703,12 @@ pub(crate) fn dispatch(parsed: Parsed) -> Exit {
         Some(Command::List(ListStyle { bare: true, .. }))
     );
     let out = Out::new(&parsed.opts);
+    if parsed.opts.print_version {
+        // `-iver` beats the command, as the `rar` dialect's does, and
+        // `-idq` silences it there too (measured 19 Nov 2026).
+        out.say(&format!("{}\n", crate::dialect::rar::REFERENCE_VERSION));
+        return Exit::Clean;
+    }
     let exit = dispatch_inner(parsed, &out);
     out.close_dangling_stderr(bare);
     exit
@@ -1737,22 +1743,16 @@ pub(crate) fn dispatch(parsed: Parsed) -> Exit {
 /// carry, and until 4 Oct 2026 it was judged on the modification time.
 ///
 /// rarfast's own name reads a line with the decoder's parser first, so it
-/// gets every refusal here. A line that parser refuses and the creator's
-/// accepts (`x -ep -m5 arc.rar`) arrives with the creator's parse, which
-/// keeps `-ep` and `-f` in fields of its own: on such a line those two are
-/// not refused until that parser hands them on.
+/// gets every refusal here. A read line that parser refuses and the
+/// creator's accepts (`x -ep -m5 arc.rar`) is read by the decoder's parser
+/// all the same, passing over the creator's switches
+/// (`rar::read_beside_creator`), so it gets them too.
 fn unhonoured_switch(opts: &Options, extracts: bool) -> Option<&'static str> {
     if opts.prompt_password {
         return Some("-p");
     }
-    // A time filter on the creation or the access time, on every command:
-    // see [`args::TimeField`].
-    for filter in &opts.time_filters {
-        match filter.field {
-            args::TimeField::Created => return Some("-t[abno]c (a filter on the creation time)"),
-            args::TimeField::Accessed => return Some("-t[abno]a (a filter on the access time)"),
-            args::TimeField::Modified | args::TimeField::Other => {}
-        }
+    if let Some(named) = unjudged_time_filter(opts) {
+        return Some(named);
     }
     if !extracts {
         return None;
@@ -1772,6 +1772,20 @@ fn unhonoured_switch(opts: &Options, extracts: bool) -> Option<&'static str> {
     ]
     .into_iter()
     .find_map(|(given, named)| given.then_some(named))
+}
+
+/// A time filter on the creation or the access time, which no command
+/// judges (see [`args::TimeField`]): the read commands refuse it by name
+/// ([`unhonoured_switch`]), and so do `d` and `rn`, which select with the
+/// same filters (`dialect::rar::edit::Screens`).
+pub(crate) fn unjudged_time_filter(opts: &Options) -> Option<&'static str> {
+    opts.time_filters
+        .iter()
+        .find_map(|filter| match filter.field {
+            args::TimeField::Created => Some("-t[abno]c (a filter on the creation time)"),
+            args::TimeField::Accessed => Some("-t[abno]a (a filter on the access time)"),
+            args::TimeField::Modified | args::TimeField::Other => None,
+        })
 }
 
 /// `-op<path>` as the destination of `x` and `e`, in the form a

@@ -618,30 +618,122 @@ pub(super) struct DirFinish {
 /// does not (`0o555` is fine, `0o444` is not), children must be finished
 /// before their parent, so the directories go deepest first, a level at
 /// a time.
-pub(super) fn finish_directories(dirs: Vec<DirFinish>) {
+///
+/// A directory spelled two ways the file system takes for one (letter
+/// case on macOS and Windows; NFC against NFD on macOS) is one directory
+/// here too: the last of its members wins, whichever spelling it used.
+/// Until 11 Nov 2026 the two spellings were two entries, finished in the
+/// order their FIRST spelling came, so `Sub` (2020), `sub` (2021), `Sub`
+/// (2022) left 2021 on the directory where unrar 7.23 leaves 2022
+/// (measured that day on macOS); over 256 entries the two could also be
+/// finished at once on two threads.
+///
+/// The width is the run's: `-mt<n>` and the address-space rule
+/// ([`crate::workers::width`]), at most four, and one where the build has
+/// no parallel feature.
+pub(super) fn finish_directories(dirs: Vec<DirFinish>, threads: Option<u64>) {
     // A directory listed twice keeps its LATER member's: the later entry
-    // takes the earlier one's place, whichever of the two it has.
+    // takes the earlier one's place, whichever of the two it has. The
+    // first field is the order of the member that is kept.
     let mut place: HashMap<PathBuf, usize> = HashMap::with_capacity(dirs.len());
     let mut kept: Vec<(usize, PathBuf, Option<u32>, Option<SystemTime>)> =
         Vec::with_capacity(dirs.len());
-    for DirFinish { path, mode, mtime } in dirs {
-        let depth = path.components().count();
+    for (order, DirFinish { path, mode, mtime }) in dirs.into_iter().enumerate() {
         match place.get(&path) {
-            Some(&at) => kept[at] = (depth, path, mode, mtime),
+            Some(&at) => kept[at] = (order, path, mode, mtime),
             None => {
                 place.insert(path.clone(), kept.len());
-                kept.push((depth, path, mode, mtime));
+                kept.push((order, path, mode, mtime));
             }
         }
     }
+    let kept: Vec<(usize, PathBuf, Option<u32>, Option<SystemTime>)> = merge_twins(kept)
+        .into_iter()
+        .map(|(_, path, mode, mtime)| (path.components().count(), path, mode, mtime))
+        .collect();
+    let most = finish_width(threads);
     if kept.iter().all(|(_, _, mode, _)| owner_may_search(*mode)) {
-        return finish_level(&kept);
+        return finish_level(&kept, most);
     }
     // One mode would shut its directory to its owner: everything below a
     // directory is finished before it, the deepest level first.
+    let mut kept = kept;
     kept.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     for level in kept.chunk_by(|a, b| a.0 == b.0) {
-        finish_level(level);
+        finish_level(level, most);
+    }
+}
+
+/// [`finish_directories`]'s twins: entries whose paths may name one
+/// directory, merged into the one whose member came last (its `order`,
+/// the first field), in that member's place. Only a path that is not
+/// ASCII, or whose ASCII letters fold onto another's, can have a twin, so
+/// only those ask the file system what they are, one `lstat` each: an
+/// archive of plain names costs a pass over the names and nothing more.
+fn merge_twins(
+    kept: Vec<(usize, PathBuf, Option<u32>, Option<SystemTime>)>,
+) -> Vec<(usize, PathBuf, Option<u32>, Option<SystemTime>)> {
+    // An ASCII path's letters folded, as a hash: two paths of one hash are
+    // asked of the file system, which settles it either way.
+    let folded = |path: &Path| {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        bytes.is_ascii().then(|| {
+            bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte.to_ascii_lowercase())).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+        })
+    };
+    let mut seen: HashMap<u64, usize> = HashMap::with_capacity(kept.len());
+    let mut suspect = vec![false; kept.len()];
+    for (at, (_, path, _, _)) in kept.iter().enumerate() {
+        match folded(path) {
+            None => suspect[at] = true,
+            Some(key) => {
+                if let Some(&other) = seen.get(&key) {
+                    suspect[at] = true;
+                    suspect[other] = true;
+                } else {
+                    seen.insert(key, at);
+                }
+            }
+        }
+    }
+    if !suspect.contains(&true) {
+        return kept;
+    }
+    // Each identity's entry so far: the one whose member came last.
+    let mut by_id: HashMap<super::target::DirId, usize> = HashMap::new();
+    let mut gone = vec![false; kept.len()];
+    for (at, (order, path, _, _)) in kept.iter().enumerate() {
+        if !suspect[at] {
+            continue;
+        }
+        let Some(id) = super::target::DirId::at(path) else {
+            continue;
+        };
+        match by_id.get(&id) {
+            Some(&other) if kept[other].0 > *order => gone[at] = true,
+            Some(&other) => {
+                gone[other] = true;
+                by_id.insert(id, at);
+            }
+            None => {
+                by_id.insert(id, at);
+            }
+        }
+    }
+    kept.into_iter()
+        .zip(gone)
+        .filter_map(|(entry, gone)| (!gone).then_some(entry))
+        .collect()
+}
+
+/// How many threads finish one level's directories at most.
+fn finish_width(threads: Option<u64>) -> usize {
+    if cfg!(feature = "parallel") {
+        crate::workers::width(threads, crate::workers::Work::Read).clamp(1, 4)
+    } else {
+        1
     }
 }
 
@@ -656,20 +748,37 @@ fn owner_may_search(mode: Option<u32>) -> bool {
     }
 }
 
-/// [`finish_directories`] for directories whose order does not matter.
-pub(super) fn finish_level(dirs: &[(usize, PathBuf, Option<u32>, Option<SystemTime>)]) {
-    let threads = if dirs.len() < 256 {
-        1
-    } else {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+/// [`finish_directories`] for directories whose order does not matter, on
+/// up to `most` threads: on this one alone under 256 of them or at a width
+/// of one. A thread the system will not start leaves its share to this
+/// one: until 11 Nov 2026 every level, a single directory included, was
+/// run on a spawned thread, and a refused spawn was a panic, exit 101.
+pub(super) fn finish_level(
+    dirs: &[(usize, PathBuf, Option<u32>, Option<SystemTime>)],
+    most: usize,
+) {
+    let finish = |part: &[(usize, PathBuf, Option<u32>, Option<SystemTime>)]| {
+        part.iter()
+            .for_each(|(_, path, mode, mtime)| finish_one(path, *mode, *mtime));
     };
+    let threads = if dirs.len() < 256 { 1 } else { most.max(1) };
+    if threads == 1 {
+        return finish(dirs);
+    }
     let chunk = dirs.len().div_ceil(threads).max(1);
     std::thread::scope(|scope| {
-        for part in dirs.chunks(chunk) {
-            scope.spawn(move || {
-                part.iter()
-                    .for_each(|(_, path, mode, mtime)| finish_one(path, *mode, *mtime))
-            });
+        let mut parts = dirs.chunks(chunk);
+        let own = parts.next();
+        for part in parts {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || finish(part))
+                .is_err()
+            {
+                finish(part);
+            }
+        }
+        if let Some(part) = own {
+            finish(part);
         }
     });
 }

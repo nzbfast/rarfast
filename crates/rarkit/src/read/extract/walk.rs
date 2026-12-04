@@ -34,8 +34,11 @@ pub(crate) struct Walking<'c, V: Volumes> {
     /// starts at the most recent one (spec F 3.6).
     pub(super) chain_started: bool,
     /// ONE slot for the whole walk, filled in place. See `Block::empty`:
-    /// the block is 352 bytes and the walk runs once per block.
-    pub(super) slot: crate::read::block::Block,
+    /// the block is 352 bytes and the walk runs once per block. Boxed so
+    /// that a skipped member's header can be KEPT as a chain's head by
+    /// trading this box for the spare one (`reading::keep_head`) rather
+    /// than by copying it.
+    pub(super) slot: Box<crate::read::block::Block>,
     /// `slot` holds a member the last phase handed off before opening.
     pub(super) held: bool,
     /// [`Run`]'s own fields, carried between phases.
@@ -103,7 +106,7 @@ impl<'c, V: Volumes> Walking<'c, V> {
             decoders,
             name_buf: Vec::new(),
             chain_started: false,
-            slot: crate::read::block::Block::empty(),
+            slot: Box::new(crate::read::block::Block::empty()),
             held: false,
             bytes: 0,
             output_since_tick: 0,
@@ -196,6 +199,9 @@ impl<'c, V: Volumes> Walking<'c, V> {
                         decoders,
                         cancel,
                     )?;
+                    if decoders.chain_away.keep {
+                        reading::keep_head(slot, &mut decoders.chain_away);
+                    }
                     if walk.volume == volume {
                         walk.arena_reset(mark);
                     }
@@ -217,6 +223,13 @@ impl<'c, V: Volumes> Walking<'c, V> {
                     // header is where that is said - ahead of every member
                     // of the volume it heads.
                     run.driver.note_solid(walk.solid_archive);
+                    // A head held for a chain is read before the walk lets
+                    // its volume go for the next (`reading::replay_ahead`).
+                    if walk.holding()
+                        && matches!(&block.fields, Fields::End(end) if end.next_follows)
+                    {
+                        reading::replay_ahead(&mut run, walk, &gate, decoders, cancel)?;
+                    }
                     // Once a block is finished, nothing below its end is
                     // read again: that is the drop-behind promise at every
                     // member and every block boundary (spec F 3.7.3).
@@ -301,10 +314,21 @@ impl<'c, V: Volumes> Walking<'c, V> {
         // `released` is reported on every error path before the error is
         // returned, so a caller releasing buffers is not left holding a
         // volume because extraction failed.
+        //
+        // Not once the volume's `volume_done` is told, which ends what is
+        // said of it; and a caller's error from either call aborts the
+        // operation like any other (SPEC-API 4.4): it was dropped, and a
+        // run whose `released` failed came back `Ok` (bug sweep 18 Nov
+        // item 12).
         let gate: Gate<'_, P> = RefCell::new(progress);
         let volume = self.walk.volume;
-        let released = self.walk.released();
-        let _ = gate.borrow_mut().released(volume, released);
+        let told = self
+            .walk
+            .unhold(&gate)
+            .and_then(|()| match self.walk.released() {
+                Some(released) => gate.borrow_mut().released(volume, released),
+                None => Ok(()),
+            });
         // SETTLED BEFORE OUTCOME, and the order is the rule of SPEC-API 8.3:
         // "the operation reports the FIRST failure in archive order".
         //
@@ -322,6 +346,11 @@ impl<'c, V: Volumes> Walking<'c, V> {
         // nothing, so `settled` is always `Ok`.
         settled?;
         outcome?;
+        // The caller's own error from the reports just made: after the
+        // walk's and the members in flight (which the caller's release of
+        // buffers follows), and before any member's deferred verdict, as a
+        // `Progress` error met mid-walk is.
+        told?;
         if let Some(err) = closed.deferred {
             return Err(err);
         }
@@ -366,7 +395,7 @@ pub(super) fn batches_this<D: Driver>(driver: &D, disposition: &Disposition<D::O
 /// x86-64: whether the DEFAULT small batches take a written
 /// member (`x`) on this operating system: on Linux only.
 #[cfg(all(feature = "parallel", target_arch = "x86_64"))]
-pub(super) const WRITTEN_BATCHED_BY_DEFAULT: bool = cfg!(target_os = "linux");
+pub(crate) const WRITTEN_BATCHED_BY_DEFAULT: bool = cfg!(target_os = "linux");
 
 /// **x86-64:** at the default, the small batches take
 /// a member that is VERIFIED (`t`) on every operating system, and a
@@ -378,7 +407,7 @@ pub(super) const WRITTEN_BATCHED_BY_DEFAULT: bool = cfg!(target_os = "linux");
 /// 1.34x to 1.95x (the finer x86 form).
 #[cfg(all(feature = "parallel", target_arch = "x86_64"))]
 #[inline(always)]
-pub(super) fn batches_for(small: bool, named: bool, verify: bool, written_default: bool) -> bool {
+pub(crate) fn batches_for(small: bool, named: bool, verify: bool, written_default: bool) -> bool {
     small && (named || verify || written_default)
 }
 
@@ -429,6 +458,7 @@ pub(super) fn offer<V: Volumes, D: Driver, P: Progress>(
             codec,
             disposition,
             batches_this(&*run.driver, disposition),
+            run.driver.dispatches_text_models(),
         )
     {
         return Ok(false);
@@ -472,6 +502,7 @@ pub(super) fn offer<V: Volumes, D: Driver, P: Progress>(
         volume: walk.volume,
         in_set: walk.in_set,
         split,
+        ticket: None,
     };
     match run.driver.offer(job)? {
         None => {
@@ -756,19 +787,22 @@ pub(super) fn dispatchable<V: Volumes>(
     codec: &Option<Codec>,
     disposition: &Disposition<impl std::io::Write>,
     small: bool,
+    text: bool,
 ) -> bool {
     let _ = solid_chain;
     let packed = block.data.end.saturating_sub(block.data.start);
-    (offloadable(
-        solid_archive,
-        file.solid,
-        file.split_before,
-        file.split_after,
-        file.unpacked_size,
-        packed,
-        &file.method,
-    ) || small
-        && batchable(
+    // Under the pool's ledger of SPEC-API 8.4.1 item 8 (g) an independent
+    // RAR 3 member is never the walk's own, whatever its size.
+    let text = text
+        && matches!(codec, Some(Codec::Rar3 { .. }))
+        && !solid_archive
+        && !file.solid
+        && !file.split_before
+        && !file.split_after
+        && file.unpacked_size != Some(0)
+        && packed > 0;
+    (text
+        || offloadable(
             solid_archive,
             file.solid,
             file.split_before,
@@ -776,7 +810,17 @@ pub(super) fn dispatchable<V: Volumes>(
             file.unpacked_size,
             packed,
             &file.method,
-        ))
+        )
+        || small
+            && batchable(
+                solid_archive,
+                file.solid,
+                file.split_before,
+                file.split_after,
+                file.unpacked_size,
+                packed,
+                &file.method,
+            ))
         && codec.is_some()
         && !matches!(disposition, Disposition::Skip)
         && walk.shared_source().is_some()

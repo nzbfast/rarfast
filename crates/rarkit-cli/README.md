@@ -15,5 +15,5 @@ path: run it by that name, or copy it to a directory that is on your
 path, and the lines above work as written. The root `README.md` says
 what building and testing cost in time and disk.
 
-`docs/release-0.9.0/` at the repository root has the release notes and
+`docs/release-1.0.0/` at the repository root has the release notes and
 the known issues.

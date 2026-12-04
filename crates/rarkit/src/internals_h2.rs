@@ -692,6 +692,56 @@ fn extract_with(archive: &[u8], parallel: Option<bool>) -> Result<Vec<(Vec<u8>, 
     Ok(out)
 }
 
+/// For every FILE member of `archive`, in the order [`extract`] answers
+/// them, whether an earlier member of its solid chain ended on a symbol
+/// CUT by its block's end past its declared end (SPEC-H2 3.1).
+///
+/// Such a member's successors are where rarkit, reference unrar and the
+/// old engine may part: 3.1 has the cut symbol apply nothing, the
+/// reference completes it with bits from beyond the block, which the
+/// format does not define, and that difference is pinned
+/// (`tests/cut_symbol_solid_successor.rs`). The oracle fuzz targets ask
+/// this only where rarkit and the old engine disagree on BYTES, and count
+/// the difference only where the first member that differs is one of
+/// these. Decoded serially and as members that carry NO checksum, as the
+/// targets' written members do (`decode_member_probe_unchecked`); the
+/// answer stops at the first member that fails, every later member
+/// answering `false`.
+pub fn after_cut(archive: &[u8]) -> Vec<bool> {
+    let members = container::members(archive);
+    let mut out = Vec::new();
+    let mut lz: Option<Rar5Lz> = None;
+    let mut cut = false;
+    let mut failed = false;
+    for member in &members {
+        if member.directory {
+            continue;
+        }
+        if member.method == 0 {
+            // A stored member neither reads nor moves the LZ stream.
+            out.push(false);
+            continue;
+        }
+        if !member.solid || lz.is_none() {
+            lz = Rar5Lz::new(member.window, &policy()).ok();
+            cut = false;
+        }
+        out.push(cut && !failed);
+        let Some(decoder) = lz.as_mut().filter(|_| !failed) else {
+            continue;
+        };
+        decoder.set_parallel(false);
+        decoder.next_member_is_unchecked();
+        let mut sink: Vec<u8> = Vec::new();
+        let mut source = SliceSource::new(&member.packed);
+        match decoder.member(&mut source, member.unpacked, member.algorithm, &mut sink) {
+            Ok(()) => cut |= decoder.ended_on_cut(),
+            Err(_) => failed = true,
+        }
+    }
+    out
+}
+
 /// `[ignored, refused]` over `archive`, decoded serially: filter records
 /// ignored for being longer than 4 MiB, and kept spans refused as
 /// `FilterRange` for being `W = max(D, 256 KiB)` or longer (SPEC-H2 3.6,
@@ -768,7 +818,16 @@ fn offer_from<'a>(
         let Some((packed, unpacked, algorithm)) = member(at) else {
             break;
         };
-        if !decoder.offer_ahead(packed, unpacked, algorithm) {
+        // Without `parallel` there is no decode-ahead stage, so every
+        // member is refused and the chain decodes in order.
+        #[cfg(feature = "parallel")]
+        let taken = decoder.offer_ahead(packed, unpacked, algorithm);
+        #[cfg(not(feature = "parallel"))]
+        let taken = {
+            let _ = (&decoder, packed, unpacked, algorithm);
+            false
+        };
+        if !taken {
             break;
         }
         at += 1;

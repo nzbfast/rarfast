@@ -176,6 +176,56 @@ impl Rar20Lz {
         }
     }
 
+    /// Make this decoder what [`Rar20Lz::new`] makes, in the same
+    /// allocations: a member that is not a solid continuation starts a
+    /// new stream (spec H3 3.5, W3). Every field is named, so one added
+    /// later cannot be left out.
+    pub(crate) fn reset(&mut self) {
+        let Rar20Lz {
+            level,
+            main,
+            distance,
+            length,
+            audio_table,
+            stored,
+            lengths,
+            repeats,
+            last_length,
+            owed_copy,
+            mode,
+            codes_stand,
+            channels,
+            channel,
+            model,
+            tail_read_failed,
+        } = self;
+        level.forget(LEVEL_SYMBOLS);
+        main.forget(MAIN_SYMBOLS);
+        distance.forget(DISTANCE_SLOTS);
+        length.forget(LENGTH_SLOTS);
+        for table in audio_table.iter_mut() {
+            table.forget(AUDIO_SYMBOLS);
+        }
+        *stored = [0; STORED_LENGTHS];
+        *lengths = [0; STORED_LENGTHS];
+        *repeats = [0; REPEATS];
+        *last_length = 0;
+        *owed_copy = OwedCopy::default();
+        *mode = Mode::Lz;
+        *codes_stand = false;
+        *channels = 1;
+        *channel = 0;
+        *model = Model::fresh();
+        *tail_read_failed = None;
+    }
+
+    /// Where the main table's lookup lives, so a test can see the decoder
+    /// was not allocated anew.
+    #[cfg(test)]
+    pub(crate) fn main_table_at(&self) -> *const u8 {
+        self.main.lut_at()
+    }
+
     /// Whether a block is in force.
     pub(crate) fn codes_stand(&self) -> bool {
         self.codes_stand
@@ -218,6 +268,25 @@ impl Rar20Lz {
             return self.begin_block(input).map(|()| true);
         }
         self.refuse_after_a_failed_tail_read()?;
+        match self.read_cut_header(input)? {
+            None => Ok(true),
+            Some(_) => {
+                // Not taken: the stream stays in the block it was in, if
+                // it has had one (rule 4, as [`Self::no_header_left`]).
+                self.no_header_left();
+                Ok(false)
+            }
+        }
+    }
+
+    /// Read a block header whose bits past the end of the packed data are
+    /// read as zeros, and put it in force when it is TAKEN (spec H3 3.5,
+    /// "A block header that the end of the packed data cuts"): `None`.
+    /// When it is not taken nothing of it is in force and the answer is
+    /// what the read met, `Truncated` where it ran past the end and met
+    /// nothing else. A fault in a header the end does not cut is the
+    /// fault it always was, and comes back as the error.
+    fn read_cut_header(&mut self, input: &mut impl BitSource) -> Result<Option<Error>> {
         // What a header's read writes before its tables are built: the
         // stored lengths, the mode and the channels. The tables in force
         // are untouched until `build_tables`.
@@ -232,13 +301,15 @@ impl Rar20Lz {
         let unbuildable = read.is_err() || self.a_list_is_oversubscribed();
         if past >= HEADER_TAKEN_WITHIN || (past > 0 && unbuildable) {
             (self.stored, self.mode, self.channels, self.channel) = kept;
-            self.codes_stand = true;
-            return Ok(false);
+            return Ok(Some(
+                read.err()
+                    .unwrap_or_else(|| Error::new(ErrorKind::Truncated)),
+            ));
         }
         read?;
         self.build_tables()?;
         self.codes_stand = true;
-        Ok(true)
+        Ok(None)
     }
 
     /// A member's decode came to a header point with its packed input
@@ -731,8 +802,13 @@ impl Rar20Lz {
             return Ok(());
         }
         self.codes_stand = false;
-        let Err(met) = self.begin_block(input) else {
-            return Ok(());
+        // A read that completes is spec H3 3.5's: with zeros in place of
+        // the bits past the end, it ends fewer than 8 bits past it (spec
+        // D 2.2 rule 1; the reference takes a switch cut one byte short,
+        // O5).
+        let met = match self.read_cut_header(input) {
+            Ok(None) => return Ok(()),
+            Ok(Some(met)) | Err(met) => met,
         };
         self.tail_read_failed = Some(match met.kind() {
             ErrorKind::Truncated => None,

@@ -65,9 +65,8 @@ fn the_line_has_the_released_shape() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     let line = stdout.strip_suffix('\n').expect("one terminated line");
     assert!(!line.contains('\n') && !line.contains('\r'));
-    let rest = line
-        .strip_prefix("rarfast 0.9.0 (")
-        .expect("name and number");
+    let lead = format!("rarfast {} (", env!("CARGO_PKG_VERSION"));
+    let rest = line.strip_prefix(&lead).expect("name and number");
     let inner = rest.strip_suffix(')').expect("closing bracket");
     let (commit, target) = inner.split_once(", ").expect("commit, target");
     assert!(
@@ -92,7 +91,7 @@ fn the_dialect_switches_keep_their_meaning() {
             let out = output_of(Command::new(&named).arg(switch)).unwrap();
             let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
             assert!(
-                !stdout.starts_with("rarfast 0.9.0"),
+                !stdout.starts_with(&format!("rarfast {}", env!("CARGO_PKG_VERSION"))),
                 "{name} {switch} printed the version line"
             );
             assert!(stdout.contains("Usage:") || stdout.contains("Unknown option"));

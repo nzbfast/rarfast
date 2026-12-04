@@ -253,6 +253,38 @@ pub(crate) fn common_prefix_inlined(
     }
     length
 }
+/// ASK FOR THE LINE HOLDING `at` and go on: a prefetch hint, which the
+/// core may drop and which retires without waiting for the line, where a
+/// load whose value is thrown away (`black_box`) has to come back before it
+/// retires and so can hold up the instructions behind it while it misses.
+/// Nothing is read into the program, so no answer can move. On a target
+/// with no hint here, the load as it was.
+#[inline(always)]
+#[allow(unsafe_code)]
+pub(crate) fn prefetch<T>(at: *const T) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `prfm` is a hint in the base A64 instruction set: it reads
+    // no memory into a register, writes none, never faults whatever the
+    // address, and leaves the flags and the stack alone (the options say
+    // so). `at` is in any case the address of a live element.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{at}]",
+            at = in(reg) at,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `prefetcht0` (SSE, which every x86-64 has) is a hint: it
+    // never faults and changes no architectural state.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at.cast::<i8>());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    // SAFETY: `at` is the address of a live, initialised element (the
+    // callers pass a slot or a byte they hold a reference to).
+    std::hint::black_box(unsafe { at.cast::<u8>().read_volatile() });
+}
 /// A position's `stride` result slots at `at`: the `kept` distances found,
 /// then [`TREE_NO_MATCH`] in the rest. Every slot of every position a walk
 /// visits is written, so a caller's buffer needs no clearing first except
@@ -1136,15 +1168,15 @@ impl BucketTrees {
     /// 18 Sep 2026). A descent is a chain of dependent loads over a
     /// structure far larger than the cache, and its first two, the head
     /// and the root's pair, are the only ones whose address is known ahead
-    /// of time. The value is thrown away: by the time the walk reaches the
-    /// position the head may have moved, and the walk reads it again. It
-    /// changes no answer.
+    /// of time. It is a prefetch ([`prefetch`]), nothing is read: by the
+    /// time the walk reaches the position the head may have moved, and the
+    /// walk reads it then. It changes no answer.
     #[inline(always)]
     pub(crate) fn warm_head(&self, span: &[u8], pos: usize) {
         if pos + 4 <= span.len() {
             let word = u32::from_le_bytes(span[pos..pos + 4].try_into().unwrap());
             let bucket = (word.wrapping_mul(TREE_WORD_SCATTER) >> self.bucket_shift) as usize;
-            std::hint::black_box(self.newest[bucket].load(Ordering::Relaxed));
+            prefetch(self.newest[bucket].as_ptr().cast_const());
         }
     }
     /// ...and, nearer the walk, the root that head names: its pair of
@@ -1157,12 +1189,14 @@ impl BucketTrees {
             let root = self.newest[bucket].load(Ordering::Relaxed);
             if root != TREE_NO_MATCH {
                 let older = (root - 1) as usize;
-                std::hint::black_box(
-                    self.subtrees[2 * (older & self.cyclic_mask)].load(Ordering::Relaxed),
+                prefetch(
+                    self.subtrees[2 * (older & self.cyclic_mask)]
+                        .as_ptr()
+                        .cast_const(),
                 );
                 // A root a slide dropped is before the span.
                 if let Some(byte) = span.get(older.wrapping_sub(self.origin)) {
-                    std::hint::black_box(*byte);
+                    prefetch(std::ptr::from_ref(byte));
                 }
             }
         }

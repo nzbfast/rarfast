@@ -15,6 +15,12 @@ pub(crate) struct RepeatEnd {
     pub(super) known: u8,
     pub(super) last: u32,
     pub(super) last_known: bool,
+    /// THE BLOCK'S BOUND: the greatest distance of any fresh match of the
+    /// tape. Every repeat the lane rewrote reads a slot a fresh match of
+    /// THIS tape filled, so every `MATCH` of the resolved tape reaches no
+    /// further than this; the repeats kept as decoded take the checked
+    /// path and are not covered by it.
+    pub(super) reach: u32,
 }
 
 impl RepeatEnd {
@@ -37,6 +43,11 @@ impl RepeatEnd {
 
 #[cfg(test)]
 impl RepeatEnd {
+    /// [`RepeatEnd::reach`], for the unit tests.
+    pub(crate) fn reach_for_test(&self) -> usize {
+        self.reach as usize
+    }
+
     /// [`RepeatEnd::settle`], for the unit tests.
     pub(crate) fn settle_for_test(&self, state: &mut MatchState) {
         self.settle(state);
@@ -133,9 +144,11 @@ impl Ring {
 ///
 /// **Which tapes.** One whose first [`GATE_SAMPLE`] ops hold a repeat in
 /// [`GATE_EVERY`] or more; everything else keeps the control's walk and pays that
-/// sample alone. Not a parked or failed tape (the serial path finishes
-/// those from the live state), not one the far prefetch's gate admits (the
-/// shipped walks hint those; [`apply_resolved`] does not), not one holding
+/// sample alone. With [`RESOLVE_SPARSE`] (and the reach) on, every tape,
+/// with no sample taken. Not a parked or failed tape (the serial path finishes
+/// those from the live state), not one the far prefetch's gate admits
+/// unless [`RESOLVED_REACH`] is on (the far list then stays as the lane
+/// wrote it and [`apply_resolved`] hints from it), not one holding
 /// a zero distance or a length the spare bits would collide with, and never
 /// with the measuring arms, which time the shipped walk. ONE pass writes as
 /// it walks and puts back what it wrote when a tape turns out unresolvable.
@@ -146,15 +159,25 @@ pub(crate) fn resolve_repeats(tape: &mut BlockTape) -> bool {
     if cfg!(feature = "h2-apply-arms") || tape.parked_at.is_some() || tape.failure.is_some() {
         return false;
     }
-    let sample = &tape.steps[..tape.steps.len().min(GATE_SAMPLE)];
-    let repeats = sample
-        .iter()
-        .filter(|op| op.kind().wrapping_sub(tape_kind::REP) < 2)
-        .count();
-    if repeats * GATE_EVERY < sample.len() || far_gate_admits(&tape.steps) {
+    let reach_on = resolved_reach();
+    // With the reach lever and its sparse extension on, a tape of few
+    // repeats is resolved too: the lane still settles its end state and
+    // its bound, which the apply stage would otherwise track op by op.
+    if !(reach_on && resolve_sparse()) {
+        let sample = &tape.steps[..tape.steps.len().min(GATE_SAMPLE)];
+        let repeats = sample
+            .iter()
+            .filter(|op| op.kind().wrapping_sub(tape_kind::REP) < 2)
+            .count();
+        if repeats * GATE_EVERY < sample.len() {
+            return false;
+        }
+    }
+    if !reach_on && far_gate_admits(&tape.steps) {
         return false;
     }
     let mut ring = Ring::SEEDED;
+    let mut reach = 0u32;
     let mut known = 0u8;
     let mut last = 0u32;
     let mut last_known = false;
@@ -172,6 +195,7 @@ pub(crate) fn resolve_repeats(tape: &mut BlockTape) -> bool {
                     return unwind(tape, at);
                 }
                 ring.push(op.distance);
+                reach = reach.max(op.distance);
                 known = (known << 1 | 1) & 0xF;
                 last = length;
                 last_known = true;
@@ -221,6 +245,7 @@ pub(crate) fn resolve_repeats(tape: &mut BlockTape) -> bool {
         known,
         last,
         last_known,
+        reach,
     });
     true
 }
@@ -244,6 +269,89 @@ pub(super) fn unwind(tape: &mut BlockTape, at: usize) -> bool {
     false
 }
 
+/// THE REACH ON THE RESOLVED WALK, per system: where on, a tape the far
+/// prefetch's gate admits may be resolved too, keeping the far list its
+/// lane wrote before the repeats were rewritten, and [`apply_resolved`]
+/// asks the window ONCE a tape whether it admits the tape's bound
+/// ([`RepeatEnd::reach`], [`Window::admits_reach`]); where it does, each
+/// operation's literal prefix and its match are copied together with no
+/// range test ([`Window::sequence`]). Off, the resolved walk is the one
+/// it was before this lever: far-gated tapes are not resolved and every
+/// copy keeps its tests.
+///
+/// PER SYSTEM, BY TIMED ROWS (the binary without the lever against the
+/// binary with it, paired and order-shuffled, eleven reps): ON for aarch64
+/// macOS, where an M3 Ultra read proteins (`rar -m3`, 32 MiB dictionary)
+/// 0.911x wall, Silesia 0.914x, enwik9 0.972x and a 2.40 GB member of all
+/// three 0.928x warm and 0.921x cold, CPU and peak RSS flat. OFF
+/// elsewhere, the walk as it was: an 8-vCPU x86-64 Linux VM read no
+/// change outside its own noise, and Windows has no rows yet.
+///
+/// A build with `reader-knobs` may move it with [`RESOLVED_REACH_ENV`],
+/// so one binary carries both arms on a box under timing.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) const RESOLVED_REACH: bool = true;
+/// See the macOS `RESOLVED_REACH`.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) const RESOLVED_REACH: bool = false;
+
+/// BENCH KNOB: `1` or `on` turns [`RESOLVED_REACH`] on, `0` or `off` turns
+/// it off; read only by a `reader-knobs` build. Nothing ships setting it.
+pub(crate) const RESOLVED_REACH_ENV: &str = "RARKIT_RESOLVED_REACH";
+
+/// THE SPARSE EXTENSION of the reach lever, per system: where on (and the
+/// reach is on), [`resolve_repeats`] drops its density gate, so a tape
+/// whose sampled ops hold fewer repeats than one in [`GATE_EVERY`] - a
+/// tape of mostly fresh matches - is resolved on its lane as well. The
+/// lane then carries what the apply stage paid op by op on such a tape:
+/// the match state's traffic, and the bound checked once a tape instead
+/// of a range test a copy. A tape that cannot be resolved is put back as
+/// decoded and takes the shipped walk, as before.
+///
+/// PER SYSTEM, BY TIMED ROWS (the binary with the reach and without this
+/// against the binary with both): ON for aarch64 macOS, where an M3 Ultra
+/// read a 2.40 GB member of Silesia, enwik9 and proteins 0.942x warm and
+/// 0.950x cold, enwik9 0.922x, proteins 0.955x and Silesia 0.971x, and two
+/// M1 Ultras enwik9 0.934x to 0.936x, CPU and peak RSS flat. OFF elsewhere
+/// with the reach: on a 12-thread Windows desktop neither lever cleared
+/// the box's own noise.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) const RESOLVE_SPARSE: bool = true;
+/// See the macOS `RESOLVE_SPARSE`.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) const RESOLVE_SPARSE: bool = false;
+
+/// BENCH KNOB: `1` or `on` turns [`RESOLVE_SPARSE`] on, `0` or `off` turns
+/// it off; read only by a `reader-knobs` build. Nothing ships setting it.
+pub(crate) const RESOLVE_SPARSE_ENV: &str = "RARKIT_RESOLVE_SPARSE";
+
+#[cfg(feature = "parallel")]
+/// A switch word: `Some(true)` for `1` or `on`, `Some(false)` for `0` or
+/// `off`, `None` for anything else or nothing.
+fn switch_knob(name: &str) -> Option<bool> {
+    match crate::knob::reader_var(name).ok()?.trim() {
+        "1" | "on" => Some(true),
+        "0" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "parallel")]
+/// Whether the reach lever is on: [`RESOLVED_REACH`], or its knob.
+#[inline]
+pub(crate) fn resolved_reach() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_knob(RESOLVED_REACH_ENV).unwrap_or(RESOLVED_REACH))
+}
+
+#[cfg(feature = "parallel")]
+/// Whether the sparse extension is on: [`RESOLVE_SPARSE`], or its knob.
+#[inline]
+pub(crate) fn resolve_sparse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_knob(RESOLVE_SPARSE_ENV).unwrap_or(RESOLVE_SPARSE))
+}
+
 /// Apply one RESOLVED tape ([`resolve_repeats`]), in archive order: the
 /// shipped arm of [`apply_walk`] line for line, less the match state. Every
 /// copy reads its distance and length from its own op, nothing is stored
@@ -252,6 +360,13 @@ pub(super) fn unwind(tape: &mut BlockTape, at: usize) -> bool {
 /// what a repeat kept as decoded replays from and what a stop or an error
 /// part way replays from ([`replay_to`], cold), so no caller can tell the
 /// two walks apart.
+///
+/// With [`RESOLVED_REACH`], the tape's bound is compared with the window's
+/// history and declared dictionary once here, and the far list the lane
+/// wrote, if whole, hints the next chunk's far matches as
+/// [`apply_listed`] does. A hint is an address and nothing more: it never
+/// decides that a copy is in range. Repeats kept as decoded, filters, the
+/// drain and every error keep [`resolved_checked`]'s checked path.
 ///
 /// **WHY A THIRD WALK AND NOT AN ARM IN [`apply_walk`].** Any new branch
 /// inside the inlined shipped walk reshapes it on M3 for every row (the
@@ -272,63 +387,110 @@ pub(crate) fn apply_resolved(
     sink: &mut dyn LzSink,
 ) -> Result<TapeApplied> {
     let sink = &mut DynSink(sink);
-    filters.offload = filters::offload_wanted();
-    let mut literals = 0usize;
-    let mut records = 0usize;
-    let ops = &tape.steps[..];
-    let mut budget = window.apply_budget();
-    for op in ops {
-        let prefix = op.prefix();
-        let length = op.length();
-        let kind = op.kind();
-        let bytes = prefix + length;
-        if bytes > budget || kind >= tape_kind::REP {
-            if window.drain_due() {
-                if let Err(err) = window.drain(sink, filters, false) {
-                    replay_to(ops, op, false, state);
-                    return Err(err);
-                }
-            }
-            // The prefix first, cut to the drain cadence as `apply_checked`
-            // cuts it; a stop there is BEFORE the operation, so the state
-            // replays to it and not through it.
-            let prefix = checked_prefix(tape, prefix, &mut literals, window, filters, sink);
-            if let Err(err) = prefix {
-                replay_to(ops, op, false, state);
-                return Err(err);
-            }
-            let applied = resolved_checked(
-                tape,
-                ops,
-                op,
-                &mut literals,
-                &mut records,
-                state,
-                window,
-                filters,
-                unpacked,
-                sink,
-            );
-            if let Err(err) = applied {
-                replay_to(ops, op, true, state);
-                return Err(err);
-            }
-            budget = window.apply_budget();
-            continue;
+    filters.offload = filters.offload_allowed();
+    if !resolved_reach() {
+        resolved_walk::<false, false>(tape, None, state, window, filters, unpacked, sink)?;
+    } else {
+        let far = listed(tape).filter(|_| !window.far_off());
+        if window.admits_reach(end.reach as usize) {
+            resolved_walk::<true, true>(tape, far, state, window, filters, unpacked, sink)?;
+        } else {
+            resolved_walk::<false, true>(tape, far, state, window, filters, unpacked, sink)?;
         }
-        let run = &tape.verbatim[literals..];
-        literals += prefix;
-        window.literals_padded(run, prefix);
-        if kind == tape_kind::MATCH {
-            if let Err(err) = window.copy_match(op.distance as usize, length) {
-                replay_to(ops, op, true, state);
-                return Err(err);
-            }
-        }
-        budget -= bytes;
     }
     end.settle(state);
     Ok(TapeApplied::BlockDone)
+}
+
+/// [`apply_resolved`]'s walk. `TRUSTED`: the window admitted the tape's
+/// bound, so no `MATCH` of the tape can fail a range test; `REACH`: the
+/// reach lever is on, so a prefix and its match are copied together;
+/// `far`: the lane's whole far list, hinted a chunk ahead.
+#[cfg(feature = "parallel")]
+#[inline(always)]
+fn resolved_walk<const TRUSTED: bool, const REACH: bool>(
+    tape: &BlockTape,
+    far: Option<&FarList>,
+    state: &mut MatchState,
+    window: &mut Window,
+    filters: &mut Filters,
+    unpacked: u64,
+    sink: &mut DynSink<'_>,
+) -> Result<()> {
+    let mut literals = 0usize;
+    let mut records = 0usize;
+    let ops = &tape.steps[..];
+    let chunk = far.map_or(ops.len().max(1), |far| far.chunk.max(1));
+    let mut budget = window.apply_budget();
+    for (group, run) in ops.chunks(chunk).enumerate() {
+        if let Some(far) = far {
+            if let Some(&[from, to]) = far.starts.get(group + 1..group + 3) {
+                let anchor = window.hint_anchor();
+                let backs = &far.backs[..far.len];
+                for &back in backs.get(from as usize..to as usize).unwrap_or(&[]) {
+                    hint_back(window, anchor, back);
+                }
+            }
+        }
+        for op in run {
+            let prefix = op.prefix();
+            let length = op.length();
+            let kind = op.kind();
+            let bytes = prefix + length;
+            if bytes > budget || kind >= tape_kind::REP {
+                if window.drain_due() {
+                    if let Err(err) = window.drain(sink, filters, false) {
+                        replay_to(ops, op, false, state);
+                        return Err(err);
+                    }
+                }
+                // The prefix first, cut to the drain cadence as `apply_checked`
+                // cuts it; a stop there is BEFORE the operation, so the state
+                // replays to it and not through it.
+                let prefix = checked_prefix(tape, prefix, &mut literals, window, filters, sink);
+                if let Err(err) = prefix {
+                    replay_to(ops, op, false, state);
+                    return Err(err);
+                }
+                let applied = resolved_checked(
+                    tape,
+                    ops,
+                    op,
+                    &mut literals,
+                    &mut records,
+                    state,
+                    window,
+                    filters,
+                    unpacked,
+                    sink,
+                );
+                if let Err(err) = applied {
+                    replay_to(ops, op, true, state);
+                    return Err(err);
+                }
+                budget = window.apply_budget();
+                continue;
+            }
+            let run = &tape.verbatim[literals..];
+            literals += prefix;
+            if kind == tape_kind::MATCH {
+                let copied = if REACH {
+                    window.sequence::<TRUSTED, false>(run, prefix, op.distance as usize, length)
+                } else {
+                    window.literals_padded(run, prefix);
+                    window.copy_match(op.distance as usize, length)
+                };
+                if let Err(err) = copied {
+                    replay_to(ops, op, true, state);
+                    return Err(err);
+                }
+            } else {
+                window.literals_padded(run, prefix);
+            }
+            budget -= bytes;
+        }
+    }
+    Ok(())
 }
 
 /// One operation of a resolved tape with every check in place, its prefix

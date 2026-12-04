@@ -346,3 +346,85 @@ fn a_solid_chain_decode_ahead_allocates_nothing_per_member() {
         "the stage made {small_allocs} fresh allocations for {SMALL} members          and {large_allocs} for {LARGE}, so something in it is per member"
     );
 }
+
+/// The two-part name field of spec F 3.3.7 for `units`: an ASCII
+/// fallback, a zero, the shared high byte, then the units, a selector
+/// byte in front of each four (selector 0: one byte; 1: one byte under
+/// the shared high byte).
+fn encoded_name(fallback: &[u8], units: &[u16], high: u8) -> Vec<u8> {
+    let mut field = fallback.to_vec();
+    field.push(0);
+    field.push(high);
+    for group in units.chunks(4) {
+        let mut selectors = 0u8;
+        let mut bytes = Vec::new();
+        for (k, unit) in group.iter().enumerate() {
+            let selector = if unit >> 8 == 0 {
+                0
+            } else {
+                assert_eq!(unit >> 8, u16::from(high));
+                1
+            };
+            selectors |= selector << (6 - 2 * k);
+            bytes.push(*unit as u8);
+        }
+        field.push(selectors);
+        field.extend_from_slice(&bytes);
+    }
+    field
+}
+
+/// A RAR 4 family archive of `count` stored members of one byte, each
+/// name in the two-part encoding (file flag 0x0200).
+fn rar4_encoded_names(count: usize) -> Vec<u8> {
+    let mut out = b"Rar!\x1a\x07\x00".to_vec();
+    let mut main = vec![0, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0];
+    let c = crc32fast::hash(&main[2..]) as u16;
+    main[..2].copy_from_slice(&c.to_le_bytes());
+    out.extend_from_slice(&main);
+    for i in 0..count {
+        let text: Vec<u16> = format!("caf\u{e9}-\u{4e2d}{i:06}.txt")
+            .encode_utf16()
+            .collect();
+        let fallback = format!("caf_-_{i:06}.txt");
+        let name = encoded_name(fallback.as_bytes(), &text, 0x4e);
+        let data = b"x";
+        let mut h = vec![0, 0, 0x74];
+        h.extend_from_slice(&0x8200u16.to_le_bytes());
+        h.extend_from_slice(&[0, 0]);
+        h.extend_from_slice(&1u32.to_le_bytes());
+        h.extend_from_slice(&1u32.to_le_bytes());
+        h.push(3);
+        h.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        h.extend_from_slice(&0x5A21_0000u32.to_le_bytes());
+        h.push(29);
+        h.push(0x30);
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&0x20u32.to_le_bytes());
+        h.extend_from_slice(&name);
+        let size = h.len() as u16;
+        h[5..7].copy_from_slice(&size.to_le_bytes());
+        let c = crc32fast::hash(&h[2..]) as u16;
+        h[..2].copy_from_slice(&c.to_le_bytes());
+        out.extend_from_slice(&h);
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// Listing RAR 4 family members whose names take the two-part Unicode
+/// encoding (spec F 3.3.7) allocates nothing per name: the code units are
+/// decoded into scratch the walk keeps, not a fresh buffer per member.
+#[test]
+fn listing_rar4_unicode_names_allocates_nothing_per_member() {
+    let list = |count: usize| {
+        let src = Arc::new(rar4_encoded_names(count)) as Arc<dyn RangeSource>;
+        let (archive, allocations) =
+            counted(|| rarkit::Archive::open(src, &ReadOptions::default()).expect("open"));
+        let first = archive.members().next().expect("a member");
+        assert_eq!(first.name, "caf\u{e9}-\u{4e2d}000000.txt".as_bytes());
+        (archive.members().count(), allocations)
+    };
+    let per = per_member(list(SMALL), list(LARGE));
+    assert!(per < 0.05, "{per} allocations per member");
+}

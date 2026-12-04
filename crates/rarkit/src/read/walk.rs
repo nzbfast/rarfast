@@ -22,7 +22,7 @@ use crate::error::{Corruption, Error, ErrorKind, Result};
 use crate::read::archive;
 use crate::read::block::{Block, Fields, FileHdr};
 use crate::read::reader::{BlockReader, ReadCtx};
-use crate::read::{Format, Progress, SplitCheck};
+use crate::read::{Format, Found, Progress, SplitCheck};
 #[cfg(feature = "parallel")]
 use crate::source::RangeSource;
 use crate::source::Volumes;
@@ -321,6 +321,21 @@ pub(crate) struct Walk<'c, V: Volumes> {
     /// Drop-behind: the walk will never again read below this offset of the
     /// volume being read.
     released: u64,
+    /// The volume being read has been finished with and its `volume_done`
+    /// told (or kept to be told): nothing more is reported of it.
+    volume_finished: bool,
+    /// The head of a chain that a later member may continue, held for it
+    /// to be read again from its own range of the volume being read
+    /// (`extract::reading::Away`): while this is set, nothing at or above
+    /// it is released, and nothing more is told at all until it goes. Spec F 3.7.3 has `released` name the lowest offset
+    /// anything may still read, and this is such an offset. It never
+    /// outlives the volume: the walk lets it go before it releases a
+    /// volume whole and asks the provider for the next (3.7.3, SPEC-API
+    /// 5.3), so the extract loop reads a held head before that
+    /// (`extract::reading::replay_ahead`).
+    hold: Option<u64>,
+    /// The highest offset asked to be released while `hold` kept it back.
+    held_to: u64,
     consumed_since_tick: u64,
     /// The largest working set any volume's reader has held, which the
     /// report carries.
@@ -335,6 +350,11 @@ pub(crate) struct Walk<'c, V: Volumes> {
     /// taken and not yet joined (`read::across`), kept back until they are.
     #[cfg(feature = "parallel")]
     kept: KeptNews,
+    /// Where the walk of the volume being read has reached in the tables
+    /// of the archive the caller opened it as, when its blocks come from
+    /// there instead of from its headers (`Volumes::opened`, SPEC-API
+    /// 3.2). `None` for a volume read as a raw one.
+    replay: Option<crate::read::archive::Replay>,
 }
 
 /// Drop-behind news kept back while a read abreast holds bytes unjoined.
@@ -378,12 +398,31 @@ impl<'c, V: Volumes> Walk<'c, V> {
             member_seen: false,
             at_set_start: false,
             released: 0,
+            hold: None,
+            held_to: 0,
             consumed_since_tick: 0,
             peak_reader_bytes: 0,
             started: false,
             current: None,
+            volume_finished: false,
             #[cfg(feature = "parallel")]
             kept: KeptNews::default(),
+            replay: None,
+        }
+    }
+
+    /// The next block of the volume being read, parsed from its headers
+    /// or replayed from the archive the caller opened it as.
+    fn pull(&mut self, into: &mut Block) -> Result<bool> {
+        let State::Walking(reader) = &mut self.state else {
+            return Err(corrupt().with_volume(self.volume));
+        };
+        match &mut self.replay {
+            None => reader.next_into(into),
+            Some(pos) => match self.volumes.opened(self.volume) {
+                Some(archive) => Ok(archive.replay_into(pos, reader, into)),
+                None => Err(corrupt().with_volume(self.volume)),
+            },
         }
     }
 
@@ -398,6 +437,25 @@ impl<'c, V: Volumes> Walk<'c, V> {
     /// (`extract::reading`).
     pub(crate) fn shared_source(&self) -> Option<std::sync::Arc<dyn crate::source::RangeSource>> {
         self.current.clone()
+    }
+
+    /// Whether the volume being read KNOWS its length and `end` passes it:
+    /// a member whose data area ends there is one the walk breaks inside.
+    /// Asked without taking a handle.
+    pub(crate) fn runs_past_source(&self, end: u64) -> bool {
+        self.current
+            .as_ref()
+            .and_then(|src| src.len())
+            .is_some_and(|len| end > len)
+    }
+
+    /// Whether `held` is a handle on the volume being read, asked without
+    /// taking a new handle: a check made once a skipped member, where a
+    /// handle's count going up and down again is the whole cost.
+    pub(crate) fn reads_from(&self, held: &std::sync::Arc<dyn crate::source::RangeSource>) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, held))
     }
 
     /// The reader of the volume being read.
@@ -471,24 +529,40 @@ impl<'c, V: Volumes> Walk<'c, V> {
         let State::Between(ctx) = std::mem::replace(&mut self.state, State::Moving) else {
             unreachable!("the volume was just closed");
         };
-        let found = match archive::require_signature(src.as_ref(), ctx.options.sfx_scan) {
-            Ok(found) => found,
-            Err(e) => {
-                self.state = State::Between(ctx);
-                return Err(e.with_volume(index));
-            }
+        // An archive the caller opened already found its signature, and
+        // its walk is replayed from its tables where they hold it whole and
+        // these options walk it the same way: no header is read again
+        // (SPEC-API 3.2). The search under these options would answer the
+        // same: the open's search found no signature before `start`.
+        let opened = self
+            .volumes
+            .opened(index)
+            .filter(|archive| archive.replays_under(&ctx.options))
+            .map(|archive| Found {
+                format: archive.signature_format(),
+                start: archive.start(),
+            });
+        self.replay = opened.map(|_| crate::read::archive::Replay::default());
+        let found = match opened {
+            Some(found) => found,
+            None => match archive::require_signature(src.as_ref(), ctx.options.sfx_scan) {
+                Ok(found) => found,
+                Err(e) => {
+                    self.state = State::Between(ctx);
+                    return Err(e.with_volume(index));
+                }
+            },
         };
         if index == 0 {
             self.format = found.format;
         }
         self.current = Some(std::sync::Arc::clone(&src));
-        self.state = State::Walking(Box::new(BlockReader::shared(
-            src,
-            ctx,
-            found.format,
-            found.start,
-        )));
+        self.state = State::Walking(Box::new(
+            BlockReader::shared(src, ctx, found.format, found.start)
+                .replayed(self.replay.is_some()),
+        ));
         self.released = 0;
+        self.volume_finished = false;
         self.number_here = None;
         self.saw_end_with_next = false;
         Ok(true)
@@ -525,11 +599,12 @@ impl<'c, V: Volumes> Walk<'c, V> {
         if !matches!(self.state, State::Walking(_)) {
             return Ok(());
         }
+        let mut block = Block::empty();
         loop {
             let volume = self.volume;
-            match self.reader()?.next() {
-                Ok(Some(block)) => self.note(&block)?,
-                Ok(None) => return Ok(()),
+            match self.pull(&mut block) {
+                Ok(true) => self.note(&block)?,
+                Ok(false) => return Ok(()),
                 Err(e) => return Err(e.with_volume(volume)),
             }
         }
@@ -537,6 +612,10 @@ impl<'c, V: Volumes> Walk<'c, V> {
 
     /// The end of one volume: release it whole and tell the observer.
     fn finish_volume<N: Notify>(&mut self, notify: &N) -> Result<()> {
+        // A head still held is given up with its volume: nothing reads it
+        // after this, and the member that would have is told so
+        // (`extract::reading::replay_head`).
+        self.hold = None;
         let end = match &mut self.state {
             State::Walking(reader) => reader.source().len(),
             _ => None,
@@ -564,6 +643,7 @@ impl<'c, V: Volumes> Walk<'c, V> {
         }
         let volume = self.volume;
         self.close_volume();
+        self.volume_finished = true;
         self.tell_done(notify, volume)
     }
 
@@ -635,6 +715,14 @@ impl<'c, V: Volumes> Walk<'c, V> {
     /// Report that nothing below `offset` of the volume being read will be
     /// read again (spec F 3.7.3).
     pub(crate) fn release<N: Notify>(&mut self, notify: &N, offset: u64) -> Result<()> {
+        // Held: kept back whole and told once at `unhold`, so that a member
+        // passed under a hold costs the observer one call, as it did
+        // before there were holds. What it keeps back beyond the head is
+        // the head's own header, which the next member's reaches past.
+        if self.hold.is_some() {
+            self.held_to = self.held_to.max(offset);
+            return Ok(());
+        }
         if offset > self.released {
             self.released = offset;
             let volume = self.volume;
@@ -662,9 +750,41 @@ impl<'c, V: Volumes> Walk<'c, V> {
         self.unsound_read + here
     }
 
-    /// What has been released of the volume being read, for the error path.
-    pub(crate) fn released(&self) -> u64 {
-        self.released
+    /// Hold the volume being read from `at` up: nothing at or above it is
+    /// released until [`Self::unhold`]. `false`, and nothing held, where
+    /// `at` is already released or no volume is open.
+    pub(crate) fn hold_at(&mut self, at: u64) -> bool {
+        if at < self.released || self.current.is_none() {
+            self.hold = None;
+            return false;
+        }
+        if self.hold.is_none() {
+            self.held_to = self.released;
+        }
+        self.hold = Some(at);
+        true
+    }
+
+    /// Whether a head is still held in the volume being read.
+    pub(crate) fn holding(&self) -> bool {
+        self.hold.is_some()
+    }
+
+    /// Let a held head go, and release what it kept back.
+    pub(crate) fn unhold<N: Notify>(&mut self, notify: &N) -> Result<()> {
+        if self.hold.take().is_some() {
+            self.release(notify, self.held_to)?;
+        }
+        Ok(())
+    }
+
+    /// What has been released of the volume being read, for the error path,
+    /// or `None` once that volume's `volume_done` has been told: SPEC-API
+    /// 4.4 has nothing more said of a volume the engine has finished with
+    /// (spec F 3.7.3: a volume boundary's `released` is FOLLOWED by its
+    /// `volume_done`).
+    pub(crate) fn released(&self) -> Option<u64> {
+        (!self.volume_finished).then_some(self.released)
     }
 
     /// The next block of the set, crossing volume boundaries where the end
@@ -689,7 +809,7 @@ impl<'c, V: Volumes> Walk<'c, V> {
         }
         loop {
             let volume = self.volume;
-            match self.reader()?.next_into(into) {
+            match self.pull(into) {
                 Ok(true) => {}
                 Ok(false) => {
                     // A volume whose trailing records are damaged behind
@@ -944,6 +1064,23 @@ impl<'w, 'c, V: Volumes, N: Notify> MemberStream<'w, 'c, V, N> {
         }
     }
 
+    /// The member's name for an error: the copy a split member keeps, or
+    /// for a member in one fragment, which keeps no copy, its name in the
+    /// current volume's arena. Every route names the member an error
+    /// arose in (spec F 8).
+    #[cold]
+    fn error_name(&mut self) -> Vec<u8> {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        let span = self.name_span.start as usize..self.name_span.end as usize;
+        self.walk
+            .arena()
+            .get(span)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
+    }
+
     /// The header of the fragment being read, borrowed from the caller
     /// until a later fragment replaces it.
     #[inline]
@@ -1022,11 +1159,12 @@ impl<'w, 'c, V: Volumes, N: Notify> MemberStream<'w, 'c, V, N> {
         self.walk.next_volume(self.notify)?;
         loop {
             let volume = self.walk.volume;
-            let block = match self.walk.reader()?.next() {
-                Ok(Some(block)) => block,
+            let mut block = Block::empty();
+            match self.walk.pull(&mut block) {
+                Ok(true) => {}
                 // A volume with no continuation in it at all: keep asking,
                 // exactly as a set whose end record promised another does.
-                Ok(None) => {
+                Ok(false) => {
                     self.walk.next_volume(self.notify)?;
                     continue;
                 }
@@ -1072,7 +1210,9 @@ impl<'w, 'c, V: Volumes, N: Notify> MemberStream<'w, 'c, V, N> {
                 && sizes_agree
                 && file.method == self.method;
             if !joined {
-                return Err(corrupt().with_member(&self.name).with_volume(volume));
+                return Err(corrupt()
+                    .with_member(&self.error_name())
+                    .with_volume(volume));
             }
             // The size a later header must agree with is the last one
             // DECLARED, so a known size is never lost behind an unknown.
@@ -1085,7 +1225,7 @@ impl<'w, 'c, V: Volumes, N: Notify> MemberStream<'w, 'c, V, N> {
             // extracts the member, says `Unknown encryption method` and
             // exits 2 (SWEEP3-08OCT-06, measured 9 Oct 2026).
             if let Some(refusal) = file.crypt.as_ref().and_then(|record| record.refusal()) {
-                let refusal = refusal.with_member(&self.name).with_volume(volume);
+                let refusal = refusal.with_member(&self.error_name()).with_volume(volume);
                 self.walk.fragment_refusal.get_or_insert(refusal);
             }
             self.at = block.data.start;
@@ -1100,6 +1240,10 @@ impl<'w, 'c, V: Volumes, N: Notify> MemberStream<'w, 'c, V, N> {
             #[cfg(feature = "test-support")]
             crate::probe::note_header_clone();
             self.later = Some(Box::new(file.clone()));
+            // A MIDDLE fragment's header is a leading one (spec F 3.5.4),
+            // and `Strict` refuses one with no CRC32 field as it refuses
+            // the first's (3.5.6), named by the volume it is in.
+            self.check_leading_fragment()?;
             return Ok(true);
         }
     }
@@ -1150,7 +1294,7 @@ impl<'w, 'c, V: Volumes, N: Notify> MemberStream<'w, 'c, V, N> {
                 let got = self.walk.take_data(self.at, &mut into[..want])?;
                 if got == 0 {
                     return Err(Error::new(ErrorKind::Truncated)
-                        .with_member(&self.name)
+                        .with_member(&self.error_name())
                         .with_volume(self.walk.volume)
                         .with_offset(self.at));
                 }
@@ -1275,7 +1419,7 @@ impl<'w, 'c, V: Volumes, N: Notify> MemberStream<'w, 'c, V, N> {
             }
             let src = self.walk.shared_source().ok_or_else(|| {
                 corrupt()
-                    .with_member(&self.name)
+                    .with_member(&self.error_name())
                     .with_volume(self.walk.volume)
             })?;
             let checksum = if self.split_after {
@@ -1393,7 +1537,7 @@ impl<'w, 'c, V: Volumes, N: Notify> MemberStream<'w, 'c, V, N> {
     pub(crate) fn truncated_in(&mut self, volume: u32, at: u64) -> Error {
         self.broken = true;
         Error::new(ErrorKind::Truncated)
-            .with_member(&self.name)
+            .with_member(&self.error_name())
             .with_volume(volume)
             .with_offset(at)
     }
@@ -1516,7 +1660,7 @@ impl<'w, 'c, V: Volumes, N: Notify> MemberStream<'w, 'c, V, N> {
     pub(crate) fn truncated_at(&mut self, at: u64) -> Error {
         self.broken = true;
         Error::new(ErrorKind::Truncated)
-            .with_member(&self.name)
+            .with_member(&self.error_name())
             .with_volume(self.walk.volume)
             .with_offset(at)
     }

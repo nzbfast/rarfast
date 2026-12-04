@@ -13,6 +13,24 @@ pub(super) fn empty_table(decoded: &Result<()>) -> bool {
     ))
 }
 
+/// Whether a block ended on its own EMPTY MAIN table: a symbol was read
+/// from a main table with no code. Past the member's declared end that is
+/// a block whose TABLES do not read (SPEC-H2 3.1, "an empty main table is
+/// then read"): the set in force is dropped and the member's decode ends.
+///
+/// No other `EmptyTable` is: a match read under a distance, alignment or
+/// length table with no code is a SYMBOL that fails, which ends its block
+/// and keeps the set (3.1, "A symbol that FAILS past the declared end"),
+/// whatever was or was not applied before it in the block; and an empty
+/// main table no symbol is read from is legal (3.4). Every arm asks THIS,
+/// so the serial walk, the one-thread walk, the tape's deferred failure
+/// and a zero byte member's blocks cannot disagree on a block. They
+/// asked "did the block apply anything" before, which a filter record
+/// or a repeat that writes nothing answers differently on the two sides.
+pub(super) fn main_read_empty(tables: &Tables, decoded: &Result<()>) -> bool {
+    empty_table(decoded) && tables.main.is_empty()
+}
+
 /// A member's outcome when a kept filter span was still waiting at its
 /// end: the stream never completed the span. Where the member's blocks
 /// ended validly and left it short, the bytes it is short of are the
@@ -60,6 +78,8 @@ impl Rar5Lz {
         if !checked {
             self.filters.carries_no_checksum();
         }
+        #[cfg(feature = "bench-internals")]
+        self.cut_tail.set(false);
         let outcome = self.member_blocks(packed, unpacked_size, algorithm, sink);
         let open = self.filters.span_open();
         match self.filters.take_failed(self.window.produced(), checked) {
@@ -104,7 +124,7 @@ impl Rar5Lz {
         // packed that way, which reference `unrar t` passes whole (27 Sep
         // 2026, `tests::zero_byte_member_tables`).
         if unpacked_size == 0 {
-            self.carry_empty_member_tables(packed, sink);
+            self.carry_empty_member_tables(packed, sink)?;
             return self.finish_member(unpacked_size, sink);
         }
 
@@ -188,13 +208,14 @@ impl Rar5Lz {
             let payload = block.payload(available);
             let mut bits = BitReader::new(payload, block.bits());
             // A block wholly PAST the declared end whose TABLES do not read
-            // (over-subscribed, cut by the block's end, or a table read
-            // empty that the block's first symbol needs): none of it
-            // applies, the member's decode ends here and it passes, and
-            // the set in force is DROPPED, so a later member that leans on
-            // the carried set fails `EmptyTable` (SPEC-H2 3.1, the bullet
-            // of 28 Sep 2026). Before the declared end it fails the member
-            // as always. Asked once a block, at its header and at its end.
+            // (over-subscribed, cut by the block's end, or an EMPTY MAIN
+            // table a symbol is then read from): none of it applies, the
+            // member's decode ends here and it passes, and the set in force
+            // is DROPPED, so a later member that leans on the carried set
+            // fails `EmptyTable` (SPEC-H2 3.1, the bullet of 28 Sep 2026).
+            // Before the declared end it fails the member as always. Asked
+            // once a block, at its header and at its end
+            // (`main_read_empty`).
             let began = self.window.produced();
             let past_end = block.carries_tables() && began >= unpacked_size;
             if block.carries_tables() {
@@ -242,7 +263,7 @@ impl Rar5Lz {
                     sink,
                 )
             };
-            if past_end && self.window.produced() == began && empty_table(&decoded) {
+            if past_end && main_read_empty(&tables, &decoded) {
                 drop(tables);
                 self.release_tables();
                 break;
@@ -418,11 +439,24 @@ impl Rar5Lz {
         // to what the working limit leaves them, down to one block a unit,
         // and a cut that would leave the chunk fewer lanes than one block a
         // unit gives is made one block a unit instead.
-        let charged = width.min(in_flight);
-        let unit = self
-            .tape_unit
-            .unwrap_or_else(tape::unit_bytes)
-            .min(tape::unit_bytes_within_budget(self.working_limit, charged));
+        // A member the symbol pass can take prices each lane's symbol
+        // buffers with its tapes, so the lanes and the unit a stated limit
+        // pays for are the ones it can hold.
+        // The same test `member_piped` makes for the chunk.
+        let price = tape::lane_price(
+            symbols::enabled() && symbols::fits(self.declared, self.window.ring_bytes()),
+        );
+        let charged = width
+            .min(in_flight)
+            .min(tape::lanes_within_price(self.working_limit, price));
+        let unit =
+            self.tape_unit
+                .unwrap_or_else(tape::unit_bytes)
+                .min(tape::unit_bytes_within_price(
+                    self.working_limit,
+                    charged,
+                    price,
+                ));
         plan.cut_units_for_lanes(unit, charged);
         let lanes = charged.min(plan.units.len());
         let mut used = 0usize;
@@ -579,7 +613,7 @@ impl Rar5Lz {
         // The filter transforms go to a pool task as the tape's walk sends
         // them (`tape::apply`): one thread decodes, and a transform the
         // drain hands away runs beside it, as it did for a wave of one.
-        self.filters.offload = filters::offload_wanted();
+        self.filters.offload = self.filters.offload_allowed();
         for (index, block) in plan.blocks.iter().enumerate() {
             let group_index = plan.group_of[index];
             match tape::block_tables(plan, packed, self.algorithm, carried.as_ref(), index) {
@@ -644,14 +678,13 @@ impl Rar5Lz {
                             sink,
                         )
                     };
-                    // A table read EMPTY that the first symbol of a block
-                    // wholly past the declared end needs: tables that do
-                    // not read, answered as the serial walk answers them
-                    // (SPEC-H2 3.1).
+                    // An EMPTY MAIN table a symbol of a block wholly past
+                    // the declared end was read from: tables that do not
+                    // read, answered as the serial walk answers them
+                    // (SPEC-H2 3.1, [`main_read_empty`]).
                     if block.carries_tables()
                         && began >= unpacked
-                        && self.window.produced() == began
-                        && empty_table(&decoded)
+                        && main_read_empty(&tables, &decoded)
                     {
                         dropped = true;
                         break;
@@ -798,6 +831,8 @@ impl Rar5Lz {
         // and the pass lengthens it (the repeat residue measurement).
         let resolve = lanes >= tape::resolve_min_lanes();
         let declared = self.declared;
+        let symbol_budget = usize::try_from(symbols::SYMBOL_BYTES_PER_LANE).unwrap_or(usize::MAX);
+        let ring = self.window.ring_bytes();
 
         // One unit's decoded blocks, handed over in ONE message: a tape
         // per block, its table set and its gathered symbols. The same `Vec`
@@ -831,15 +866,24 @@ impl Rar5Lz {
                 let (spent_tx, spent_rx) = mpsc::channel::<Vec<Decoded>>();
                 let mut held = std::mem::take(seed);
                 let mut held_symbols: Vec<Box<symbols::Symbols>> = Vec::new();
+                // The bytes the symbol buffers of a decode lane hold, by capacity,
+                // wherever they are (being built, queued, applied, or back
+                // as spares), kept under `SYMBOL_BYTES_PER_LANE`.
+                let mut symbol_bytes = 0usize;
                 let mut held_units: Vec<Vec<Decoded>> = Vec::new();
                 let carried = carried.clone();
+                // The scope of the thread this decode runs on, read HERE:
+                // the lane is a thread of its own and has none.
+                #[cfg(feature = "h2-probes")]
+                let lane_scope = crate::probe::lane_scope();
                 let spawned = crate::threads::scoped(scope, move || {
+                    super::tables::enter_tape_lane();
                     // Counts how wide the decode was SPREAD, in threads
                     // alive, which is the form API 8.3 states its
                     // scoped-thread constant in. Compiled out entirely
                     // without `h2-probes`; see `crate::probe`.
                     #[cfg(feature = "h2-probes")]
-                    let _lane = crate::probe::LaneGuard::enter();
+                    let _lane = crate::probe::LaneGuard::enter(lane_scope);
                     // The units the apply stage has finished with come
                     // back here, tapes and all.
                     let take_back = |held: &mut Vec<tape::BlockTape>,
@@ -880,11 +924,25 @@ impl Rar5Lz {
                             // purpose: it is lane work.
                             let gathered = if gather {
                                 let mut gathered = held_symbols.pop().unwrap_or_default();
-                                if lean {
-                                    gathered.build_lean(&tape, declared);
-                                } else {
-                                    gathered.build(&tape, declared);
-                                }
+                                // THE LANE'S SYMBOL BUDGET: the
+                                // block is built in what the lane's other
+                                // buffers leave, and one that does not fit
+                                // goes over not ready, for the walk.
+                                let others = symbol_bytes - gathered.footprint();
+                                gathered.build_within(
+                                    &tape,
+                                    declared,
+                                    lean,
+                                    symbol_budget.saturating_sub(others),
+                                    ring,
+                                );
+                                // `build_within` holds no more than its
+                                // room, so the lane stays under its budget.
+                                symbol_bytes = others + gathered.footprint();
+                                debug_assert!(symbol_bytes <= symbol_budget);
+                                #[cfg(test)]
+                                symbols::LANE_PEAK
+                                    .fetch_max(symbol_bytes, std::sync::atomic::Ordering::Relaxed);
                                 Some(gathered)
                             } else {
                                 // THE REPEATS RESOLVED ON THE LANE, where no

@@ -133,6 +133,9 @@ pub(crate) struct Pool<'scope, 'env, S: ParallelSink> {
     /// where the sequential path on the same corpus reads 0.958x. A thread
     /// this operation never gives work to is a thread it should not have.
     pub(super) hands: Vec<Option<Hand<'scope, S::Out>>>,
+    /// The workers [`Pool::harvest`] found with nothing to say, one bit
+    /// each: made once with the hands, cleared at each harvest.
+    empties: Empties,
     /// Workers holding nothing.
     pub(super) free: Vec<usize>,
     /// Members dispatched and not yet closed, oldest first. Draining from
@@ -144,6 +147,10 @@ pub(crate) struct Pool<'scope, 'env, S: ParallelSink> {
     /// An answer parked in `flight` ends the operation. Nothing more is
     /// dispatched once one is seen: the queue is closed up to it instead.
     pub(super) fatal_parked: bool,
+    /// The pool has raised an error out of a close: the first failure in
+    /// archive order has been reported, and every member still in flight
+    /// is later than it (SPEC-API 8.3).
+    pub(super) raised: bool,
     /// Name buffers back from closed members.
     pub(super) spare_names: Vec<Vec<u8>>,
     /// Chunk buffers no pipe worker holds.
@@ -160,6 +167,12 @@ pub(crate) struct Pool<'scope, 'env, S: ParallelSink> {
     /// what is added. `None` for the engine's own default, where the
     /// declared charges alone are priced against `limit`, as before.
     pub(super) room: Option<u64>,
+    /// The operation's ledger of SPEC-API 8.4.1 item 8 (g), where a
+    /// member may be priced below the floor of item 8 (a)
+    /// ([`Pool::ledger`]); `None` elsewhere.
+    pub(super) ledger: Option<Arc<crate::ppmd::growth::Ledger>>,
+    /// Whether [`Pool::ledger`] has decided.
+    pub(super) ledger_decided: bool,
     pub(super) solid_archive: bool,
     /// The lanes the members decoding at once share, when the
     /// arrangement is the reservation rather than the division.
@@ -288,16 +301,20 @@ where
             scope,
             policy: opts.memory,
             cancel: opts.cancel.clone(),
+            empties: Empties::new(workers),
             hands,
             free: (0..workers).rev().collect(),
             flight: VecDeque::with_capacity(workers * outputs_over_breadth()),
             outputs_factor: outputs_over_breadth(),
             fatal_parked: false,
+            raised: false,
             spare_names: Vec::with_capacity(workers),
             spare: Vec::with_capacity(workers * DEPTH),
             closed: Closed::default(),
             limit: opts.memory.working_limit,
             room: None,
+            ledger: None,
+            ledger_decided: false,
             solid_archive: false,
             width: opts.read_width(),
             width_stated: opts.workers.is_some(),
@@ -502,6 +519,12 @@ where
     /// is the order the walk pushed - archive order - whatever order the
     /// workers finished in.
     pub(super) fn settle_front(&mut self) -> Result<()> {
+        let settled = self.settle_front_once();
+        self.raised |= settled.is_err();
+        settled
+    }
+
+    fn settle_front_once(&mut self) -> Result<()> {
         self.flush();
         #[cfg(feature = "wait-census")]
         let census = crate::probe::census::at_settle();
@@ -562,6 +585,7 @@ where
             name,
             mismatches,
             spare,
+            last,
             ..
         } = done;
         for buf in spare {
@@ -589,7 +613,13 @@ where
             fragment_mismatches: u32::try_from(mismatches.len()).unwrap_or(u32::MAX),
         };
         self.count(&outcome, bytes);
-        let info = extract::info_of(&name, &file, &data);
+        // The LAST fragment's header and range, as the walking thread
+        // closes a split member (`extract::settle`); the first's for a
+        // member of one fragment.
+        let info = match &last {
+            Some((hdr, range)) => extract::info_of(&name, hdr, range),
+            None => extract::info_of(&name, &file, &data),
+        };
         let mut result = Ok(());
         for &volume in &mismatches {
             result = self.sink.fragment_mismatch(&info, volume);
@@ -627,6 +657,9 @@ where
         hand.owed = hand.owed.saturating_sub(1);
         if hand.owed == 0 {
             self.free.push(worker);
+            if let Some(ledger) = &self.ledger {
+                ledger.account().answered(worker, working);
+            }
         }
     }
 
@@ -932,7 +965,8 @@ where
         // of its members has found nothing, its LATER members must not
         // look: an answer arriving between the two looks is the earlier
         // member's, and a batch puts several of one worker's members here.
-        let mut empty: u64 = 0;
+        let mut empty = std::mem::take(&mut self.empties);
+        empty.clear();
         // Over the members still decoding alone, oldest first: parking an
         // answer takes its member out of them, so the place is not
         // stepped past then.
@@ -943,8 +977,7 @@ where
                 i += 1;
                 continue;
             };
-            let bit = 1u64 << (worker % 64);
-            if empty & bit != 0 {
+            if empty.has(worker) {
                 i += 1;
                 continue;
             }
@@ -953,7 +986,7 @@ where
                 continue;
             };
             let Ok(done) = hand.answers.try_recv() else {
-                empty |= bit;
+                empty.mark(worker);
                 i += 1;
                 continue;
             };
@@ -961,6 +994,7 @@ where
             self.answered(worker, done.working);
             self.park(at, done);
         }
+        self.empties = empty;
     }
 
     /// Wait until a worker is free, WITHOUT closing anything unless
@@ -1108,5 +1142,60 @@ where
             }
         }
         best
+    }
+}
+
+/// One bit a worker, for as many workers as the pool has. Until 12 Nov
+/// 2026 [`Pool::harvest`] kept one `u64` and took worker `w`'s bit as
+/// `w % 64`, so at 65 workers or more a worker that had answered was
+/// passed over whenever the worker 64 below or above it had not.
+#[derive(Default)]
+pub(super) struct Empties(Vec<u64>);
+
+impl Empties {
+    fn new(workers: usize) -> Empties {
+        Empties(vec![0; workers.div_ceil(64)])
+    }
+
+    fn clear(&mut self) {
+        self.0.iter_mut().for_each(|word| *word = 0);
+    }
+
+    fn mark(&mut self, worker: usize) {
+        if let Some(word) = self.0.get_mut(worker / 64) {
+            *word |= 1 << (worker % 64);
+        }
+    }
+
+    fn has(&self, worker: usize) -> bool {
+        self.0
+            .get(worker / 64)
+            .is_some_and(|word| word & (1 << (worker % 64)) != 0)
+    }
+}
+
+#[cfg(test)]
+mod empties_tests {
+    use super::Empties;
+
+    /// AG sweep 2.7: a worker found empty marks itself and no other, at
+    /// every width up to 256 and past it.
+    #[test]
+    fn a_workers_mark_is_its_own_at_any_width() {
+        for workers in [1usize, 63, 64, 65, 128, 256, 300] {
+            for marked in 0..workers {
+                let mut empties = Empties::new(workers);
+                empties.mark(marked);
+                for other in 0..workers {
+                    assert_eq!(
+                        empties.has(other),
+                        other == marked,
+                        "{workers}: {marked} {other}"
+                    );
+                }
+                empties.clear();
+                assert!((0..workers).all(|w| !empties.has(w)));
+            }
+        }
     }
 }

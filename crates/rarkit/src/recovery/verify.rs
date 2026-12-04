@@ -12,11 +12,12 @@
 use std::io::Write;
 
 use crate::checksum::crc64::Crc64Register;
+use crate::memory::MemoryPolicy;
 use crate::recovery::io::read_exact_at;
 use crate::recovery::rr5;
 use crate::recovery::scan::{self, slice, Found};
 use crate::rev5::RepairReport;
-use crate::{RangeSource, ReadOptions, Result};
+use crate::{Error, ErrorKind, RangeSource, ReadOptions, Resource, Result};
 
 /// What a volume's RAR 5 inline record says of it, group by group.
 ///
@@ -77,22 +78,47 @@ impl InlineCheck {
 /// the RAR 4 family's records are not read here.
 pub fn check_inline(src: &dyn RangeSource, opts: &ReadOptions) -> Result<InlineCheck> {
     let found = scan::scan(src, &opts.memory)?;
-    let plan = &found.plan;
-    let mut groups = Vec::with_capacity(plan.group_count as usize);
+    check_found(src, found, &opts.memory)
+}
+
+/// [`check_inline`] once the record is found.
+///
+/// The answer has one [`GroupCheck`] for EVERY group, and the group count
+/// is the record's declared field: one record naming the last of
+/// billions of groups made this a list of billions, allocated before any
+/// limit was asked. So the list is costed against `repair_limit` first,
+/// and a count that will not fit, or not fit a `usize`, is
+/// `LimitExceeded { RepairWork }`. Only the groups a record survives for
+/// are read; the rest are pushed as they are, with no rows and no damage.
+fn check_found(src: &dyn RangeSource, found: Found, policy: &MemoryPolicy) -> Result<InlineCheck> {
+    let plan = found.plan;
+    let each = std::mem::size_of::<GroupCheck>() as u64;
+    let needed = plan.group_count.saturating_mul(each);
+    let over = || {
+        Error::new(ErrorKind::LimitExceeded {
+            resource: Resource::RepairWork,
+            needed,
+            limit: policy.repair_limit,
+        })
+    };
+    let count = usize::try_from(plan.group_count).map_err(|_| over())?;
+    if needed > policy.repair_limit {
+        return Err(over());
+    }
+    let mut groups: Vec<GroupCheck> = Vec::new();
+    groups.try_reserve_exact(count).map_err(|_| over())?;
+    let judged = found.rows_by_group();
+    let mut next = judged.iter().peekable();
     for group in 0..plan.group_count {
         let len = plan.group_len(group);
-        let rows = found.rows_for(group);
         let mut damaged = Vec::new();
-        if let Some(&first) = rows.first() {
-            let table = rr5::read_table(
-                src,
-                found
-                    .record(first, group)
-                    .expect("a surviving row has its record"),
-            )?;
+        let mut rows = 0u16;
+        if let Some(one) = next.next_if(|one| one.group == group) {
+            rows = one.rows.len() as u16;
+            let table = rr5::read_table(src, &found.records[one.records[0]])?;
             let mut scratch = vec![0u8; len as usize];
             for j in 0..plan.k {
-                let (at, real) = slice(plan, j, group);
+                let (at, real) = slice(&plan, j, group);
                 let buf = &mut scratch[..real as usize];
                 if !buf.is_empty() {
                     read_exact_at(src, at, buf)?;
@@ -107,7 +133,7 @@ pub fn check_inline(src: &dyn RangeSource, opts: &ReadOptions) -> Result<InlineC
         groups.push(GroupCheck {
             offset: group * rr5::GROUP_MAX,
             len,
-            rows: rows.len() as u16,
+            rows,
             damaged,
         });
     }
@@ -141,4 +167,39 @@ pub fn repair_checked(
         .records
         .retain(|record| check.groups[record.group as usize].recoverable());
     crate::recovery::inline::repair(src, &found, &opts.memory, out)
+}
+
+#[cfg(test)]
+mod declared_group_count {
+    use super::*;
+    use crate::recovery::inline::declared_group_count::one_record_of_billions;
+
+    #[test]
+    fn a_group_list_past_the_repair_limit_is_refused_before_it_is_made() {
+        // On its own thread under a deadline: the list this refuses is
+        // billions of entries, and a regression should fail here, not
+        // spend the machine's memory building it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (src, found) = one_record_of_billions();
+            let groups = found.plan.group_count;
+            let answer = check_found(&src, found, &crate::memory::repair_only(64 << 20));
+            let _ = tx.send((groups, answer.map(|check| check.groups.len())));
+        });
+        let (groups, answer) = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("check still running after 20 s");
+        let error = answer.unwrap_err();
+        match error.kind() {
+            ErrorKind::LimitExceeded {
+                resource: Resource::RepairWork,
+                needed,
+                limit,
+            } => {
+                assert_eq!(*limit, 64 << 20);
+                assert!(*needed >= groups, "needed {needed} for {groups} groups");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }

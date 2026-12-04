@@ -1132,7 +1132,24 @@ pub struct MemberOutcome {
     /// on, the report counts it, and a caller wanting to stop at the
     /// first one returns an error from `close`.
     pub checksum_ok: Option<bool>,
-    /// How many bytes the member decoded to.
+    /// How many of the member's bytes were delivered: for a member opened
+    /// with [`Disposition::Write`], exactly the bytes its writer ACCEPTED,
+    /// and for one opened with [`Disposition::Verify`], the bytes decoded
+    /// and checked.
+    ///
+    /// **A member that fails part way** (its data damaged, or a refusal
+    /// met inside it) is closed with `checksum_ok == Some(false)`, and
+    /// what its writer was given is a true prefix of the member, counted
+    /// here to the byte: the library has handed those bytes on and cannot
+    /// take them back (SPEC-API 4.4 and 8.4.1; spec F 3.7.7 B1). HOW MANY
+    /// such a member delivers before its failure is NOT promised: it may
+    /// differ with the width, the read-ahead and the path the member
+    /// takes, and a caller must read it from here rather than predict it.
+    /// The one amount that is fixed is a clear stored member's whose
+    /// source ends inside it, which delivers every byte the source gave
+    /// (spec F 3.7.7 B2); that ends the operation with
+    /// [`ErrorKind::Truncated`] and no `close`, so its count is read off
+    /// the writer.
     pub bytes: u64,
     /// The member was closed WITHOUT being decoded because its password
     /// was refused: none was given (`ErrorKind::PasswordRequired`), or
@@ -1232,7 +1249,11 @@ pub fn extract<V: Volumes, K: Sink, P: Progress>(
 pub struct ExtractReport {
     /// How many members were opened.
     pub members: u64,
-    /// How many decoded bytes reached the sink.
+    /// How many bytes the engine decoded: every member it decoded,
+    /// including a member the sink skipped that was decoded only because a
+    /// later member of its solid chain needed it (spec F 3.6.3 item 5).
+    /// So it can be more than the bytes that reached the sink; a member
+    /// skipped and never decoded counts nothing.
     pub bytes: u64,
     /// How many members failed their check value. Extraction does not
     /// stop for these; this is where they are counted.

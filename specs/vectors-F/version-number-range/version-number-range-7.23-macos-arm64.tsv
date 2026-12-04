@@ -1,0 +1,23 @@
+arm	lt exit	lt names and versions	t exit	t tested	t -ver exit	t -ver tested	x -ver exit	x -ver files	stderr of t
+1	0	a.txt;1 (version 1); b.txt; c.txt	0	archive b.txt c.txt	0	archive a.txt;1 b.txt c.txt	0	a.txt;1 b.txt c.txt	
+2^31	0	a.txt;2147483648 (version 2147483648); b.txt; c.txt	0	archive b.txt c.txt	0	archive a.txt;2147483648 b.txt c.txt	0	a.txt;2147483648 b.txt c.txt	
+2^32-2	0	a.txt;4294967294 (version 4294967294); b.txt; c.txt	0	archive b.txt c.txt	0	archive a.txt;4294967294 b.txt c.txt	0	a.txt;4294967294 b.txt c.txt	
+2^32-1	0	a.txt;4294967295 (version 4294967295); b.txt; c.txt	0	archive b.txt c.txt	0	archive a.txt;4294967295 b.txt c.txt	0	a.txt;4294967295 b.txt c.txt	
+2^32	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+2^40	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+2^63	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+2^64-1	0	a.txt;4294967295 (version 4294967295); b.txt; c.txt	0	archive b.txt c.txt	0	archive a.txt;4294967295 b.txt c.txt	0	a.txt;4294967295 b.txt c.txt	
+1-in-10-bytes	0	a.txt;1 (version 1); b.txt; c.txt	0	archive b.txt c.txt	0	archive a.txt;1 b.txt c.txt	0	a.txt;1 b.txt c.txt	
+2^64 (11 byte vint)	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+2^32+5	0	a.txt;5 (version 5); b.txt; c.txt	0	archive b.txt c.txt	0	archive a.txt;5 b.txt c.txt	0	a.txt;5 b.txt c.txt	
+2^40+7	0	a.txt;7 (version 7); b.txt; c.txt	0	archive b.txt c.txt	0	archive a.txt;7 b.txt c.txt	0	a.txt;7 b.txt c.txt	
+2^64+3 (11 byte vint)	0	a.txt;3 (version 3); b.txt; c.txt	0	archive b.txt c.txt	0	archive a.txt;3 b.txt c.txt	0	a.txt;3 b.txt c.txt	
+1-in-12-bytes	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+5-in-12-bytes	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+2^32-1-in-12-bytes	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+2^77+9 (12 byte vint)	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+1-in-16-bytes	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+2^105+3 (16 byte vint)	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+2^105 (16 byte vint)	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+1-in-20-bytes	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	
+1-in-64-bytes	0	a.txt; b.txt; c.txt	0	archive a.txt b.txt c.txt	0	archive a.txt b.txt c.txt	0	a.txt b.txt c.txt	

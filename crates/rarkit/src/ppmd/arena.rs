@@ -111,16 +111,24 @@ impl Arena {
     }
 
     /// Make room for a model of `size` bytes, growing the buffer only when
-    /// the one held is too small (spec I 4.2: never shrunk).
-    pub(super) fn reserve(&mut self, size: u32) {
+    /// the one held is too small (spec I 4.2: never shrunk). The budget
+    /// has admitted the size; a host that then refuses the memory is
+    /// `LimitExceeded { AddressSpace }` and not an abort (SPEC-API 8.1
+    /// term 4), and the arena is then empty.
+    pub(super) fn reserve(&mut self, size: u32) -> crate::Result<()> {
         let want = (BASE + size) as usize;
         if self.mem.len() < want {
+            // The smaller buffer goes first, so the two are never held
+            // together.
+            self.mem = Vec::new();
             // Zero-filled: pages the model never touches stay unmapped.
-            self.mem = vec![0u8; want];
+            self.mem = crate::pages::zeroed(want)
+                .ok_or_else(|| crate::memory::host_refused(want as u64, want as u64))?;
             #[cfg(target_os = "linux")]
             self.ask_large_pages(size);
         }
         self.size = size;
+        Ok(())
     }
 
     /// How many bytes of a model of `size` bytes the unit region takes
@@ -634,7 +642,7 @@ mod reserve_tests {
         for mib in [1u32, 2, 3, 4, 32] {
             let size = mib << 20;
             let mut arena = Arena::new();
-            arena.reserve(size);
+            arena.reserve(size).unwrap();
             let want = (BASE + size) as usize;
             assert_eq!(arena.mem.len(), want);
             assert_eq!(arena.held_bytes(), want as u64);
@@ -657,7 +665,7 @@ mod reserve_tests {
             }
             // Asking again for no more than is held keeps the buffer.
             let held = arena.mem.as_ptr();
-            arena.reserve(size);
+            arena.reserve(size).unwrap();
             assert_eq!(arena.mem.as_ptr(), held);
             assert_eq!(arena.u8at(BASE), 2);
         }

@@ -60,3 +60,15 @@ step = 2.0
 approved = "2026-09-19, approved by the project"
 evidence = "n48d is 0.0: the file's CODE shares nothing measurable with the donor. The whole of raw24 62.9 is the six shared integer runs the scan itself notes (int_runs 6, int_runs_shared 6, grams_shared 0), and those six runs are the six numeric arrays this file holds: LENGTH_BASE, LENGTH_EXTRA, DISTANCE_BASE, DISTANCE_EXTRA, SHORT_BASE, SHORT_EXTRA. Each was re-derived here from the project's own published vectors: the tsv's rar3 length rows equal LENGTH_BASE plus 3 with LENGTH_EXTRA, its distance rows equal DISTANCE_BASE plus 1 with DISTANCE_EXTRA, and its short_distance rows equal SHORT_BASE plus 1 with SHORT_EXTRA, all eight, sixty and twenty-eight slots matching exactly. The integers are dictated by the RAR 3 format and any reader must hold them identically. The file was inspected on the day of approval and holds nothing but these constants, six alphabet sizes and four scalar bonus or boundary constants, with no functions and no logic at all. Written from specs/SPEC-H1 alone; its author did not reshape the file and wrote no waiver, and reported it with two options."
 note = "The limits for a 631 token file are raw24 20.0 and n48d 16.0, so raw24 62.9 fails on its own. The alternative to this row was computing the ladders from the generating rules section 3.5 also states, which would change only how the same numbers are spelled in order to get under a gate; this repository forbids reshaping code to pass a gate, so the waiver is the honest answer. The whole-subject limit takes no waivers and still passes."
+
+[[waiver]]
+path = "ppmd/tables.rs"
+class = "format-dictated-constants"
+source = "PPMd variant H's constant tables, printed in full in specs/SPEC-I-rarkit-ppmd.md section 3.11 (init_bin, 8 values; esc_after_binary, 16 values) and section 3.4.1 (units_of, the 38 size classes)"
+tokens = 454
+raw24 = 20.5
+n48d = 0.0
+step = 2.0
+approved = "2026-12-01, approved by the project"
+evidence = "n48d is 0.0: the file's code shares nothing measurable with the donor. The score is raw24 20.5 against the fork point 4fe6ce7 and donor master 5e2ec9730f1e together (the pair hosted CI pins from 1 Dec 2026), 9.3 against the fork point alone; the scan notes 3 shared integer runs and 0 shared grams, and the file holds exactly three numeric arrays, INIT_BIN, ESC_AFTER_BINARY and UNITS_OF, each equal value for value to the lists the spec prints. Every table the spec gives a rule for (bin_class, esc_class, class_of) is already computed by const evaluation from that rule and pinned by tests. Asked on 1 Dec 2026 to compute the remaining tables from the spec, the package's author found no rule in it for these three, changed nothing and reported, as the repository requires; the project then chose this waiver over a respelling."
+note = "The limits for a 454 token file are raw24 20.0 and n48d 16.0, so raw24 20.5 fails by 0.5 against the pinned pair. The whole-subject limit takes no waivers and still passes."

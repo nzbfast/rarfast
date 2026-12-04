@@ -251,6 +251,33 @@ pub(crate) fn comment_sub_block(comment: &[u8], host_os: u8) -> Vec<u8> {
     sub_block(SERVICE_COMMENT, comment, host_os, false, &[])
 }
 
+/// The comment's sub block under header encryption: its data enciphered
+/// under the archive's salt as an encrypted stored member's is (spec G
+/// 3.12, 3.14.2: nothing after the main header is readable in clear), so
+/// its packed size is the padded length and its unpacked size and CRC32
+/// the text's.
+pub(crate) fn comment_sub_block_enciphered(comment: &[u8], host_os: u8, salt: [u8; 8]) -> Vec<u8> {
+    let plan = FilePlan {
+        name: SERVICE_COMMENT,
+        unpacked_size: comment.len() as u64,
+        packed_size: crate::write::crypt::padded_len(comment.len() as u64),
+        host_os,
+        crc32: crc32(comment),
+        mtime: None,
+        method: 0,
+        attributes: 0,
+        is_directory: false,
+        dictionary: 0,
+        solid: false,
+        fragment: Fragment::Whole,
+        salt: Some(salt),
+        sub_block: true,
+        skip_if_unknown: false,
+        after_name: &[],
+    };
+    file_header(&plan)
+}
+
 /// The recovery record's sub block (spec G 3.14.8, SPEC-L 3.7): after
 /// the name `Protect+`, then the count of parity sectors and the count of
 /// protected sectors, 4 bytes each, and 4 zero bytes; a block a reader

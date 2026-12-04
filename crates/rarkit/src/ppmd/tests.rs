@@ -72,7 +72,7 @@ fn a_model_start_lays_out_the_regions_the_spec_states() {
     for mb in [1u32, 8, 25, 128] {
         let size = mb << 20;
         let mut model = Model::new();
-        model.reserve(size);
+        model.reserve(size).unwrap();
         model.start(8);
         let a = &model.arena;
         assert_eq!(a.text_top, BASE);
@@ -94,7 +94,7 @@ fn a_model_start_lays_out_the_regions_the_spec_states() {
         }
     }
     let mut model = Model::new();
-    model.reserve(1 << 20);
+    model.reserve(1 << 20).unwrap();
     model.start(8);
     assert_eq!(model.arena.units_floor, BASE + 131_128);
     assert_eq!(model.starts, 1);
@@ -106,7 +106,7 @@ fn a_model_start_lays_out_the_regions_the_spec_states() {
 fn the_allocator_never_hands_out_overlapping_blocks() {
     let size = 1u32 << 20;
     let mut arena = Arena::new();
-    arena.reserve(size);
+    arena.reserve(size).unwrap();
     arena.restart();
     // Stand in for the root, which the model would have taken.
     let mut live: Vec<(u32, u32)> = Vec::new();
@@ -202,7 +202,7 @@ fn drain_gap(arena: &mut Arena) -> Vec<u32> {
 fn glue_merges_adjacent_blocks_and_conserves_units() {
     let size = 1u32 << 20;
     let mut arena = Arena::new();
-    arena.reserve(size);
+    arena.reserve(size).unwrap();
     arena.restart();
     let blocks = drain_gap(&mut arena);
     for (i, b) in blocks.iter().take(12).enumerate() {
@@ -235,7 +235,7 @@ fn glue_merges_adjacent_blocks_and_conserves_units() {
 fn glue_stops_at_a_block_in_use() {
     let size = 1u32 << 20;
     let mut arena = Arena::new();
-    arena.reserve(size);
+    arena.reserve(size).unwrap();
     arena.restart();
     let blocks = drain_gap(&mut arena);
     // Free 0..5 and 6..11, keeping 5 in use between them.
@@ -256,7 +256,7 @@ fn glue_stops_at_a_block_in_use() {
 #[test]
 fn a_restart_resets_in_place() {
     let mut model = Model::new();
-    model.reserve(1 << 20);
+    model.reserve(1 << 20).unwrap();
     model.start(16);
     let held = model.held_bytes();
     let (floor, hi) = (model.arena.units_floor, model.arena.gap_hi);

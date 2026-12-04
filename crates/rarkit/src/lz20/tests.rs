@@ -1421,3 +1421,74 @@ fn spec_h3_3_5_a_match_past_the_declared_size_enters_the_stream_whole() {
         "member two starts after the whole match, with none of its bytes"
     );
 }
+
+/// Bug sweep item 4.3, spec D 2.2 rule 1 and O5: "a read that completes"
+/// is spec H3 3.5's test, the read with zero bits in place of those past
+/// the end ending fewer than 8 bits past the end of the packed data. A
+/// switch in member one's tail cut one byte short of whole, its bits past
+/// the end being zeros, is therefore TAKEN (the reference's
+/// `switch-cut-16`), and member two decodes under the tables it delivered.
+#[test]
+fn a_tail_switch_cut_within_eight_bits_is_taken() {
+    // The second table leaves its last two length slots unused, so its
+    // header ends in two zero code lengths: ten zero bits, which the cut
+    // takes away and the zero-filled read gives back as they were.
+    let slots: Vec<u16> = (0..LENGTH_SLOTS as u16 - 2).collect();
+    let next = LzTables {
+        length: flat(&slots),
+        ..LzTables::over(&[66, 67, 269])
+    };
+    let (count, whole, cut_at) = (4..8)
+        .find_map(|count| {
+            let mut end = 0;
+            let whole = member_one(count, None, |out, codes| {
+                out.push_code(codes.0[269]);
+                lz_header(out);
+                next.write(out);
+                end = out.bits();
+            });
+            (end % 8 != 0).then_some((count, whole, end / 8))
+        })
+        .expect("a header that ends inside a byte");
+    assert_eq!(whole[cut_at..], [0], "only zeros past the cut");
+    let cut = whole[..cut_at].to_vec();
+    let mut two = BitWriter::default();
+    for _ in 0..3 {
+        two.push_code(next.codes().0[67]);
+    }
+    let two = two.finish();
+    for (name, first) in [("whole", whole.clone()), ("cut", cut)] {
+        let mut chain = Rar20Chain::new(65_536);
+        let one = chain.decode_next(&first, count as u64).expect("member one");
+        assert_eq!(one, vec![b'A'; count], "{name}");
+        let got = chain.decode_next(&two, 3);
+        assert_eq!(got.expect(name), b"CCC", "{name}");
+    }
+}
+
+/// Bug sweep item 4.5, spec H3 3.5 rule 4: a stream's FIRST block header
+/// cut 8 bits or more past the end of its member's packed data is not
+/// taken, and a stream that has had no block has none to stay in: the next
+/// member of the solid chain begins with a block header of its own, as it
+/// does where the packed data ran out before any header
+/// ([`Rar20Lz::no_header_left`]). It was decoded under tables never built.
+#[test]
+fn a_first_header_not_taken_leaves_no_block_in_force() {
+    let tables = LzTables::over(&[65, 66, 269]);
+    let mut header = BitWriter::default();
+    lz_header(&mut header);
+    tables.write(&mut header);
+    let header = header.finish();
+    // Two bytes of a header that needs many more: the read runs far past.
+    let first = header[..2].to_vec();
+    let mut two = BitWriter::default();
+    lz_header(&mut two);
+    tables.write(&mut two);
+    for _ in 0..3 {
+        two.push_code(tables.codes().0[66]);
+    }
+    let two = two.finish();
+    let mut chain = Rar20Chain::new(65_536);
+    assert_eq!(chain.decode_next(&first, 5).expect("member one"), b"");
+    assert_eq!(chain.decode_next(&two, 3).expect("member two"), b"BBB");
+}

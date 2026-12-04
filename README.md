@@ -55,10 +55,13 @@ them, and the similarity scan covers both.
 
 ## Status
 
-0.9.0 is a beta. Do not trust it with your only copy of anything:
-after creating an archive, test it (`rarfast t archive.rar`, and with
-`unrar t archive.rar` if you have unrar) before deleting the originals.
-`docs/release-0.9.0/` has the release notes and the known issues.
+1.0.0 is the current release. `docs/release-1.0.0/` has its release
+notes and known issues, and `docs/release-0.9.0/` those of the first
+public release. A few of the known issues are about archives that
+rarfast writes or reads wrongly in uncommon settings; the release notes
+name each one. Until they are fixed, test an archive you create
+(`rarfast t archive.rar`, and `unrar t archive.rar` if you have unrar)
+before deleting the originals.
 
 Source, issues and releases: <https://github.com/nzbfast/rarfast>.
 
@@ -67,7 +70,8 @@ Source, issues and releases: <https://github.com/nzbfast/rarfast>.
 | Path | What |
 |---|---|
 | `crates/rarkit` | The library. `unsafe` is denied across the workspace and allowed by name only in the modules that need it: SIMD checksum, CRC, AES and recovery kernels, huge page advice, and counting allocators in tests. Feature `parallel` is on by default. |
-| `docs/release-0.9.0` | Release notes, known issues, checksums and third-party notices. |
+| `docs/release-1.0.0` | This release's notes and known issues. |
+| `docs/release-0.9.0` | The first public release's notes, known issues, checksums and third-party notices. |
 | `tools/` | The similarity scanner (`tools/SIMSCAN.md`). |
 | `crates/rarkit-cli` | `rarfast`: one binary, the `rar` and `unrar` dialects. |
 | `fixtures/`, `specs/vectors-*` | Archives the tests read. |
@@ -131,12 +135,17 @@ threads and several GB of free memory. On a smaller machine set
 carries no hosted CI yet; one follows.
 
 On Windows the suite is narrower, and a green run there covers less than
-it seems to. Of the 85 `rarkit-cli` test binaries, 30 run tests on
-Windows (472 tests) and 55 run none: 45 of the 84 test files are for
-Unix only, and the rest need a feature that is off by default. The
-engine's own integration tests have not been run on Windows. The Windows
-build was also checked by a smoke test of 36 steps and by hand on two
-Windows 11 PCs.
+it seems to: many `rarkit-cli` test files are for Unix only, and some
+need a feature that is off by default. For this release the Windows
+build that was shipped ran, on a hosted Windows runner,
+three jobs: the CLI tests (118 of 197 test binaries ran tests; 879
+passed, 0 failed, 2 ignored), the engine's library tests (975 passed,
+0 failed, 6 ignored) and the engine's integration tests (266 of 271
+test binaries ran tests; 1,376 passed, 0 failed, 19 ignored), and a
+smoke test of 36 checks on a second runner, all passed. An older count, of 4 Oct 2026 before
+0.9.0, kept for comparison: 30 of 85 CLI test binaries ran tests on
+Windows (472 tests) and the engine's own tests were not run there. The
+Windows build has also been checked by hand on two Windows 11 PCs.
 
 Some tests compare rarkit's output with the reference `rar` and `unrar`
 tools and pass without them. One does not: without `unrar` installed, add

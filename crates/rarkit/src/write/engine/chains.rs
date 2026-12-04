@@ -2,6 +2,7 @@
 //! of the one the writing thread is placing.
 
 use super::*;
+use crate::write::store::pull;
 
 impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
     // ---- chains ahead ---------------------------------------------------
@@ -171,7 +172,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             let taken = std::mem::replace(
                 &mut self.members[next].payload,
                 Payload::Reader {
-                    reader: stand_in,
+                    reader: Source::Read(stand_in),
                     crc32,
                 },
             );
@@ -198,7 +199,22 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                 #[cfg(test)]
                 census: HELPERS.with(std::sync::Arc::clone),
             };
-            scope.spawn(move || cipher_chain(work));
+            if let Err(work) = crate::threads::scoped_with(scope, work, cipher_chain) {
+                // A host that will not start the chain's thread: the
+                // member goes back to the writing thread, its reader and
+                // its cipher as they were, and is written by today's path
+                // when it is reached (SPEC-API 7.2: a helper is a
+                // ceiling). Its vectors were drawn in order already.
+                self.members[next].payload = Payload::Reader {
+                    reader: work.reader,
+                    crc32,
+                };
+                if let Some(seal) = self.chain_seals.iter_mut().find(|seal| seal.index == next) {
+                    seal.crypt = Some(work.crypt);
+                }
+                gate.stop();
+                break;
+            }
             self.chains.push_back(ChainEnd {
                 index: next,
                 size,
@@ -742,7 +758,7 @@ impl ChainGate {
 
 /// What a chain running ahead owns.
 pub(super) struct ChainWork<'r> {
-    pub(super) reader: &'r mut (dyn Read + Send),
+    pub(super) reader: Source<'r>,
     pub(super) size: u64,
     pub(super) split: bool,
     pub(super) crypt: MemberCrypt,
@@ -764,17 +780,18 @@ pub(super) struct ChainWork<'r> {
 pub(super) fn cipher_chain(work: ChainWork<'_>) {
     use std::sync::mpsc;
     let ChainWork {
-        reader,
+        reader: mut source,
         size,
         split,
         mut crypt,
-        mut digest,
+        digest,
         gate,
         pool,
         tx,
         #[cfg(test)]
         census,
     } = work;
+    let reader: &mut (dyn Read + Send) = &mut *source;
     // The helper count of this thread, for the tests: it ends where the
     // chain's WORK ends, just before its last message, and not where the
     // thread exits. The writing thread starts the next chain as soon as it
@@ -782,7 +799,7 @@ pub(super) fn cipher_chain(work: ChainWork<'_>) {
     // the way out, so a count held to the thread's last instruction read
     // one helper more than were working (seen on a loaded machine).
     #[cfg(test)]
-    let live = Live::enter(&census);
+    let mut live = Some(Live::enter(&census));
     #[cfg(test)]
     census
         .chains
@@ -799,7 +816,7 @@ pub(super) fn cipher_chain(work: ChainWork<'_>) {
         let want = (*left).min(plain.len() as u64) as usize;
         let mut filled = 0;
         while filled < want {
-            match reader.read(&mut plain[filled..want]) {
+            match pull(reader, &mut plain[filled..want]) {
                 Ok(0) => return Err((filled, Error::new(ErrorKind::Truncated))),
                 Ok(read) => filled += read,
                 Err(error) => return Err((filled, Error::from(error))),
@@ -813,7 +830,7 @@ pub(super) fn cipher_chain(work: ChainWork<'_>) {
     // here because the writing thread no longer holds the reader.
     let end_of = |reader: &mut (dyn Read + Send)| -> Result<()> {
         let mut over = [0u8; 1];
-        match reader.read(&mut over) {
+        match pull(reader, &mut over) {
             Ok(0) => Ok(()),
             Ok(_) => Err(Error::new(ErrorKind::Corrupt(Corruption::PayloadLength))),
             Err(error) => Err(Error::from(error)),
@@ -845,92 +862,107 @@ pub(super) fn cipher_chain(work: ChainWork<'_>) {
         gate.release(spare);
         tx.send(ChainMsg::Chunk { bytes }).is_ok()
     };
-    if !split {
-        let mut plain = vec![0u8; READ_AHEAD_CHUNK];
-        let mut left = size;
-        while left > 0 {
-            match read(reader, &mut digest, &mut plain, &mut left) {
-                Ok(want) => {
-                    if !seal(&plain[..want], left == 0) {
-                        return;
-                    }
-                }
-                Err((came, error)) => {
-                    if came == 0 || seal(&plain[..came], false) {
-                        let _ = tx.send(ChainMsg::Fail(error));
-                    }
-                    return;
-                }
+    // Split, the chain reads on a thread of its own beside the cipher. A
+    // host that will not start it has the chain read here instead, as an
+    // unsplit chain does (SPEC-API 7.2: a helper is a ceiling).
+    let (reader, mut digest) = if split {
+        let refused = std::thread::scope(|scope| {
+            // A buffer read, its length, and the failure that ended it short.
+            type Read = (Vec<u8>, usize, Option<Error>);
+            let (full_tx, full_rx) = mpsc::sync_channel::<Read>(READ_AHEAD_DEPTH);
+            let (empty_tx, empty_rx) = mpsc::channel::<Vec<u8>>();
+            for _ in 0..READ_AHEAD_DEPTH {
+                let _ = empty_tx.send(vec![0u8; READ_AHEAD_CHUNK]);
             }
-        }
-        let end = end_of(reader);
-        #[cfg(test)]
-        drop(live);
-        let _ = tx.send(ChainMsg::Done { digest, end });
-        return;
-    }
-    std::thread::scope(|scope| {
-        // A buffer read, its length, and the failure that ended it short.
-        type Read = (Vec<u8>, usize, Option<Error>);
-        let (full_tx, full_rx) = mpsc::sync_channel::<Read>(READ_AHEAD_DEPTH);
-        let (empty_tx, empty_rx) = mpsc::channel::<Vec<u8>>();
-        for _ in 0..READ_AHEAD_DEPTH {
-            let _ = empty_tx.send(vec![0u8; READ_AHEAD_CHUNK]);
-        }
-        #[cfg(test)]
-        let census = std::sync::Arc::clone(&census);
-        let reading = scope.spawn(move || {
             #[cfg(test)]
-            let _live = Live::enter(&census);
-            let mut left = size;
-            while left > 0 {
-                let Ok(mut plain) = empty_rx.recv() else {
-                    return None;
-                };
-                match read(reader, &mut digest, &mut plain, &mut left) {
-                    Ok(want) => {
-                        if full_tx.send((plain, want, None)).is_err() {
+            let census = std::sync::Arc::clone(&census);
+            let state = (reader, digest, empty_rx, full_tx);
+            let started = crate::threads::scoped_with(scope, state, move |state| {
+                #[cfg(test)]
+                let _live = Live::enter(&census);
+                let (reader, mut digest, empty_rx, full_tx) = state;
+                let mut left = size;
+                while left > 0 {
+                    let Ok(mut plain) = empty_rx.recv() else {
+                        return None;
+                    };
+                    match read(reader, &mut digest, &mut plain, &mut left) {
+                        Ok(want) => {
+                            if full_tx.send((plain, want, None)).is_err() {
+                                return None;
+                            }
+                        }
+                        Err((came, error)) => {
+                            let _ = full_tx.send((plain, came, Some(error)));
                             return None;
                         }
                     }
-                    Err((came, error)) => {
-                        let _ = full_tx.send((plain, came, Some(error)));
-                        return None;
-                    }
                 }
-            }
-            let end = end_of(reader);
-            Some((digest, end))
-        });
-        let mut left = size;
-        for (plain, came, failed) in full_rx {
-            match failed {
-                None => {
-                    left -= came as u64;
-                    let went = seal(&plain[..came], left == 0);
-                    let _ = empty_tx.send(plain);
-                    if !went {
+                let end = end_of(reader);
+                Some((digest, end))
+            });
+            let reading = match started {
+                Ok(reading) => reading,
+                Err((reader, digest, _, _)) => return Some((reader, digest)),
+            };
+            let mut left = size;
+            for (plain, came, failed) in full_rx {
+                match failed {
+                    None => {
+                        left -= came as u64;
+                        let went = seal(&plain[..came], left == 0);
+                        let _ = empty_tx.send(plain);
+                        if !went {
+                            break;
+                        }
+                    }
+                    Some(error) => {
+                        if came == 0 || seal(&plain[..came], false) {
+                            let _ = tx.send(ChainMsg::Fail(error));
+                        }
                         break;
                     }
                 }
-                Some(error) => {
-                    if came == 0 || seal(&plain[..came], false) {
-                        let _ = tx.send(ChainMsg::Fail(error));
-                    }
-                    break;
+            }
+            drop(empty_tx);
+            match reading.join() {
+                Ok(Some((digest, end))) => {
+                    // The reading thread is joined, so its count has ended.
+                    #[cfg(test)]
+                    drop(live.take());
+                    let _ = tx.send(ChainMsg::Done { digest, end });
+                }
+                Ok(None) => {}
+                Err(caught) => std::panic::resume_unwind(caught),
+            }
+            None
+        });
+        match refused {
+            Some(back) => back,
+            None => return,
+        }
+    } else {
+        (reader, digest)
+    };
+    let mut plain = vec![0u8; READ_AHEAD_CHUNK];
+    let mut left = size;
+    while left > 0 {
+        match read(reader, &mut digest, &mut plain, &mut left) {
+            Ok(want) => {
+                if !seal(&plain[..want], left == 0) {
+                    return;
                 }
             }
-        }
-        drop(empty_tx);
-        match reading.join() {
-            Ok(Some((digest, end))) => {
-                // The reading thread is joined, so its count has ended.
-                #[cfg(test)]
-                drop(live);
-                let _ = tx.send(ChainMsg::Done { digest, end });
+            Err((came, error)) => {
+                if came == 0 || seal(&plain[..came], false) {
+                    let _ = tx.send(ChainMsg::Fail(error));
+                }
+                return;
             }
-            Ok(None) => {}
-            Err(caught) => std::panic::resume_unwind(caught),
         }
-    });
+    }
+    let end = end_of(reader);
+    #[cfg(test)]
+    drop(live.take());
+    let _ = tx.send(ChainMsg::Done { digest, end });
 }

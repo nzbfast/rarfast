@@ -102,9 +102,19 @@ impl<'a> Writer<'a> {
     /// reference names `<base>.part1.rev` (SPEC-L 3.6.4: the caller
     /// names the files).
     ///
-    /// `recovery` is the count policy; a set of one data volume cannot
-    /// carry recovery volumes and is refused, as is a policy that rounds
-    /// to none.
+    /// `recovery` is the count policy. A policy that rounds to none for
+    /// the set written is refused, after the set is written.
+    ///
+    /// **A set that fits in ONE volume gets no recovery volume**, as
+    /// reference `rar` 7.23 writes none for it (`rar a -v<size> -rv` of
+    /// an archive that fits in one volume writes the archive alone and
+    /// exits 0). The call succeeds, the [`WriteReport`] says one volume,
+    /// and the [`RevReport`] says zero: `rev` is never asked for a
+    /// volume. A policy that is zero whatever the set
+    /// (`RevCount::Exactly(0)`, `RevCount::Percent(0)`) is still refused.
+    /// The reference names that one volume as a single archive
+    /// (`<base>.rar`, not `<base>.part1.rar`), and naming is the
+    /// caller's (`VolumeOut`).
     ///
     /// The volumes are read back through [`VolumeSet`] after the set is
     /// complete, because a `.rev` file's parity and its table both cover
@@ -121,6 +131,19 @@ impl<'a> Writer<'a> {
         R: VolumeOut,
     {
         let report = self.finish_volumes(out)?;
+        if report.volumes <= 1 {
+            if matches!(recovery, RevCount::Exactly(0) | RevCount::Percent(0)) {
+                return Err(Error::new(ErrorKind::Recovery(RecoveryFailure::NoRecord)));
+            }
+            return Ok((
+                report,
+                RevReport {
+                    volumes: 0,
+                    bytes: 0,
+                    peak_working_memory: 0,
+                },
+            ));
+        }
         let count = recovery.resolve(report.volumes)?;
         let data: Vec<Arc<dyn RangeSource>> = (0..report.volumes)
             .map(|index| out.finished_volume(index))

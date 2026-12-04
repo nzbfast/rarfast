@@ -475,12 +475,12 @@ pub(crate) fn parse_file_into(
     *out_comment = comment;
     *out_recovery_percent = None;
     // Spec F 3.3.6: the flag marks an older version of a file, whose
-    // number, if it has one, is in the stored name.
-    *out_version = if service.is_none() && flags & FF_VERSION != 0 {
-        crate::read::block::VERSION_IN_NAME
-    } else {
-        0
-    };
+    // number, if it has one, is in the stored name. A bit of the
+    // dictionary field, written above, and never a version number.
+    *out_version = 0;
+    if service.is_none() && flags & FF_VERSION != 0 {
+        *out_dict_bits |= crate::read::block::VERSION_IN_NAME;
+    }
     // Spec F 3.3.12: the family's one redirection, a Unix symbolic link
     // whose target is the member's CONTENT. Host 3 and the link type in
     // the mode's file type bits, on a member that is not a directory. A

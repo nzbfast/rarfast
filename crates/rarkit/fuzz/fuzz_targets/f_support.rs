@@ -198,6 +198,29 @@ impl Progress for Monotone {
     }
 }
 
+/// An error's kind as the decode-ahead property compares it: in full,
+/// except a `LimitExceeded`'s `needed`, which is blanked. The RESOURCE and
+/// the LIMIT are the archive's and the policy's and are compared. `needed`
+/// is not: under a named budget it is what the METER would reach (SPEC-API
+/// 8.4.1, item 7 for a RAR 5 block buffer, item 8 for a text model), and
+/// the meter holds what the decode-ahead's look-ahead holds, which the
+/// sequential path does not. OBSERVED 14 Nov 2026 by `f_extract_any`: a
+/// damaged `f03_m3.rar` under 4 MiB stopped on
+/// `LimitExceeded { resource: BlockBuffer }` with needed 6,640,463
+/// sequentially and 6,652,163 with decode-ahead. `f_extract_parallel` has
+/// compared the same way since its text model case. Whether `needed` may
+/// depend on the entry point is an open question for the specification.
+pub fn kind_of(e: &rarkit::Error) -> String {
+    let text = format!("{:?}", e.kind());
+    match text.split_once("needed: ") {
+        Some((head, rest)) => {
+            let tail = rest.split_once(',').map_or("", |(_, tail)| tail);
+            format!("{head}needed: _,{tail}")
+        }
+        None => text,
+    }
+}
+
 /// Pick one of `items` with a byte of fuzzer entropy.
 pub fn pick<T: Copy>(items: &[T], byte: u8) -> T {
     items[usize::from(byte) % items.len()]

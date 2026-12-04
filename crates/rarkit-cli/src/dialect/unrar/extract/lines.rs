@@ -313,8 +313,10 @@ impl Run<'_> {
             return;
         };
         for dir in held.dirs.iter().rev() {
+            // Its identity first: once removed there is nothing to ask.
+            let id = super::target::DirId::at(dir);
             if fs::remove_dir(dir).is_ok() {
-                self.dirs.unmake(dir);
+                self.dirs.unmake(dir, id);
                 self.made_modes.remove(dir);
             }
         }

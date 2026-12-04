@@ -142,11 +142,16 @@ impl<'a> Writer<'a> {
         // A source that can seek is held aside until the run's first
         // act, which reads the store rule's samples through it and then
         // makes it the reader it is from there on.
+        let in_order = matches!(member.payload, Payload::Reader { .. });
         let (payload, seekable) = match member.payload {
             Payload::Bytes(data) => (engine::Stream::Bytes(data), None),
-            Payload::Reader { reader, crc32, .. } => {
-                (engine::Stream::Reader { reader, crc32 }, None)
-            }
+            Payload::Reader { reader, crc32, .. } => (
+                engine::Stream::Reader {
+                    reader: engine::Source::Read(reader),
+                    crc32,
+                },
+                None,
+            ),
             Payload::Seekable { reader, crc32, .. } => {
                 (engine::Stream::Bytes(&[]), Some((reader, crc32)))
             }
@@ -160,6 +165,7 @@ impl<'a> Writer<'a> {
             is_directory: member.is_directory,
             size,
             seekable,
+            in_order,
         });
         Ok(())
     }
@@ -451,7 +457,10 @@ impl PartialOrd for MemberSortKey<'_> {
 /// UTF-8, no NUL, no `..` component behind either separator, no drive (a
 /// letter, a colon and a separator), never
 /// absolute (rooted at `/` or at a backslash), and under RAR 4 no longer than a header whose own length is
-/// a 16 bit field can carry (`rar4::MAX_NAME`) and holding no backslash.
+/// a 16 bit field can carry (`rar4::MAX_NAME`) and holding no backslash;
+/// under RAR 5 no longer than 65,536 bytes (`rar5::MAX_NAME`, spec G
+/// section 4), which also keeps its header inside the three byte size
+/// field of spec G 3.2.
 ///
 /// A name is never rewritten to make it legal, because a caller that
 /// meant a different name should say so.
@@ -489,6 +498,7 @@ pub(crate) fn check_name(name: &[u8], rar4: bool) -> Result<()> {
             && name[1] == b':'
             && matches!(name[2], b'/' | b'\\'))
         || (rar4 && name.len() > rar4::MAX_NAME)
+        || (!rar4 && name.len() > rar5::MAX_NAME)
         || (rar4 && name.contains(&b'\\'));
     if bad {
         return Err(Error::new(ErrorKind::Corrupt(Corruption::MemberName)).with_member(name));
@@ -506,9 +516,23 @@ pub(crate) fn check_name(name: &[u8], rar4: bool) -> Result<()> {
 /// width, which is why [`Writer::finish_volumes`] hands the index to
 /// [`VolumeOut`] and the caller names the file; this function is the rule
 /// the caller applies.
+///
+/// **The classic form moves the LETTER on past `.r99`** (SPEC-F
+/// 3.5.2): `.rar`, then `.r00` to `.r99`, `.s00` to `.s99`,
+/// `.t00`, and on to `.z99`, the 901st volume. The reference looks for
+/// `.s00` after `.r99` and never for `.r100`, so a set named `.r100` on,
+/// as this named it until 19 Nov 2026, stopped the genuine reader at its
+/// 102nd volume. What follows `.z99` is not settled (SPEC-F 3.5.2):
+/// past it the number keeps growing after the `r` as it always did,
+/// until the specification says otherwise.
 pub fn volume_file_name(stem: &str, index: u32, total: u32, naming: VolumeNaming) -> String {
     match naming {
         VolumeNaming::Classic if index == 0 => format!("{stem}.rar"),
+        VolumeNaming::Classic if index <= CLASSIC_LAST => {
+            let k = index - 1;
+            let letter = char::from(b'r' + (k / 100) as u8);
+            format!("{stem}.{letter}{:02}", k % 100)
+        }
         VolumeNaming::Classic => format!("{stem}.r{:02}", index - 1),
         VolumeNaming::Numbered => {
             let width = total.max(1).to_string().len();
@@ -516,6 +540,10 @@ pub fn volume_file_name(stem: &str, index: u32, total: u32, naming: VolumeNaming
         }
     }
 }
+
+/// The last volume index the classic names reach by rule: `.z99`, the
+/// 901st volume (SPEC-F 3.5.2).
+const CLASSIC_LAST: u32 = 900;
 
 /// One member, as the caller describes it to [`Writer::add`].
 pub struct MemberSpec<'a> {
@@ -547,7 +575,12 @@ pub enum Payload<'a> {
     /// works the CRC32 out as the bytes pass and then patches the
     /// header, or, where the output cannot be seeked, holds that one
     /// member's HEADER until the figure is known. Its data is never
-    /// held.
+    /// held. A STORED member there is read twice instead, the checksum
+    /// first and the copy second, so that its header goes down complete:
+    /// a reader that cannot seek is first copied to a temporary file in
+    /// [`std::env::temp_dir`], never to memory, and
+    /// [`WriteReport::spilled_bytes`] says how large it grew. Give the
+    /// CRC32, or an output that can be seeked, to avoid the second read.
     ///
     /// The one exception is a COMPRESSED member of at most 256 KiB (one
     /// parse block) in a non-solid archive that is not a volume set: the
@@ -615,6 +648,15 @@ pub enum Payload<'a> {
     /// changes between the samples and the read is read as any reader is:
     /// the bytes that are read are the ones written and checksummed, a
     /// shorter one is `Truncated`, and the verdict taken stands.
+    ///
+    /// A STORED member with no CRC32 given, written where its header
+    /// cannot be patched, is read twice where it lies: its checksum first,
+    /// then, sought back, its copy (see [`Payload::Reader`]). The source
+    /// must give the same bytes both times: a second read that differs
+    /// from the first ends the write as
+    /// [`Corruption::Checksum`](crate::Corruption::Checksum) (the one
+    /// fragment not checked is an encrypted member's last one in a volume
+    /// set, whose header carries the whole member's checksum).
     Seekable {
         /// The source to read the content from, standing at the
         /// member's first byte.
@@ -749,7 +791,20 @@ pub trait VolumeOut {
     }
 }
 
-/// Collects each volume in memory, in order.
+/// Collects each volume in memory, in order: volume `index` is element
+/// `index`.
+///
+/// **The vector is the set, from its first volume.** A vector that
+/// already holds volumes, from an earlier set written into it, has them
+/// REPLACED as the new set's volumes arrive, and what lay past the new
+/// set's last volume is dropped with it, as a file provider writes over
+/// a file of the same name. Until 19 Nov 2026 each volume was pushed
+/// after whatever the vector held, while
+/// [`VolumeSet`](revset::VolumeSet) hands volume `index` back as
+/// element `index`, so a reused vector gave
+/// [`Writer::finish_volumes_with_recovery`] the EARLIER set to build its
+/// recovery volumes over: `.rev` files that rebuilt none of the volumes
+/// beside them (the 18 Nov sweep, item 3).
 ///
 /// A volume in memory can be written back over, so this provider patches
 /// (see [`VolumeOut::can_patch`]): it is the in-memory path for
@@ -763,7 +818,11 @@ impl VolumeOut for Vec<Vec<u8>> {
     }
 
     fn finished(&mut self, index: u32, volume: Vec<u8>) -> Result<()> {
-        debug_assert_eq!(index as usize, self.len(), "volumes arrived out of order");
+        let index = index as usize;
+        // The writer hands the volumes over in set order from 0, so the
+        // vector never has fewer than `index` of this set's before it.
+        debug_assert!(index <= self.len(), "volumes arrived out of order");
+        self.truncate(index);
         self.push(volume);
         Ok(())
     }
@@ -1127,6 +1186,12 @@ pub struct WriteOptions {
     /// This engine's own layout, or the reference producer's byte for
     /// byte.
     pub layout: Layout,
+    /// Under [`Layout::Reference`] with the quick-open record on, give
+    /// EVERY member an entry, directories included, and not only those
+    /// whose data area is longer than 4,096 bytes: `rar -qo+` (spec G
+    /// 3.6.6). Off by default, which is `-qo`; it changes nothing under
+    /// any other layout, nor with the record off.
+    pub quick_open_every_member: bool,
     /// Where salts and IVs come from (cipher padding is zero bytes).
     pub entropy: Entropy,
     /// What the write is allowed to hold at once.
@@ -1242,6 +1307,7 @@ impl Default for WriteOptions {
             comment: None,
             lock: false,
             layout: Layout::default(),
+            quick_open_every_member: false,
             entropy: Entropy::default(),
             memory: MemoryPolicy::default(),
             refuse_over_ceiling: false,
@@ -1385,7 +1451,8 @@ pub enum WriteMethod {
 /// How the files of a RAR 4 family set are named.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum VolumeNaming {
-    /// The original scheme: `.rar`, then `.r00`, `.r01` and on.
+    /// The original scheme: `.rar`, then `.r00`, `.r01` and on, and
+    /// `.s00` after `.r99` ([`volume_file_name`]).
     Classic,
     /// The numbered scheme: `.part1.rar`, `.part2.rar` and on.
     #[default]
@@ -1484,6 +1551,20 @@ pub struct WriteReport {
     /// a size field needed patching and the output could not be seeked.
     /// Zero whenever the output could be patched in place.
     pub held_volume_bytes: u64,
+    /// The most bytes of one member written to a temporary FILE, and read
+    /// back from it, so that they were not held in memory.
+    ///
+    /// A STORED member from a [`Payload::Reader`] whose CRC32 the caller
+    /// did not give, written where its header cannot be patched
+    /// ([`Writer::finish_into`], or a [`VolumeOut`] that cannot patch),
+    /// has its checksum taken before its header is written: the member is
+    /// read once for the checksum and once for the copy. A
+    /// [`Payload::Seekable`] source is read twice where it lies; a reader
+    /// that cannot seek is first copied to a file in
+    /// [`std::env::temp_dir`], and this says how large that file grew
+    /// (spec G 3.7.2: such a member's data is
+    /// never held in memory). Zero for every other write.
+    pub spilled_bytes: u64,
     /// The high-water mark for THIS call's working memory, which is not
     /// what [`crate::memory::peak`] reports: that one counts the process.
     ///

@@ -710,8 +710,12 @@ fn read_hashed(
                 // waiting for one; the reader's end releases the lane.
                 drop(empty_tx);
                 let mut home: Vec<Aligned> = Vec::new();
-                if let Ok(left) = reader.join() {
-                    home.extend(left.try_iter());
+                match reader.join() {
+                    Ok(left) => home.extend(left.try_iter()),
+                    // The reader fell inside the caller's source: that
+                    // panic is the caller's, and reaches it unchanged
+                    // (API 2.1), the scope first waiting for the lane.
+                    Err(fell) => std::panic::resume_unwind(fell),
                 }
                 (outcome, home)
             }
@@ -1006,10 +1010,12 @@ fn read_in_order(
     }
     // The reader: one job for the whole range, which answers the empties'
     // receiver when it ends, or `None` where it fell.
-    let (home_tx, home_rx) = std::sync::mpsc::channel::<Option<Receiver<Aligned>>>();
+    let (home_tx, home_rx) = std::sync::mpsc::channel::<
+        Option<std::result::Result<Receiver<Aligned>, crate::read::team::Payload>>,
+    >();
     {
         let source = Arc::clone(source);
-        let fell = crate::read::team::Fell::watch(home_tx, None);
+        let fell_with = crate::read::team::Fell::watch(home_tx, None);
         seats.hand(Box::new(move |_| {
             let mut chain = first;
             for index in 0..pieces {
@@ -1018,7 +1024,18 @@ fn read_in_order(
                     break;
                 };
                 let (start, want) = span(index);
-                let read = read_upto_at(&*source, start, &mut buf.bytes_mut()[..want]);
+                // The caller's source is read inside: its panic is the
+                // range's to raise, unchanged (API 2.1).
+                let read = match crate::read::team::caught(|| {
+                    read_upto_at(&*source, start, &mut buf.bytes_mut()[..want])
+                }) {
+                    Ok(read) => read,
+                    Err(fell) => {
+                        drop((work_tx, full_tx, source));
+                        fell_with.answered(Some(Err(fell)));
+                        return;
+                    }
+                };
                 let whole = matches!(read, Ok(got) if got == want);
                 let iv = chain;
                 if let Ok(got) = read {
@@ -1045,7 +1062,7 @@ fn read_in_order(
             // The reader's end is what lets the lanes go: its senders drop
             // here, before it answers, and the source's handle with them.
             drop((work_tx, full_tx, source));
-            fell.answered(Some(empty_rx));
+            fell_with.answered(Some(Ok(empty_rx)));
         }));
     }
     // `waiting[k]` is piece `next + k`, `None` until it is ready: the
@@ -1088,7 +1105,8 @@ fn read_in_order(
     // and are not waited for; a piece one of them still holds when a range
     // stopped early is made again by the next range.
     match home_rx.recv() {
-        Ok(Some(left)) => ring.extend(left.try_iter()),
+        Ok(Some(Ok(left))) => ring.extend(left.try_iter()),
+        Ok(Some(Err(fell))) => std::panic::resume_unwind(fell),
         _ => fallen = true,
     }
     if fallen {
@@ -1142,12 +1160,30 @@ fn feed<W: Write>(
         *fill += n;
         bytes = &bytes[n..];
         if *fill == size {
-            out.write_all(&slab.bytes()[*start..])?;
-            *start = 0;
-            *fill = 0;
+            spill(out, slab, start, fill)?;
         }
     }
     Ok(())
+}
+
+/// Write the gathered bytes `start..fill` of the slab out, and empty it
+/// WHATEVER the writer answered. A writer that refused (or took part and
+/// then refused, inside `write_all`) has ended the operation, and the bytes
+/// it was offered must not be offered again: left in the slab, the
+/// member's closing [`Cutter::finish`] wrote the whole failed slab a
+/// second time, from its first byte, into the writer that had refused it
+/// (bug sweep READ-10, 19 Nov 2026; SPEC-API 4.4, spec F 3.7.6: a refused
+/// write ends the run).
+fn spill<W: Write>(
+    out: &mut W,
+    slab: &Aligned,
+    start: &mut usize,
+    fill: &mut usize,
+) -> std::io::Result<()> {
+    let wrote = out.write_all(&slab.bytes()[*start..*fill]);
+    *start = 0;
+    *fill = 0;
+    wrote
 }
 
 impl Cutter {
@@ -1308,10 +1344,7 @@ impl Cutter {
             // blocks: bytes gathered to no block (which no member's own
             // reads leave) go out as they are, and the pieces are cut
             // from here.
-            out.write_all(&slab.bytes()[*start..*fill])
-                .map_err(|e| Stop::Accepted(Error::from(e)))?;
-            *start = 0;
-            *fill = 0;
+            spill(out, slab, start, fill).map_err(|e| Stop::Accepted(Error::from(e)))?;
         }
 
         // The slab's remainder, read here: after it every piece of the
@@ -1343,10 +1376,7 @@ impl Cutter {
             };
             *fill += got;
             if *fill == size {
-                out.write_all(&slab.bytes()[*start..])
-                    .map_err(|e| Stop::Accepted(Error::from(e)))?;
-                *start = 0;
-                *fill = 0;
+                spill(out, slab, start, fill).map_err(|e| Stop::Accepted(Error::from(e)))?;
             }
             if got > 0 {
                 passed(Passed {
@@ -1480,10 +1510,7 @@ impl Cutter {
             };
             *fill += gave;
             if *fill == size {
-                out.write_all(&slab.bytes()[*start..])
-                    .map_err(|e| Stop::Accepted(Error::from(e)))?;
-                *start = 0;
-                *fill = 0;
+                spill(out, slab, start, fill).map_err(|e| Stop::Accepted(Error::from(e)))?;
             }
             if gave > 0 {
                 passed(Passed {
@@ -1585,6 +1612,107 @@ mod tests {
         workers: 4,
         piece: 256 * 1024,
     };
+
+    /// A writer that refuses its `refuse`-th call, having taken `take`
+    /// bytes of the call before it, and logs where each call began in the
+    /// member's bytes (bug sweep READ-10, 19 Nov 2026).
+    struct Refusing {
+        at: u64,
+        calls: Vec<(u64, usize)>,
+        refuse: usize,
+        take: Option<usize>,
+    }
+
+    impl Write for Refusing {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.calls.push((self.at, data.len()));
+            if self.calls.len() >= self.refuse {
+                return Err(std::io::Error::other("disk full"));
+            }
+            let n = match self.take {
+                Some(take) if self.calls.len() + 1 == self.refuse => take.min(data.len()),
+                _ => data.len(),
+            };
+            self.at += n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A writer that refused is never offered bytes again: the call it
+    /// refused is its last, through the clear cut, the hashed cut and the
+    /// slab a member's chunks are gathered on (`Cutter::put`, then the
+    /// member's `finish`). The member's closing `finish` wrote the whole
+    /// failed slab again, from its first byte.
+    #[test]
+    fn a_writer_that_refused_is_offered_nothing_again() {
+        let data = noise(3 * 1024 * 1024 + 4321);
+        let lead = 100usize;
+        for (refuse, take) in [(2usize, None), (3, Some(4096)), (1, None)] {
+            let fresh = || Refusing {
+                at: lead as u64,
+                calls: Vec::new(),
+                refuse,
+                take,
+            };
+            // The clear cut.
+            let mut out = fresh();
+            let outcome = cut_here(
+                &mut out,
+                Range {
+                    source: Arc::new(Bytes(data.clone())),
+                    at: lead as u64,
+                    len: (data.len() - lead) as u64,
+                    plan: PLAN,
+                    window: (PLAN.workers * PLAN.piece) as u64,
+                    before: lead as u64,
+                },
+                &mut |_| Ok(()),
+            );
+            assert!(outcome.is_err(), "the refusal is the answer");
+            assert_eq!(out.calls.len(), refuse, "clear cut: {:?}", out.calls);
+            // The hashed cut.
+            let mut out = fresh();
+            let mut hasher = Blake2sp::new();
+            let (outcome, _, _) =
+                hashed(&data, lead, hash_dials()[0], &mut out, &mut hasher, false);
+            assert!(outcome.is_err(), "the refusal is the answer");
+            assert_eq!(out.calls.len(), refuse, "hashed cut: {:?}", out.calls);
+            // The slab, filled the ordinary way and finished.
+            for dial in both_orders() {
+                let mut cutter = Cutter::new(dial);
+                let mut out = fresh();
+                let delivered = cutter.deliver(
+                    &Range {
+                        source: Arc::new(Bytes(data.clone())),
+                        at: lead as u64,
+                        len: 0,
+                        plan: PLAN,
+                        window: (PLAN.workers * PLAN.piece) as u64,
+                        before: lead as u64,
+                    },
+                    &[],
+                    Some(&mut out),
+                    lead as u64,
+                    None,
+                    &mut |_| Ok(()),
+                );
+                assert!(delivered.is_ok());
+                let mut put = Ok(());
+                for chunk in data[lead..].chunks(100_000) {
+                    put = cutter.put(&mut out, chunk);
+                    if put.is_err() {
+                        break;
+                    }
+                }
+                assert!(put.is_err(), "the refusal is the answer");
+                let _ = cutter.finish(Some(&mut out));
+                assert_eq!(out.calls.len(), refuse, "slab: {:?}", out.calls);
+            }
+        }
+    }
 
     /// Every case runs with the window's pieces read at once and with one
     /// reader in order: the two say and write the same.

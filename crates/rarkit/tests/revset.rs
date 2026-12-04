@@ -116,6 +116,91 @@ fn a_count_policy_that_rounds_to_nothing_is_refused() {
     assert_eq!(RevCount::Percent(50).resolve(7).expect("half of 7"), 4);
 }
 
+/// What a set-with-recovery call answers.
+type Answer = rarkit::Result<(rarkit::WriteReport, rarkit::rev5::RevReport)>;
+
+/// Writes `data` as one stored member, `hello.txt`, capped at `cap`
+/// bytes a volume, with `.rev` volumes by `count`: the call's answer
+/// and what each provider was handed.
+fn controlled(data: &[u8], cap: u64, count: RevCount) -> (Answer, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut writer = Writer::new(WriteOptions {
+        volume_file_size: Some(cap),
+        host_os: rarkit::HostOs::Unix,
+        ..WriteOptions::default()
+    })
+    .expect("options");
+    writer
+        .add(MemberSpec {
+            name: b"hello.txt",
+            payload: Payload::Bytes(data),
+            mtime: None,
+            attributes: 0o100644,
+            host_os: rarkit::HostOs::Unix,
+            is_directory: false,
+        })
+        .expect("add");
+    let mut volumes: Vec<Vec<u8>> = Vec::new();
+    let mut rev: Vec<Vec<u8>> = Vec::new();
+    let answer = writer.finish_volumes_with_recovery(
+        &mut volumes,
+        &mut rev,
+        count,
+        &rarkit::rev5::RevOptions {
+            memory: rarkit::MemoryPolicy::default(),
+        },
+    );
+    (answer, volumes, rev)
+}
+
+/// Decided 1 Dec 2026, on the release review: a set that fits in
+/// one volume behaves as reference `rar` 7.23. `rar a -m0 -v4096b -rv`
+/// of a 21-byte file writes the archive alone, no `.rev`, and exits 0;
+/// this wrote one data volume and one recovery volume over it. Now the
+/// call succeeds with one data volume and NO recovery volume, under
+/// every count policy that is not zero for every set.
+#[test]
+fn a_set_of_one_volume_gets_no_recovery_volume() {
+    let data = vec![b'h'; 20];
+    for count in [
+        RevCount::Default,
+        RevCount::Percent(50),
+        RevCount::Exactly(1),
+        RevCount::Exactly(3),
+    ] {
+        let (answer, volumes, rev) = controlled(&data, 4_096, count);
+        let (report, rev_report) = answer.unwrap_or_else(|e| panic!("{count:?}: {e}"));
+        assert_eq!(report.volumes, 1, "{count:?}");
+        assert_eq!(volumes.len(), 1, "{count:?}");
+        assert_eq!(rev_report.volumes, 0, "{count:?}: the report says none");
+        assert_eq!(rev_report.bytes, 0, "{count:?}");
+        assert!(rev.is_empty(), "{count:?}: a recovery volume was written");
+        // The one volume reads back as the member.
+        let src: Arc<dyn RangeSource> = Arc::new(volumes[0].clone());
+        let archive = rarkit::Archive::open(src, &rarkit::ReadOptions::default()).expect("open");
+        assert_eq!(archive.members().count(), 1, "{count:?}");
+    }
+    // A policy that is zero for every set is refused here as anywhere.
+    for zero in [RevCount::Exactly(0), RevCount::Percent(0)] {
+        let (answer, _, rev) = controlled(&data, 4_096, zero);
+        assert!(answer.is_err(), "{zero:?}");
+        assert!(rev.is_empty());
+    }
+}
+
+/// The control beside it: 6,144 bytes under the same 4,096-byte cap make
+/// two data volumes, and the default policy one recovery volume over
+/// both, which is what `rar a -m0 -v4096b -rv` writes for them.
+#[test]
+fn a_set_of_two_volumes_gets_its_recovery_volume() {
+    let data = noise(6_144, 31);
+    let (answer, volumes, rev) = controlled(&data, 4_096, RevCount::Default);
+    let (report, rev_report) = answer.expect("finish with recovery");
+    assert_eq!((report.volumes, volumes.len()), (2, 2));
+    assert_eq!((rev_report.volumes, rev.len()), (1, 1));
+    let info = rarkit::rev5::inspect(&rev[0] as &dyn RangeSource).expect("inspect");
+    assert_eq!((info.data_count, info.recovery_count), (2, 1));
+}
+
 #[test]
 fn a_deleted_volume_is_rebuilt_from_the_recovery_volumes() {
     let data = noise(60_000, 23);

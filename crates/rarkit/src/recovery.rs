@@ -46,6 +46,15 @@ pub fn repair_inline(
             let record = legacy::scan(src)?;
             legacy::repair(src, &record, &opts.memory, out)
         }
+        // The RAR 5 scan holds its window and the records it weighs inside
+        // the limit, and refuses what does not fit; a RAR 4 volume is not
+        // its to refuse. The legacy scan is asked, and the refusal stands
+        // when it finds no record either.
+        Err(error) if over_limit(&error) => match legacy::scan(src) {
+            Ok(record) => legacy::repair(src, &record, &opts.memory, out),
+            Err(other) if no_record(&other) => Err(error),
+            Err(other) => Err(other),
+        },
         Err(error) => Err(error),
     }
 }
@@ -112,6 +121,16 @@ pub fn main_header_record(src: &dyn RangeSource) -> MainHeaderRecord {
 
 fn no_record(error: &crate::Error) -> bool {
     matches!(error.kind(), ErrorKind::Recovery(RecoveryFailure::NoRecord))
+}
+
+fn over_limit(error: &crate::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::LimitExceeded {
+            resource: crate::Resource::RepairWork,
+            ..
+        }
+    )
 }
 
 /// Where one run of recovery data sits.

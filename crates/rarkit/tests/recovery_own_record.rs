@@ -26,7 +26,7 @@
 //!   where the inner payload is one byte repeated and most of the
 //!   carried set's shards fit from byte 0;
 //! - O1c: such a header AND damage in shard 0 (a signature bit): the
-//!   set is own by its distance, its data area starting no more than 40
+//!   set is own by its distance, its data area starting no more than 48
 //!   bytes behind the offset it names, and the archive is mended as the
 //!   reference mends it; a carried set starts further off and is
 //!   refused;

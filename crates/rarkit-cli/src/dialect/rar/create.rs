@@ -38,7 +38,7 @@ use rarkit::{
 
 use super::super::unrar::{self, Exit, Out};
 use super::ahead::{Ahead, Loaded};
-use super::args::{HashType, Options, PathMode};
+use super::args::{HashType, Options, PathMode, QuickOpen};
 use super::lines::{self, Ending, Verb};
 use super::select::{self, Chosen};
 
@@ -183,6 +183,10 @@ pub(crate) fn add(
     for text in &found.unread {
         out.complain(text);
     }
+    // And a dangling link met in a walked directory (SPEC-CLI 15.4 S1).
+    for text in &found.dangling {
+        out.complain(text);
+    }
     // And so is a file that would not open (`select::owner_cannot_read`).
     // Measured against rar 7.23 on 8 Oct 2026: the rest is archived, the
     // count is said after the last file's line, and the run exits 6; with
@@ -319,6 +323,10 @@ pub(crate) fn add(
         // 6. With nothing reached it is `WARNING: No files` and 10, above.
         exit = exit.worse_of(Exit::CannotOpen);
     }
+    if !found.dangling.is_empty() {
+        // SPEC-CLI 15.4 S1: the rest of the tree archived, exit 6.
+        exit = exit.worse_of(Exit::CannotOpen);
+    }
     if cannot_open.is_some() {
         exit = exit.worse_of(Exit::CannotOpen);
     }
@@ -337,8 +345,7 @@ pub(crate) fn add(
     // deletes nothing, prints no `Deleting` line, no `Done` and no word
     // about the deletion it skipped, and `a -t` with no deletion asked
     // for ends the same way. It locks BEFORE it tests, which is the
-    // order here. A failed lock could not be produced in the reference;
-    // here it keeps the sources too, since keeping a file loses nothing.
+    // order here, the lock being written with the archive itself.
     //
     // Both follow the files this run WROTE, not the name it was given:
     // with `-v` there is no `arc.rar`, the set is `arc.part1.rar` and on,
@@ -352,18 +359,15 @@ pub(crate) fn add(
     // went out as each volume ended (`Report::lock_follows`); this is
     // the last file's, or a single archive's. Before a test it takes the
     // newline the last member's line left for the test's banner.
-    let mut locked = true;
+    //
+    // The lock itself is written with the archive (`write_options`), so
+    // nothing here can fail it: this is the line alone.
     if opts.lock_after {
         out.say(if opts.test_after {
             "\nLocking archive"
         } else {
             "Locking archive\n"
         });
-        for volume in &written {
-            let lock = lock_written(out, &volume.to_string_lossy());
-            locked &= lock == Exit::Clean;
-            exit = exit.worse_of(lock);
-        }
     }
     if opts.test_after {
         let first = written.first().map_or_else(
@@ -379,15 +383,13 @@ pub(crate) fn add(
     if opts.archive_time_latest {
         exit = exit.worse_of(date_by_newest(out, &written, &files));
     }
-    if locked && (opts.delete_after || opts.wipe_after || mode.deletes_sources()) {
-        exit = exit.worse_of(delete_once_synced(
-            out,
-            &written,
-            &files,
-            opts,
-            mode,
-            sync_written,
-        ));
+    if opts.delete_after || opts.wipe_after || mode.deletes_sources() {
+        match delete_once_synced(out, &written, &files, opts, mode, sync_written) {
+            Ok(deleted) => exit = exit.worse_of(deleted),
+            // A sync that failed is the last thing said, as a failed
+            // test is: no `Done` follows the error.
+            Err(failed) => return exit.worse_of(failed),
+        }
     }
     out.say("Done\n");
     exit
@@ -428,18 +430,19 @@ fn unsupported_switch(opts: &Options) -> Option<String> {
     if opts.synchronize {
         return Some("`-as`, which deletes archived members that are not on disk".to_owned());
     }
-    // `-ep2` and `-ep3` are honoured on a unix host as the reference
-    // honours them there (`select::stored_name`). Elsewhere the drive
-    // letter's spelling in a stored name is unmeasured, so they stay
-    // refused rather than guessed.
-    if cfg!(not(unix))
+    // `-ep2` and `-ep3` are honoured on a unix host and on Windows as the
+    // reference honours them there (`select::stored_name`; Windows
+    // measured against `Rar.exe` 7.23 on 1 Dec 2026). Elsewhere the
+    // stored spelling is unmeasured, so they stay refused rather than
+    // guessed.
+    if cfg!(not(any(unix, windows)))
         && matches!(
             opts.path_mode,
             PathMode::FullPath | PathMode::FullPathWithDrive
         )
     {
         return Some(
-            "`-ep2` or `-ep3` off a unix host, whose stored drive spelling is unmeasured"
+            "`-ep2` or `-ep3` off a unix or Windows host, whose stored spelling is unmeasured"
                 .to_owned(),
         );
     }
@@ -562,8 +565,12 @@ fn write_archive(
     // (`source::windows_cold_input`); every other form of the command has
     // no row for it and reads as it did, and so does every command under a
     // stated memory cap (`-mm`, a cgroup limit, a finite resource limit).
-    let windowed_from =
-        windows_cold_input().filter(|_| command_takes_window(opts) && !memory_is_capped());
+    //
+    // A command of ONE regular file takes its window from a lower floor
+    // (`source::WINDOWED_ALONE_FROM`): it has no member end to wait at.
+    let lone = matches!(files, [file] if !file.is_dir);
+    let windowed_from = windowed_from_of(windows_cold_input(), window_floor_said(), lone)
+        .filter(|_| command_takes_window(opts) && !memory_is_capped());
     let mut sources: Vec<Source<'_>> = files
         .iter()
         .enumerate()
@@ -875,10 +882,17 @@ fn date_by_newest(out: &Out, written: &[PathBuf], files: &[Chosen]) -> Exit {
     else {
         return Exit::Clean;
     };
-    let Ok(seconds) = u64::try_from(newest.unix_seconds) else {
+    // Before 1970 too: the seconds are negative and the fraction counts
+    // forward from them.
+    let whole = std::time::Duration::from_secs(newest.unix_seconds.unsigned_abs());
+    let Some(time) = (if newest.unix_seconds >= 0 {
+        std::time::UNIX_EPOCH.checked_add(whole)
+    } else {
+        std::time::UNIX_EPOCH.checked_sub(whole)
+    })
+    .and_then(|at| at.checked_add(std::time::Duration::from_nanos(u64::from(newest.nanos)))) else {
         return Exit::Clean;
     };
-    let time = std::time::UNIX_EPOCH + std::time::Duration::new(seconds, newest.nanos);
     let mut exit = Exit::Clean;
     for path in written {
         let dated = std::fs::OpenOptions::new()
@@ -895,12 +909,6 @@ fn date_by_newest(out: &Out, written: &[PathBuf], files: &[Chosen]) -> Exit {
         }
     }
     exit
-}
-
-/// `-k`: lock the archive once it is written, through rarkit's own
-/// rewrite.
-fn lock_written(out: &Out, archive: &str) -> Exit {
-    super::edit::lock_archive(out, archive)
 }
 
 /// The order the reference deletes in: the reverse of the order it added,
@@ -956,7 +964,7 @@ fn delete_once_synced(
     opts: &Options,
     mode: AddMode,
     sync: impl Fn(&Path) -> std::io::Result<()>,
-) -> Exit {
+) -> Result<Exit, Exit> {
     for path in written {
         if let Err(err) = sync(path) {
             out.warn(&format!(
@@ -965,10 +973,10 @@ fn delete_once_synced(
                 path.display(),
                 unrar::io_reason(&err)
             ));
-            return Exit::WriteFailed;
+            return Err(Exit::WriteFailed);
         }
     }
-    delete_sources(out, files, opts, mode)
+    Ok(delete_sources(out, files, opts, mode))
 }
 
 /// Forces one written file to the disk. Opened for writing, which is
@@ -1046,18 +1054,32 @@ fn delete_sources(out: &Out, files: &[Chosen], opts: &Options, mode: AddMode) ->
     // the path was named ([`LinksOnTheWay`]); the ones that are no path of
     // the run are removed as links once the loop is done.
     let mut on_the_way = LinksOnTheWay::new();
-    let mut found: Vec<PathBuf> = Vec::new();
+    let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
     // Whether a file behind a directory link was passed over, and where
     // each file link that was removed led: such a target is "left in
     // place" only if it is still there when the run is over (a target
     // inside the named tree goes as the path it is).
     let mut passed_over = false;
     let mut led_to: Vec<PathBuf> = Vec::new();
+    // The files this run has removed, each with its `.` parts left out:
+    // one file named twice (`a/f.txt ./a/f.txt`) is archived twice, as
+    // the reference stores it, and deleted once. Its second delete finds
+    // nothing there and is the first one's, not a failure (rar 7.23,
+    // 11 Nov 2026: exit 0; until then here, `Cannot delete`, exit 1).
+    let mut removed_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for (done, file) in order.iter().enumerate() {
-        if let Some(link) = on_the_way.topmost(&file.disk) {
+        if let Some((link, lies)) = on_the_way.topmost(&file.disk) {
             passed_over |= !file.is_dir;
-            if !found.contains(&link) && !order.iter().any(|entry| entry.disk == link) {
-                found.push(link);
+            // Once for each link, however each path through it spelled
+            // it, and not at all for a link that is a path of the run in
+            // its own right, which the loop removes as that path.
+            let known = found.iter().any(|(_, seen)| *seen == lies)
+                || order.iter().any(|entry| entry.disk == link)
+                || links
+                    .iter()
+                    .any(|path| where_it_lies(path).is_some_and(|at| at == lies));
+            if !known {
+                found.push((link, lies));
             }
             continue;
         }
@@ -1102,6 +1124,25 @@ fn delete_sources(out: &Out, files: &[Chosen], opts: &Options, mode: AddMode) ->
         } else {
             std::fs::remove_file(&file.disk)
         };
+        if !file.is_dir {
+            let plain: PathBuf = file
+                .disk
+                .components()
+                .filter(|part| !matches!(part, std::path::Component::CurDir))
+                .collect();
+            match &removed {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        && removed_files.contains(&plain) =>
+                {
+                    continue;
+                }
+                Ok(()) => {
+                    removed_files.insert(plain);
+                }
+                Err(_) => {}
+            }
+        }
         let gone = removed.is_ok();
         if file.is_dir {
             out.say(&lines::deleted_directory(&file.shown, percent, gone));
@@ -1126,7 +1167,7 @@ fn delete_sources(out: &Out, files: &[Chosen], opts: &Options, mode: AddMode) ->
     // A link found on the way is removed as the link it is (K3), and left
     // by `mf`, which leaves every directory.
     if mode != AddMode::MoveFiles {
-        for link in &found {
+        for (link, _) in &found {
             let removed = remove_link(link, true);
             let shown = link.display().to_string();
             out.say(&lines::deleted_directory(&shown, 100, removed.is_ok()));
@@ -1170,8 +1211,9 @@ fn remove_link(path: &Path, directory: bool) -> std::io::Result<()> {
     }
 }
 
-/// The DIRECTORY LINKS on the way to a path, at or below the folder the
-/// run is in: the owner's rule of 27 Oct 2026. However a path was named
+/// The DIRECTORY LINKS on the way to a path: the owner's rule of 27 Oct
+/// 2026, at or below the folder the run is in, and since 19 Nov 2026
+/// outside it as well ([`part_of_the_way_in`]). However a path was named
 /// (`dirlink/`, `dirlink/*`, `dirlink/one.bin`, or met by the walk), a
 /// directory above it that is a symbolic link puts it behind that link,
 /// and what lies behind a link is archived and never deleted or wiped.
@@ -1180,59 +1222,142 @@ fn remove_link(path: &Path, directory: bool) -> std::io::Result<()> {
 /// 0, nothing said (a look at `dirlink/` resolves the link, and the link
 /// itself was no path of the run).
 ///
-/// A linked folder ABOVE the run (`/tmp` on macOS) is an ordinary part of
-/// the user's path and is never looked at: a relative path's directories
-/// are all below the run, and an absolute path's are only where they lie
-/// lexically inside it. Each directory is looked at once, by one `lstat`.
+/// **Where a directory lies is where the SYSTEM finds it**, not how the
+/// path is spelled. The path's directories are walked from where the
+/// system starts it (the run's folder, or the root), one component at a
+/// time, as the system walks them: `..` goes up from where the walk
+/// stands, which is where the directory before it LEADS. A link the walk
+/// meets at or below the run is the one this looks for, and so is one
+/// it meets outside the run, but a link to the run's folder or above it
+/// and a link in the root of the file system (`/tmp` and `/var` on
+/// macOS), which are ordinary parts of the user's path and are followed
+/// ([`part_of_the_way_in`]). Until 11 Nov 2026 the test was lexical: a path
+/// with any `..` in it (`sub/../dirlink/one.bin`), or an absolute one
+/// spelled through a linked folder above the run (`/tmp/...` where the
+/// run is in `/private/tmp/...`), was taken to lie outside the run, and
+/// the file behind the link was deleted, the link left, nothing said,
+/// exit 0. Each directory is looked at once, by one `lstat`.
 struct LinksOnTheWay {
-    /// The folder the run is in, as the system gives it.
+    /// The folder the run is in, with every link in its path resolved.
     run_in: Option<PathBuf>,
-    /// Each directory looked at, and whether it is a link.
-    seen: std::collections::HashMap<PathBuf, bool>,
+    /// Each directory looked at, by where it lies (every link above it
+    /// resolved), and what it is.
+    seen: std::collections::HashMap<PathBuf, OnTheWay>,
+}
+
+/// What a directory on the way to a path turned out to be.
+#[derive(Clone)]
+enum OnTheWay {
+    /// A directory (or anything that is not a link): the walk goes in.
+    Plain,
+    /// A link the path lies behind, at or below the run or outside it.
+    LinkBelow,
+    /// A link that is an ordinary part of the user's path
+    /// ([`part_of_the_way_in`]), and where it leads with every link
+    /// resolved.
+    Followed(PathBuf),
+    /// Nothing the system can look at: the walk ends, and the path's own
+    /// delete says why it failed.
+    Gone,
 }
 
 impl LinksOnTheWay {
     fn new() -> LinksOnTheWay {
         LinksOnTheWay {
-            run_in: std::env::current_dir().ok(),
+            run_in: std::env::current_dir().and_then(std::fs::canonicalize).ok(),
             seen: std::collections::HashMap::new(),
         }
     }
 
-    /// Whether `dir`, a directory on the way to a path, lies below the
-    /// folder the run is in.
-    fn below_the_run(&self, dir: &Path) -> bool {
-        if dir.as_os_str().is_empty() {
-            return false;
-        }
-        if dir.is_relative() {
-            return !dir
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir));
-        }
-        self.run_in
-            .as_deref()
-            .is_some_and(|run_in| dir != run_in && dir.starts_with(run_in))
-    }
-
-    /// The topmost directory link on the way to `path` below the run, if
-    /// any: the directories above `path`, not `path` itself.
-    fn topmost(&mut self, path: &Path) -> Option<PathBuf> {
-        let above: Vec<&Path> = path.parent()?.ancestors().collect();
-        for dir in above.into_iter().rev() {
-            if !self.below_the_run(dir) {
-                continue;
-            }
-            let link = *self
-                .seen
-                .entry(dir.to_path_buf())
-                .or_insert_with(|| is_link(dir));
-            if link {
-                return Some(dir.to_path_buf());
+    /// The topmost directory link on the way to `path` that the path
+    /// lies behind, if any: the directories above `path`, not `path` itself. It
+    /// comes back twice: as `path` spells it, which is the name it is
+    /// removed by and shown as, and where it lies, which is what tells
+    /// two spellings of one link apart.
+    fn topmost(&mut self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        use std::path::Component;
+        let run_in = self.run_in.as_deref()?;
+        let parent = path.parent()?;
+        // Where the walk stands, every link resolved.
+        let mut at = if parent.has_root() {
+            std::fs::canonicalize(parent.ancestors().last()?).ok()?
+        } else {
+            run_in.to_path_buf()
+        };
+        let mut named = PathBuf::new();
+        for part in parent.components() {
+            named.push(part);
+            let name = match part {
+                Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
+                Component::ParentDir => {
+                    at.pop();
+                    continue;
+                }
+                Component::Normal(name) => name,
+            };
+            at.push(name);
+            let step = match self.seen.get(&at) {
+                Some(step) => step.clone(),
+                None => {
+                    let step = match std::fs::symlink_metadata(&at) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            if at != run_in && at.starts_with(run_in) {
+                                OnTheWay::LinkBelow
+                            } else {
+                                match std::fs::canonicalize(&at) {
+                                    Ok(to) if part_of_the_way_in(&at, &to, run_in) => {
+                                        OnTheWay::Followed(to)
+                                    }
+                                    Ok(_) => OnTheWay::LinkBelow,
+                                    Err(_) => OnTheWay::Gone,
+                                }
+                            }
+                        }
+                        Ok(_) => OnTheWay::Plain,
+                        Err(_) => OnTheWay::Gone,
+                    };
+                    self.seen.insert(at.clone(), step.clone());
+                    step
+                }
+            };
+            match step {
+                OnTheWay::Plain => {}
+                OnTheWay::LinkBelow => return Some((named, at)),
+                OnTheWay::Followed(to) => at = to,
+                OnTheWay::Gone => return None,
             }
         }
         None
     }
+}
+
+/// Whether a directory link that lies OUTSIDE the run's folder, at `at`
+/// and leading to `to` (every link resolved), is an ordinary part of the
+/// user's path rather than a link the path lies behind: a link to the
+/// run's folder or to a folder above it (`top` where the run is in
+/// `top/...`), or a link that sits directly in the root of the file
+/// system (`/tmp`, `/var` and `/etc` on macOS, `/bin` where `/usr` is
+/// merged). Every other link is one the path lies behind, wherever it is:
+/// `../tree/dirlink/` named from a folder beside `tree` puts what is
+/// behind `dirlink` out of reach of the delete as surely as
+/// `tree/dirlink/` named from above it (SPEC-CLI 8.2, K1 and K3). Until
+/// 19 Nov 2026 every link outside the run's folder was followed, and from
+/// a folder beside the tree, or by an absolute path, `-dw`, `-df` and `m`
+/// wiped and deleted the files behind such a link, left it, said nothing
+/// and answered 0.
+fn part_of_the_way_in(at: &Path, to: &Path, run_in: &Path) -> bool {
+    run_in.starts_with(to) || at.parent().is_some_and(|parent| parent.parent().is_none())
+}
+
+/// Where the entry at `path` lies, every link ABOVE it resolved and
+/// `path` itself not: what [`LinksOnTheWay::topmost`] gives as a link's
+/// place, for an entry of the run named in another spelling.
+fn where_it_lies(path: &Path) -> Option<PathBuf> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Some(std::fs::canonicalize(parent).ok()?.join(path.file_name()?))
 }
 
 /// `-dw`: overwrite a file's bytes before unlinking it, so that what was

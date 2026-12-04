@@ -227,8 +227,17 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             .saturating_add(self.ahead_input.len())
             .saturating_add(self.restage_buf.len())
             .saturating_add(self.cipher_out.len())
-            .saturating_add(self.ahead_pool.iter().map(Vec::len).sum::<usize>())
+            // What the pool holds is its buffers' ALLOCATIONS: a buffer the
+            // cipher cut short still holds the chunk it was given.
+            .saturating_add(self.ahead_pool.iter().map(Vec::capacity).sum::<usize>())
             .saturating_add(self.prefix.held())
+            .saturating_add(self.held_heads_bytes())
+            // Bytes held behind a header still to be corrected, where the
+            // output cannot be patched (`Out::begin_hold`): no stored
+            // member's data (spec G 3.7.2), but an encrypted volume
+            // fragment's whose checksum is of its ciphertext (spec K
+            // 3.7.6).
+            .saturating_add(usize::try_from(self.out.holding()).unwrap_or(usize::MAX))
             .saturating_add(
                 self.pulled_ahead
                     .as_ref()

@@ -29,12 +29,33 @@ pub(crate) fn workers(unpacked: u64, policy_max: usize, stated: bool) -> usize {
     if size < MT_MIN_OUTPUT {
         return 0;
     }
+    #[cfg(test)]
+    if let Some(host) = TEST_HOST.with(std::cell::Cell::get) {
+        return host.min(policy_max);
+    }
     let host = if stated {
         *STATED.get_or_init(|| host_knob().unwrap_or_else(|| mt_worker_count(usize::MAX)))
     } else {
         *DEFAULT.get_or_init(|| host_knob().unwrap_or_else(physical_host))
     };
     host.min(policy_max)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own host figure, in place of the machine's, for the
+    /// decodes this thread makes ([`set_test_host`]).
+    static TEST_HOST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Give this thread's next decodes `lanes` as the host's figure, stated or
+/// not, or the machine's again with `None`: a test of what the lanes do
+/// then has them on a host of one or two hardware threads too, where the
+/// machine's figure is one lane and the member takes no lanes at all.
+/// The policy's ceiling still binds ([`workers`]).
+#[cfg(test)]
+pub(crate) fn set_test_host(lanes: Option<usize>) {
+    TEST_HOST.with(|c| c.set(lanes));
 }
 
 /// The host's lane figure counted in PHYSICAL cores: one lane a core less
@@ -473,11 +494,44 @@ pub(crate) const UNITS_IN_FLIGHT_PER_LANE: u64 = 3;
 /// 64 KiB unit up to 17 lanes, about 46 KiB at 20 and none at 32; a stated
 /// `-mm` lowers it further (SPEC-API 8.2).
 #[cfg(feature = "parallel")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn unit_bytes_within_budget(working_limit: u64, lanes: usize) -> usize {
+    unit_bytes_within_price(working_limit, lanes, TAPE_BYTES_PER_LANE)
+}
+
+/// [`unit_bytes_within_budget`] for a lane whose price before its units
+/// is `lane_price` bytes: [`TAPE_BYTES_PER_LANE`], and where the symbol pass can
+/// take the member its symbol buffers too ([`lane_price`]).
+#[cfg(feature = "parallel")]
+pub(crate) fn unit_bytes_within_price(working_limit: u64, lanes: usize, lane_price: u64) -> usize {
     let per_lane = working_limit / lanes.max(1) as u64;
-    let spare = per_lane.saturating_sub(TAPE_BYTES_PER_LANE);
+    let spare = per_lane.saturating_sub(lane_price);
     usize::try_from(spare / (UNITS_IN_FLIGHT_PER_LANE * UNIT_CHARGE_PER_PACKED_BYTE))
         .unwrap_or(usize::MAX)
+}
+
+/// What one lane of a member's tape decode is priced at before its units:
+/// its tapes ([`TAPE_BYTES_PER_LANE`]), and, where the symbol pass can take
+/// the member (`gathering`), the symbol buffers a lane may hold
+/// ([`crate::rar5_lz::symbols::SYMBOL_BYTES_PER_LANE`]). Unpriced, those
+/// buffers once grew to a gigabyte from a 4,594 byte archive.
+#[cfg(feature = "parallel")]
+pub(crate) fn lane_price(gathering: bool) -> u64 {
+    TAPE_BYTES_PER_LANE
+        + if gathering {
+            crate::rar5_lz::symbols::SYMBOL_BYTES_PER_LANE
+        } else {
+            0
+        }
+}
+
+/// The lanes `working_limit` pays for at `lane_price` bytes a lane, at
+/// least one: [`lanes_within_budget`] at another price.
+#[cfg(feature = "parallel")]
+pub(crate) fn lanes_within_price(working_limit: u64, lane_price: u64) -> usize {
+    usize::try_from(working_limit / lane_price.max(1))
+        .unwrap_or(usize::MAX)
+        .max(1)
 }
 
 /// Whether a member of `unpacked` bytes is shared out across lanes at all,
@@ -512,7 +566,5 @@ pub(crate) fn shared_out(unpacked: u64) -> bool {
 /// width, and running narrower is never an error (8.2).
 #[cfg(feature = "parallel")]
 pub(crate) fn lanes_within_budget(working_limit: u64) -> usize {
-    usize::try_from(working_limit / TAPE_BYTES_PER_LANE)
-        .unwrap_or(usize::MAX)
-        .max(1)
+    lanes_within_price(working_limit, TAPE_BYTES_PER_LANE)
 }

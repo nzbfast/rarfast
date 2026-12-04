@@ -1255,9 +1255,9 @@ fn every_refusal_leaves_the_archive_exactly_as_it_was() {
         vec!["a", "-y", "-m0", "-sfxmod", "arc2.rar", "text.txt"],
     ]
     .into_iter()
-    // `-ep3` is honoured on a unix host (source_path_names.rs) and
-    // refused only elsewhere.
-    .filter(|args| cfg!(not(unix)) || !args.contains(&"-ep3"))
+    // `-ep3` is honoured on a unix host (source_path_names.rs) and on
+    // Windows (ep1_windows_sources.rs), and refused only elsewhere.
+    .filter(|args| cfg!(not(any(unix, windows))) || !args.contains(&"-ep3"))
     {
         let work = std::env::temp_dir().join(format!(
             "rarfast-refuse-{}-{}",

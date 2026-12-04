@@ -338,6 +338,12 @@ pub(crate) mod blake2sp {
         ),
         #[cfg(not(target_arch = "aarch64"))]
         Simd(super::super::h_ours::rar50::blake2sp::simd::SimdHasher),
+        /// Not chosen yet: the CPU's eight-lane kernel pays for itself
+        /// only past a first batch of some size (`lanes::wide_kernel_for`),
+        /// so the first call that brings bytes chooses `Lanes` or `Simd`.
+        /// No byte has been absorbed while this is the arm.
+        #[cfg(target_arch = "x86_64")]
+        Pending,
     }
 
     impl Default for Leaves {
@@ -378,6 +384,12 @@ pub(crate) mod blake2sp {
             // Package L's own eight-lane kernel where this x86-64 CPU has
             // it (`checksum::blake2sp::lanes::x86`); the carried many-way
             // hasher otherwise, as before.
+            #[cfg(target_arch = "x86_64")]
+            if lanes::wide_kernel_waits() {
+                return Leaves {
+                    inner: Inner::Pending,
+                };
+            }
             #[cfg(target_arch = "x86_64")]
             if lanes::wide_kernel() {
                 return Leaves {
@@ -433,7 +445,11 @@ pub(crate) mod blake2sp {
         /// question 6 should say the same for a resident team is an open
         /// question for the specification.
         pub(crate) fn absorb(&mut self, groups: &[u8], workers: usize) {
+            #[cfg(target_arch = "x86_64")]
+            self.choose(groups.len());
             match &mut self.inner {
+                #[cfg(target_arch = "x86_64")]
+                Inner::Pending => unreachable!("chosen above"),
                 Inner::Lanes(leaves) => leaves.absorb(groups, workers),
                 #[cfg(target_arch = "aarch64")]
                 Inner::Team(allowance, team) => {
@@ -488,7 +504,11 @@ pub(crate) mod blake2sp {
             if total == 0 {
                 return;
             }
+            #[cfg(target_arch = "x86_64")]
+            self.choose(total);
             match &mut self.inner {
+                #[cfg(target_arch = "x86_64")]
+                Inner::Pending => unreachable!("chosen above"),
                 // Stateless between calls but for its counter, so feeding
                 // the pieces in order is the concatenation exactly.
                 //
@@ -604,6 +624,24 @@ pub(crate) mod blake2sp {
             }
         }
 
+        /// Choose the arm a `Pending` hasher runs, now that its first
+        /// batch of `batch` bytes is here: the CPU's eight-lane kernel if
+        /// a first batch that size pays for it, the SIMD tree otherwise.
+        /// A first batch is the size of the stream's start, and a small one
+        /// is nearly always a small stream, whose cost is the eight leaves'
+        /// final blocks and the root; those the SIMD tree compresses
+        /// several at once and the lane kernel one at a time.
+        #[cfg(target_arch = "x86_64")]
+        fn choose(&mut self, batch: usize) {
+            if matches!(self.inner, Inner::Pending) {
+                self.inner = if lanes::wide_kernel_for(batch) {
+                    Inner::Lanes(lanes::Leaves::new())
+                } else {
+                    Inner::Simd(super::super::h_ours::rar50::blake2sp::simd::SimdHasher::new())
+                };
+            }
+        }
+
         /// Compress each leaf's last block or two and hash the eight digests.
         ///
         /// `tail` is at most the last TWO groups, which is package L's
@@ -611,7 +649,19 @@ pub(crate) mod blake2sp {
         /// lane and so wants a tail inside ONE group: the drain below is the
         /// whole of the difference.
         pub(crate) fn finish(self, tail: &[u8]) -> [u8; OUT_BYTES] {
-            match self.inner {
+            // Nothing absorbed yet: the whole stream is this tail, which is
+            // at most two groups.
+            #[cfg(target_arch = "x86_64")]
+            let this = {
+                let mut this = self;
+                this.choose(tail.len());
+                this
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let this = self;
+            match this.inner {
+                #[cfg(target_arch = "x86_64")]
+                Inner::Pending => unreachable!("chosen above"),
                 Inner::Lanes(leaves) => leaves.finish(tail),
                 #[cfg(target_arch = "aarch64")]
                 Inner::Team(allowance, team) => {

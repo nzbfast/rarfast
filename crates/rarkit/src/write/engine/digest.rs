@@ -51,9 +51,15 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
     /// hashes, hashes alone. At the default policy on a wide box it is the
     /// memory ceiling, as it was.
     pub(super) fn copy_digest(&self) -> Running {
+        new_running(self.options.checksum, self.copy_digest_threads())
+    }
+
+    /// The threads a copy's BLAKE2sp stream is allowed (see
+    /// [`Run::copy_digest`]); for CRC32 the ceiling, which it ignores.
+    pub(super) fn copy_digest_threads(&self) -> usize {
         let ceiling = self.options.memory.max_workers;
         if self.options.checksum != ChecksumKind::Blake2sp {
-            return new_running(self.options.checksum, ceiling);
+            return ceiling;
         }
         let helpers = self.helpers();
         let streams = if self.options.volume_set() { 2 } else { 1 };
@@ -63,7 +69,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             Stages::plan(helpers, streams, true, self.options.password.is_some()).threads()
         };
         let spare = helpers.saturating_sub(stages);
-        new_running(self.options.checksum, ceiling.min(1 + spare / streams))
+        ceiling.min(1 + spare / streams)
     }
 
     /// The checksum a header STORES, which under RAR 5 encryption is the
@@ -128,8 +134,18 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         // is the UNPACKED digest, and the bytes that pass the copy are
         // the packed ones, so there is nothing for a correction to take
         // the digest from. It is taken here, as it always was.
+        // **A small BLAKE2sp slice is the exception**: a placeholder costs
+        // a streaming state (a heap stage) and a seek back, and the pass
+        // over a span of up to `COPY_CHUNK` bytes in cache costs less
+        // than either.
+        let small_blake = self.options.checksum == ChecksumKind::Blake2sp
+            && matches!(&self.members[index].payload,
+                Payload::Bytes(data) if data.len() <= COPY_CHUNK
+                    && !self.options.volume_set()
+                    && self.chain_now.is_none());
         if self.packed.is_empty()
             && self.out.can_patch()
+            && !small_blake
             && matches!(self.members[index].payload, Payload::Bytes(_))
         {
             return None;

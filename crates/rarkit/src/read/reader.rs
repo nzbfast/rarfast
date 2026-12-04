@@ -119,6 +119,10 @@ pub(crate) struct BlockReader<'s, 'c> {
     /// checksum failed. Counted where such a header is accepted, which no
     /// sound header reaches.
     unsound_read: u64,
+    /// The blocks come from an opened archive's tables and not from this
+    /// reader (`Archive::replay_into`): no header byte is read here, and
+    /// member data is read through the window ([`Self::take_data`]).
+    replayed: bool,
 }
 
 /// The quick open record of the volume being read, for the one use
@@ -205,7 +209,24 @@ impl<'s, 'c> BlockReader<'s, 'c> {
             quick_open_met: false,
             copied: false,
             unsound_read: 0,
+            replayed: false,
         }
+    }
+
+    /// A reader whose blocks are replayed from an opened archive's tables
+    /// (`Archive::replay_into`), so that only member data is read through
+    /// it.
+    pub(crate) fn replayed(mut self, on: bool) -> Self {
+        self.replayed = on;
+        self
+    }
+
+    /// Copy `bytes` into the name arena, for a block replayed from an
+    /// opened archive's tables, and give their span there.
+    pub(crate) fn push_arena(&mut self, bytes: &[u8]) -> crate::read::block::NameSpan {
+        let start = self.arena.len() as u32;
+        self.arena.extend_from_slice(bytes);
+        start..self.arena.len() as u32
     }
 
     /// Give the read context back, which is what lets the volume walk drop
@@ -311,8 +332,18 @@ impl<'s, 'c> BlockReader<'s, 'c> {
     /// Take member data at `at` through the SAME buffer the headers are
     /// read through, so a byte the header read already fetched is not read
     /// again (spec F 7.3.3).
+    ///
+    /// A replayed walk has read no header, so the window holds nothing of
+    /// a member when its data is asked for: there a small take fills the
+    /// window from the data's first byte instead, as the header read would
+    /// have, and a walk over many small members reads a window at a time
+    /// rather than once per member.
     pub(crate) fn take_data(&mut self, at: u64, buf: &mut [u8]) -> Result<usize> {
-        self.cursor.take(at, buf)
+        if self.replayed {
+            self.cursor.take_windowed(at, buf)
+        } else {
+            self.cursor.take(at, buf)
+        }
     }
 
     /// See [`Cursor::holds`].
@@ -350,6 +381,10 @@ impl<'s, 'c> BlockReader<'s, 'c> {
     /// not on the per-member path: it allocates nothing, but it does
     /// move the 352 byte block into an `Option` to hand it back. The
     /// extraction walk uses `next_into` instead.
+    // Its callers outside the tests are the solid peek
+    // (`read::sequential::solid`), which only a `parallel` build has: the
+    // volume walk pulls through `next_into` or a replay.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn next(&mut self) -> Result<Option<Block>> {
         let mut block = Block::empty();
         if self.next_into(&mut block)? {
@@ -482,7 +517,11 @@ impl<'s, 'c> BlockReader<'s, 'c> {
             self.copied = true;
             let common = rar5::parse_common(&self.head).map_err(|e| e.with_offset(pos))?;
             self.unsound_read += 1;
-            return Ok((common, false, Some(pos + self.head.len() as u64)));
+            return Ok((
+                common,
+                false,
+                Some(span_end(pos, pos, self.head.len() as u64)?),
+            ));
         }
         let common = parsed.map_err(|e| e.with_offset(pos))?;
         // An encryption header changes how every later block is read: one
@@ -644,7 +683,9 @@ impl<'s, 'c> BlockReader<'s, 'c> {
     /// its span.
     fn push_name(&mut self, from: std::ops::Range<usize>, decode: NameDecode) -> Result<()> {
         let start = self.arena.len();
-        let limit = self.policy.max_member_table;
+        // A name is held as a u32 span of the arena, so the arena can
+        // never grow past what one indexes, whatever the policy allows.
+        let limit = self.policy.max_member_table.min(u64::from(u32::MAX));
         {
             let BlockReader { head, arena, .. } = self;
             let field = head.get(from).ok_or_else(corrupt)?;
@@ -717,6 +758,15 @@ impl<'s, 'c> BlockReader<'s, 'c> {
     }
 }
 
+/// `at + len`, where a sum past the top of a u64 is a span no source
+/// holds: `Truncated` at `pos`, the verdict any other span that runs past
+/// the source's end gets (spec F 3.5.5), never an end that wrapped round
+/// to before its start.
+fn span_end(pos: u64, at: u64, len: u64) -> Result<u64> {
+    at.checked_add(len)
+        .ok_or_else(|| Error::new(ErrorKind::Truncated).with_offset(pos))
+}
+
 /// The caller-owned slot's file header, ready for a parser to fill.
 ///
 /// The slot KEEPS its header between blocks, and that is the point: an
@@ -760,8 +810,30 @@ impl BlockReader<'_, '_> {
             // Through the walk's window, as a clear header is read: two
             // direct reads of the source per header were most of what a
             // header cost once its key schedule was held.
-            let span = match self.ctx.headers.rar5_from(&mut self.cursor, pos, keys) {
+            // Held to the caller's header limit as a clear header is
+            // (spec F 4.1, 3.2.11).
+            let max_header = self.policy.max_header;
+            let span = match self
+                .ctx
+                .headers
+                .rar5_from(&mut self.cursor, pos, keys, max_header)
+            {
                 Ok(span) => span,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::LimitExceeded {
+                            resource: Resource::HeaderSize,
+                            ..
+                        }
+                    ) =>
+                {
+                    let needed = match e.kind() {
+                        ErrorKind::LimitExceeded { needed, .. } => *needed,
+                        _ => 0,
+                    };
+                    return Err(self.oversized_rar5(e, pos, needed));
+                }
                 Err(e) if matches!(e.kind(), ErrorKind::Truncated) => {
                     return self.encrypted_header_cut(e).map(|_| false)
                 }
@@ -790,7 +862,8 @@ impl BlockReader<'_, '_> {
                 None if got < prefix.len()
                     && prefix[got.min(4)..got].iter().all(|&b| b & 0x80 != 0) =>
                 {
-                    return Err(Error::new(ErrorKind::Truncated).with_offset(pos + got as u64));
+                    return Err(Error::new(ErrorKind::Truncated)
+                        .with_offset(pos.saturating_add(got as u64)));
                 }
                 None => return Err(corrupt().with_offset(pos)),
             };
@@ -806,7 +879,7 @@ impl BlockReader<'_, '_> {
             let bytes = cursor.peek(pos, head_len)?;
             head.clear();
             head.extend_from_slice(bytes);
-            data_at = pos + head_len as u64;
+            data_at = span_end(pos, pos, head_len as u64)?;
         }
         let (common, checksum_ok) = match rar5::parse_common(&self.head) {
             Ok(common) if rar5::header_checksum(&self.head) == common.crc => (common, true),
@@ -832,7 +905,7 @@ impl BlockReader<'_, '_> {
         {
             return Err(corrupt().with_offset(pos));
         }
-        let data = data_at..data_at + common.data_size;
+        let data = data_at..span_end(pos, data_at, common.data_size)?;
         self.note_data(data.end)?;
         match common.btype {
             rar5::TYPE_MAIN => {
@@ -950,16 +1023,23 @@ impl BlockReader<'_, '_> {
                 .password
                 .as_ref()
                 .ok_or_else(|| Error::new(ErrorKind::PasswordRequired))?;
-            let span = match headers.rar4_from(&mut self.cursor, pos, password, keys) {
+            // The caller's header limit, judged inside the decipher before
+            // the header is held (spec F 4.1), and again below on the
+            // plaintext size.
+            let max_header = self.policy.max_header;
+            let span = match headers.rar4_from(&mut self.cursor, pos, password, keys, max_header) {
                 Ok(span) => span,
                 Err(e) if matches!(e.kind(), ErrorKind::Truncated) => {
                     return self.encrypted_header_cut(e).map(|_| false)
                 }
                 Err(e) => return Err(e),
             };
+            self.declared = u64::from(span.size);
+            // The caller's header limit, judged on the plaintext size as a
+            // clear header's is (spec F 4.1).
+            self.check_header_limit(self.declared)?;
             self.head.clear();
             self.head.extend_from_slice(self.ctx.headers.plain());
-            self.declared = u64::from(span.size);
             span.end
         } else {
             let mut prefix = [0u8; rar4::COMMON];
@@ -972,18 +1052,24 @@ impl BlockReader<'_, '_> {
                 return self.at_source_end().map(|_| false);
             }
             if got < rar4::COMMON {
-                return Err(Error::new(ErrorKind::Truncated).with_offset(pos + got as u64));
+                return Err(
+                    Error::new(ErrorKind::Truncated).with_offset(pos.saturating_add(got as u64))
+                );
             }
             let size = u64::from(u16::from_le_bytes([prefix[5], prefix[6]]));
             self.declared = size;
             if size < rar4::COMMON as u64 {
                 return Err(corrupt().with_offset(pos));
             }
+            // Held to the caller's header limit as every other generation's
+            // header is (spec F 4.1).
+            self.check_header_limit(size)?;
+            let end = span_end(pos, pos, size)?;
             let BlockReader { cursor, head, .. } = self;
             let bytes = cursor.peek(pos, size as usize)?;
             head.clear();
             head.extend_from_slice(bytes);
-            pos + size
+            end
         };
         let common = rar4::parse_common(&self.head).map_err(|e| e.with_offset(pos))?;
         let mut checksum_ok = rar4::header_checksum(&self.head, &common) == common.crc;
@@ -1039,7 +1125,7 @@ impl BlockReader<'_, '_> {
         if pos == self.sig_end && common.btype != rar4::T_MAIN && !self.permissive {
             return Err(corrupt().with_offset(pos));
         }
-        let mut data = header_end..header_end + common.data_size;
+        let mut data = header_end..span_end(pos, header_end, common.data_size)?;
         match common.btype {
             rar4::T_MAIN => {
                 into.fields = rar4::parse_main(&self.head, &common, pos)?;
@@ -1132,7 +1218,9 @@ impl BlockReader<'_, '_> {
                 seen.len()
             };
             if got < rar13::ARCHIVE_FIXED {
-                return Err(Error::new(ErrorKind::Truncated).with_offset(pos + got as u64));
+                return Err(
+                    Error::new(ErrorKind::Truncated).with_offset(pos.saturating_add(got as u64))
+                );
             }
             let size = u64::from(u16::from_le_bytes([prefix[4], prefix[5]]));
             self.declared = size;
@@ -1142,7 +1230,7 @@ impl BlockReader<'_, '_> {
             head.clear();
             head.extend_from_slice(bytes);
             let (header, fields) = rar13::parse_archive(&self.head, pos)?;
-            let end = pos + u64::from(header.size);
+            let end = span_end(pos, pos, u64::from(header.size))?;
             *into = Block {
                 kind: crate::read::BlockKind::Main,
                 header: pos..end,
@@ -1162,7 +1250,9 @@ impl BlockReader<'_, '_> {
             return self.at_source_end().map(|_| false);
         }
         if got < rar13::FILE_FIXED {
-            return Err(Error::new(ErrorKind::Truncated).with_offset(pos + got as u64));
+            return Err(
+                Error::new(ErrorKind::Truncated).with_offset(pos.saturating_add(got as u64))
+            );
         }
         let size = u64::from(u16::from_le_bytes([prefix[10], prefix[11]]));
         self.declared = size;
@@ -1179,8 +1269,8 @@ impl BlockReader<'_, '_> {
         self.push_name(parsed.name, NameDecode::Legacy { unicode: false })?;
         let mut file = parsed.fields;
         file.name = self.name_span(mark);
-        let header_end = pos + u64::from(parsed.header_size);
-        let data = header_end..header_end + file.packed_size;
+        let header_end = span_end(pos, pos, u64::from(parsed.header_size))?;
+        let data = header_end..span_end(pos, header_end, file.packed_size)?;
         self.note_data(data.end)?;
         *into = Block {
             kind: crate::read::BlockKind::File,

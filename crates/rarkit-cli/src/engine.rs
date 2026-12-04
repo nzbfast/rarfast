@@ -410,6 +410,54 @@ pub(crate) fn read_options_named(password: Option<&[u8]>, memory_cap: Option<u64
     }
 }
 
+/// The dialect's [`Member`] view of every member of `archive`, in archive
+/// order: what the read commands list, test and extract, and what the
+/// editing commands `d` and `rn` judge their switches on, so that one
+/// record decides a member's size, time, attributes and name for both
+/// sides (`Selection::keeps`).
+pub(crate) fn dialect_members(archive: &rarkit::Archive) -> Vec<Member> {
+    // Every format before RAR 5 stores a DOS date-and-time word, which is a
+    // wall clock with no zone. See `crate::dialect::unrar::time::wall`.
+    let wall_clock = archive.format() != rarkit::Format::Rar5;
+    let rar5 = archive.format() == rarkit::Format::Rar5;
+    // Every name rendered end to end into ONE string for the volume, sized
+    // from the stored names first (an estimate: an escape or a lossy byte
+    // can lengthen a name, and the string then grows as any string does;
+    // a sum that would overflow sizes nothing), then shared by range.
+    let capacity = archive
+        .members()
+        .try_fold(0_usize, |sum, m| sum.checked_add(m.versioned_name().len()))
+        .unwrap_or(0);
+    let mut pool = String::with_capacity(capacity);
+    let ranges: Vec<(usize, usize, bool)> = archive
+        .members()
+        .map(|m| {
+            let start = pool.len();
+            let printable = listed_name_into(
+                &m.versioned_name(),
+                host_of(&m, archive.format()),
+                rar5,
+                &mut pool,
+            );
+            (start, pool.len(), printable)
+        })
+        .collect();
+    let pool = Arc::new(pool);
+    archive
+        .members()
+        .zip(ranges)
+        .map(|(m, (start, end, printable))| {
+            member_of(
+                &m,
+                wall_clock,
+                archive.format(),
+                Name::new(&pool, start, end),
+                printable,
+            )
+        })
+        .collect()
+}
+
 /// As [`open`], reading through the caller's `session`, so that the keys
 /// this open derives are still there for the command's extraction walk
 /// (`Session::extract_parallel`). The session carries the command's
@@ -443,46 +491,8 @@ pub(crate) fn open_in(path: &str, session: &mut Session) -> Result<Opened, OpenF
     }
     let tail = tail_of(&archive);
     let header_encrypted = sniff_header_encrypted(path);
-    // Every format before RAR 5 stores a DOS date-and-time word, which is a
-    // wall clock with no zone. See `crate::dialect::unrar::time::wall`.
-    let wall_clock = archive.format() != rarkit::Format::Rar5;
     let rar5 = archive.format() == rarkit::Format::Rar5;
-    // Every name rendered end to end into ONE string for the volume, sized
-    // from the stored names first (an estimate: an escape or a lossy byte
-    // can lengthen a name, and the string then grows as any string does;
-    // a sum that would overflow sizes nothing), then shared by range.
-    let capacity = archive
-        .members()
-        .try_fold(0_usize, |sum, m| sum.checked_add(m.versioned_name().len()))
-        .unwrap_or(0);
-    let mut pool = String::with_capacity(capacity);
-    let ranges: Vec<(usize, usize, bool)> = archive
-        .members()
-        .map(|m| {
-            let start = pool.len();
-            let printable = listed_name_into(
-                &m.versioned_name(),
-                host_of(&m, archive.format()),
-                rar5,
-                &mut pool,
-            );
-            (start, pool.len(), printable)
-        })
-        .collect();
-    let pool = Arc::new(pool);
-    let members: Vec<Member> = archive
-        .members()
-        .zip(ranges)
-        .map(|(m, (start, end, printable))| {
-            member_of(
-                &m,
-                wall_clock,
-                archive.format(),
-                Name::new(&pool, start, end),
-                printable,
-            )
-        })
-        .collect();
+    let members = dialect_members(&archive);
     // The headers read although their checksum failed, in the reference's
     // words and count for each (`DamagedHeader`).
     let damaged = archive

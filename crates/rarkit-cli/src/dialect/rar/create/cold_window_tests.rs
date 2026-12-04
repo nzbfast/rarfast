@@ -136,6 +136,31 @@ fn the_shipped_rule_is_macos_from_two_gibibytes() {
     assert_eq!(windows_cold_input(), on.then_some(2 << 30));
 }
 
+/// A command of ONE file is windowed from a gibibyte, and only where a
+/// window is taken at all; every other command keeps the shipped floor, and
+/// a floor stated by the count knob holds for the lone file too.
+#[test]
+fn a_lone_file_is_windowed_from_a_gibibyte() {
+    assert_eq!(WINDOWED_ALONE_FROM, 1 << 30);
+    assert_eq!(
+        windowed_from_of(Some(WINDOWED_FROM), false, true),
+        Some(1 << 30)
+    );
+    assert_eq!(
+        windowed_from_of(Some(WINDOWED_FROM), false, false),
+        Some(2 << 30)
+    );
+    assert_eq!(windowed_from_of(None, false, true), None);
+    assert_eq!(
+        windowed_from_of(Some(WINDOWED_FROM), true, true),
+        Some(2 << 30)
+    );
+    assert_eq!(
+        windowed_from_of(Some(512 << 20), false, true),
+        Some(512 << 20)
+    );
+}
+
 /// A soft resource limit is a cap unless it is the system's word for none,
 /// zero included: a limit of nothing is still a limit stated.
 #[test]

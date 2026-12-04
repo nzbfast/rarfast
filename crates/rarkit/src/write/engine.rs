@@ -55,7 +55,7 @@ pub(crate) enum Stream<'a> {
     Reader {
         /// The stream. How many bytes it will produce is the member's
         /// size (`Planned::size`).
-        reader: &'a mut (dyn Read + Send),
+        reader: Source<'a>,
         /// The CRC32 over them, when the caller has it.
         crc32: Option<u32>,
     },
@@ -73,9 +73,14 @@ mod tests;
 #[cfg(test)]
 pub(crate) use census::*;
 mod chains;
+mod source;
+mod weigh;
 use chains::*;
 #[cfg(feature = "bench-internals")]
 pub(crate) use chains::{chain_members, chain_stall, reset_chain_members, with_chains_ahead};
+pub(crate) use source::{Source, Spill};
+#[cfg(feature = "bench-internals")]
+pub(crate) use weigh::take_weighed_runs;
 mod digest;
 use digest::*;
 mod copy;
@@ -172,6 +177,11 @@ pub(crate) struct Planned<'a> {
     /// `payload` empty beside it, until the run's first act turns it into
     /// the reader `payload` then holds (`Run::vote_whole_members`).
     pub(crate) seekable: Option<(&'a mut (dyn ReadSeek + Send), Option<u32>)>,
+    /// Whether the caller gave a plain reader (`write::Payload::Reader`):
+    /// read strictly in archive order, each to its end before the next
+    /// is touched (API 7.1, spec G 3.7.3 item 8), so never sampled ahead
+    /// of its turn by a run's weighing (`Run::weigh_run`).
+    pub(crate) in_order: bool,
 }
 
 /// Runs the whole write.
@@ -197,6 +207,10 @@ struct Run<'a, 'p, V: VolumeSource, P: Progress> {
     /// Payload bytes written so far over all members, which is what
     /// `Progress::output` is told.
     delivered: u64,
+    /// The most bytes of one member spilled to a temporary file at once
+    /// (`Run::spill_unless_seekable`), which `WriteReport::spilled_bytes`
+    /// states.
+    spilled: u64,
     members: Vec<Planned<'a>>,
     out: Out<V>,
     /// The dictionary the headers declare, fitted to the payload.
@@ -249,6 +263,20 @@ struct Run<'a, 'p, V: VolumeSource, P: Progress> {
     /// it; the old engine refuses such a set outright ("RAR 5 split entry
     /// compression info changed").
     member_solid: bool,
+    /// Each member's HEAD CLASS once its head was read for a solid run's
+    /// weighing (SPEC-H3 8.1): whether it gives the tree. A run restarted
+    /// inside the set is weighed again over its own members, and a head
+    /// read once is not read again (`Run::weigh_run`).
+    head_classes: Vec<Option<bool>>,
+    /// The members whose reader's head is held for a weighing
+    /// (`Source::Held`), for the working memory's count.
+    held_heads: Vec<usize>,
+    /// Where the solid run now being written is planned from (SPEC-H3
+    /// 8.1, THE PLANNED MEMBERS): the first member taken up since the run
+    /// last started afresh, at the archive's start or a volume boundary.
+    /// A member the store rule stores is taken up like any other, so it
+    /// stays a planned member of the run it falls in.
+    run_from: Option<usize>,
     /// Where salts and initialisation vectors are drawn, in a fixed order.
     draw: Draw,
     /// What the archive derived once from the password.
@@ -599,6 +627,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             options,
             progress,
             delivered: 0,
+            spilled: 0,
             members,
             out: Out::new(source),
             dictionary,
@@ -612,6 +641,9 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             cached: Vec::new(),
             solid_run: false,
             member_solid: false,
+            head_classes: vec![None; stored_by_sample.len()],
+            held_heads: Vec::new(),
+            run_from: None,
             draw,
             key,
             crypt: None,
@@ -705,6 +737,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             volumes: self.out.volumes(),
             bytes: self.out.total(),
             held_volume_bytes: self.out.held_peak(),
+            spilled_bytes: self.spilled,
             peak_working_memory,
             // The ceiling report: the write is never refused for a
             // ceiling it cannot keep, so this is how a caller learns that
@@ -778,6 +811,9 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
     // ---- members --------------------------------------------------------
 
     fn write_member(&mut self, index: usize) -> Result<()> {
+        if !self.solid_run && self.run_from.is_none() {
+            self.run_from = Some(index);
+        }
         let size = self.members[index].size;
         let directory = self.members[index].is_directory;
         // A member the samples judge is taken up before its vote, which is
@@ -926,6 +962,16 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         if whole.is_none() {
             whole = self.digest_before_header(index, size)?;
         }
+        // A stored member whose checksum is not known before its bytes
+        // pass, where its header cannot be patched, is read TWICE rather
+        // than held (spec G 3.7.2): each fragment's checksum is
+        // taken first and its bytes copied second, so every header goes
+        // down complete. A source that cannot seek is spilled to a
+        // temporary file first, which can.
+        let reads_twice = whole.is_none() && self.reads_twice(index);
+        if reads_twice {
+            self.spill_unless_seekable(index, size)?;
+        }
         // **Each of these runs only when its answer is used.** A member
         // that fits one fragment used to be hashed TWICE over the same
         // bytes - once as the fragment and once as the whole - and the
@@ -937,7 +983,10 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         // that is not the last, because the last carries the member's
         // (spec G 3.10.2).
         let want_whole = whole.is_none() || self.declared_crc32(index).is_some();
-        let mut whole_running = self.copy_digest();
+        // Built only when its answer is wanted: a BLAKE2sp state owns a
+        // heap stage, and a member whose digest is already in hand never
+        // feeds it.
+        let mut whole_running = want_whole.then(|| self.copy_digest());
         let encrypting = self.crypt.is_some();
 
         while written < stream {
@@ -945,7 +994,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             if self.budget == 0 || (encrypting && self.budget < CIPHER_BLOCK as u64) {
                 let left = stream - written;
                 if self.budget < left {
-                    self.next_volume()?;
+                    self.next_volume_in_member(written)?;
                 }
             }
             let mut room = self.budget.min(stream - written);
@@ -965,7 +1014,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                             "a volume file size too small for this member's own header",
                         ));
                     }
-                    self.next_volume()?;
+                    self.next_volume_in_member(written)?;
                     self.refresh_budget();
                     room = self.fit_header(
                         index,
@@ -987,7 +1036,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                 // blocks, so the chain never carries across a volume.
                 room -= room % CIPHER_BLOCK as u64;
                 if room == 0 {
-                    self.next_volume()?;
+                    self.next_volume_in_member(written)?;
                     room = self.budget.min(stream - written);
                     // **The fresh volume pays for this fragment's header
                     // too.** In the FILE budget the room is what is left
@@ -1035,13 +1084,43 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                     .crypt
                     .as_ref()
                     .is_some_and(MemberCrypt::fragments_digest_ciphertext);
-            let known = if last {
+            let mut known = if last {
                 whole
             } else if cipher_fragment {
                 None
             } else {
                 self.fragment_digest(index, written, room)
             };
+            // Read twice: the checksum first, from bytes read ahead and
+            // given back (`Run::peek_digest`), the copy second. Every
+            // fragment so read takes a digest of its own bytes, which its
+            // copy is checked against (spec G 3.7.2: a second read that
+            // gives other bytes is an error, never a wrong checksum). A
+            // member's last fragment after others carries the whole
+            // member's digest, whose earlier bytes the copies have fed:
+            // the read ahead feeds it the rest.
+            let mut peeked = None;
+            if reads_twice && known.is_none() && !cipher_fragment {
+                let mut running = self.copy_digest();
+                if last && !first {
+                    let mut rest = whole_running
+                        .take()
+                        .expect("a whole digest wanted when the header has none");
+                    self.peek_digest(index, room, &mut running, Some(&mut rest))?;
+                    whole = Some(rest.finish());
+                    known = whole;
+                } else {
+                    self.peek_digest(index, room, &mut running, None)?;
+                }
+                let value = running.finish();
+                if !(last && !first) {
+                    if last {
+                        whole = Some(value);
+                    }
+                    known = Some(value);
+                }
+                peeked = Some(value);
+            }
             // A header laid down before its checksum is known carries a
             // placeholder of the right KIND, so that the corrected header
             // is exactly as long (spec G 3.7.2).
@@ -1064,7 +1143,21 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             let header_at = self.write_header(&scratch.bytes)?;
             let header_len = scratch.bytes.len();
 
-            let mut fragment_running = self.copy_digest();
+            // How a fragment read twice is checked against its copy: a
+            // member of one fragment by the whole digest its copy feeds;
+            // any other by its own, except under encryption, where a
+            // fragment's own digest is of its ciphertext (spec K 3.7.6) and
+            // the last fragment's plain bytes go unchecked.
+            let check_fragment = peeked.is_some() && !(first && last) && !encrypting;
+            let mut fragment_running = (!last || check_fragment).then(|| self.copy_digest());
+            // The LAST fragment of an encrypted member after others is
+            // checked by its plaintext instead: its read ahead took the
+            // whole digest's state, and the copy's own digest is of
+            // ciphertext only on a fragment that is not the last. So the
+            // copy feeds a plaintext digest of its own, the one the
+            // whole digest's place takes, held against the read ahead's.
+            let mut last_plain =
+                (peeked.is_some() && last && !first && encrypting).then(|| self.copy_digest());
             if self.chain_now.is_some()
                 || self
                     .chains
@@ -1073,32 +1166,58 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             {
                 // The fragment's own checksum is over its ciphertext (spec
                 // K 3.7.6), taken here as it is written.
-                let fragment = (!last).then_some(&mut fragment_running);
+                let fragment = fragment_running.as_mut();
                 if let Some(digest) = self.copy_chain(index, room, packed, fragment, last)? {
-                    whole_running = digest;
+                    whole_running = Some(digest);
                 }
             } else {
-                let (fragment_digest, whole_digest) = (!last, want_whole);
+                let fragment_digest = (!last && known.is_none()) || check_fragment;
+                let whole_digest = want_whole && whole_running.is_some();
                 self.copy_payload(
                     index,
                     written,
                     room,
-                    stream,
-                    fragment_digest.then_some(&mut fragment_running),
-                    whole_digest.then_some(&mut whole_running),
+                    fragment_running.as_mut().filter(|_| fragment_digest),
+                    whole_running
+                        .as_mut()
+                        .filter(|_| whole_digest)
+                        .or(last_plain.as_mut()),
                 )?;
             }
             if last {
                 self.flush_cipher()?;
             }
+            // Read twice: what the copy read is what the header's checksum
+            // was taken from, or the source gave other bytes the second
+            // time.
+            let copied = match (peeked, first && last) {
+                (Some(_), true) => whole_running.as_mut(),
+                (Some(_), false) if check_fragment => fragment_running.as_mut(),
+                (Some(_), false) => last_plain.as_mut(),
+                _ => None,
+            };
+            if let (Some(value), Some(running)) = (peeked, copied) {
+                if !digest_matches(running.finish(), value) {
+                    return Err(Error::new(ErrorKind::Corrupt(Corruption::Checksum))
+                        .with_member(self.members[index].name));
+                }
+            }
+            // Whatever was held for a correction is at its most here.
+            self.note_peak();
 
             if known.is_none() {
                 let digest = if last {
-                    let value = whole_running.finish();
+                    let value = whole_running
+                        .as_mut()
+                        .expect("a whole digest wanted when the header has none")
+                        .finish();
                     whole = Some(value);
                     value
                 } else {
-                    fragment_running.finish()
+                    fragment_running
+                        .as_mut()
+                        .expect("a fragment digest wanted on a fragment that is not last")
+                        .finish()
                 };
                 self.member_header(
                     index,
@@ -1131,9 +1250,12 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         if let Some(expected) = self.declared_crc32(index) {
             // A COMPRESSED member's promise is about its UNPACKED bytes,
             // and what passed the copy above is the packed ones.
-            let computed = self
-                .unpacked_digest
-                .unwrap_or_else(|| whole_running.finish());
+            let computed = self.unpacked_digest.unwrap_or_else(|| {
+                whole_running
+                    .as_mut()
+                    .expect("a declared CRC32 wants the whole digest")
+                    .finish()
+            });
             if !digest_matches(computed, expected) {
                 return Err(Error::new(ErrorKind::Corrupt(Corruption::Checksum))
                     .with_member(self.members[index].name));
@@ -1271,10 +1393,10 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
     /// where no class is taken: below level 5, under the options that keep
     /// one finder, and for a member under a megabyte.
     ///
-    /// A SOLID run's first member is started here too, and its class is the
-    /// run's (`encode::drive::Plan::solid_run`); the members after it are
-    /// not started, and follow it. A run that a batch of small members
-    /// starts takes its class there (`Run::batch_solid`).
+    /// A SOLID run is started here too, by the class its weighing gives
+    /// (`Run::weigh_run`, SPEC-H3 8.1); the members after its start are not
+    /// started, and follow it. A run that a batch of small members starts
+    /// is weighed and started there (`Run::batch_solid`).
     fn start_member_run(&mut self, index: usize) -> Result<()> {
         let size = self.members[index].size;
         // The charge's rule (`Run::reads_class`) and the encoder's own are
@@ -1286,6 +1408,20 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             self.reads_class() && size >= class::HEAD_BYTES as u64,
             "the charge reads a head where the encoder does"
         );
+        // A solid run whose class is WEIGHED over its planned members
+        // (SPEC-H3 8.1): its heads are read here, before its first byte.
+        if self
+            .encoder
+            .as_ref()
+            .is_some_and(|encoder| encoder.weighs_run())
+        {
+            let tree = self.weigh_run(index)?;
+            self.encoder
+                .as_mut()
+                .expect("the encoder was built")
+                .start_run(tree);
+            return Ok(());
+        }
         let Run {
             members,
             encoder,

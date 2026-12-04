@@ -158,21 +158,32 @@ impl<'a> BitReader<'a> {
     #[cfg(feature = "parallel")]
     /// The fast refill alone, for a caller inside the region: eight bytes
     /// at `next`. The body of [`BitReader::refill`]'s first arm, a copy so
-    /// that arm keeps its shape. The region's proof puts the eight bytes
-    /// inside the slice; the index's own range test is what a safe load
-    /// costs, and it is INDEXED rather than `get`, on purpose: a `get`
-    /// whose `None` returned quietly gave the compiler a second way out of
-    /// the refill, which it merged into the watermark test in front of it,
-    /// two instructions on every symbol (counted 29 Sep 2026); a panic
-    /// edge stays inside the refill.
+    /// that arm keeps its shape.
+    ///
+    /// **An unchecked load, on the region's proof.** The proof above puts
+    /// the eight bytes inside the slice at every call: each region entry
+    /// tests `next < len - FAST_MARGIN` and a symbol refills at most three
+    /// times between tests, each moving `next` on by at most 7, so the
+    /// load starts at or before `len - 11`; and
+    /// [`BitReader::seek_in_region`] is asked only with `pos / 8 + 8`
+    /// inside the slice, its own precondition. A checked load kept the
+    /// slice's length live in a register across every inlined refill and
+    /// carried a panic edge into each; this has neither.
+    #[allow(unsafe_code)]
     #[inline(always)]
     fn refill_in_region(&mut self) {
         debug_assert!(self.next + 8 <= self.data.len());
-        let word = u64::from_be_bytes(
-            self.data[self.next..self.next + 8]
-                .try_into()
-                .expect("eight bytes"),
-        );
+        // SAFETY: `next + 8 <= data.len()` by the fast region's proof (the
+        // note above, and the module's "THE FAST REGION"), which every
+        // caller of this function is inside; `read_unaligned` asks no
+        // alignment of the pointer and `u64` has no invalid bit pattern.
+        let word = u64::from_be(unsafe {
+            self.data
+                .as_ptr()
+                .add(self.next)
+                .cast::<u64>()
+                .read_unaligned()
+        });
         self.buf |= word >> self.have;
         self.next += ((63 - self.have) >> 3) as usize;
         self.have |= 56;

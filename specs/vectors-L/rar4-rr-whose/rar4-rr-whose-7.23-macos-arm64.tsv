@@ -1,0 +1,22 @@
+outer	arm	bytes changed from	exit	record	first sector line	files written	fixed is the original
+outer5 (inner at 5115)	bytes 0 to 99 (signature, main header, first file header)	0	0	found	Sector 0 (offsets 0...1400) damaged - cannot recover data	fixed.a.rar rebuilt.a.rar	False
+outer5 (inner at 5115)	bytes 5 to 104	5	0	found	Sector 0 (offsets 0...1400) damaged - cannot recover data	fixed.a.rar rebuilt.a.rar	False
+outer5 (inner at 5115)	inside the first member	2000	0	not found	-	rebuilt.a.rar	-
+outer5 (inner at 5115)	the outer header of the inner archive's member	5072	0	not found	-	rebuilt.a.rar	-
+outer5 (inner at 5115)	the inner archive's signature	5115	0	not found	-	rebuilt.a.rar	-
+outer5 (inner at 5115)	a sector inside the inner archive	8115	0	not found	-	rebuilt.a.rar	-
+outer5 (inner at 5115)	inside the last member	76752	0	not found	-	rebuilt.a.rar	-
+outer4 (inner at 5102)	bytes 0 to 99 (signature, main header, first file header)	0	0	found	Sector 0 (offsets 0...1400) damaged - cannot recover data	fixed.a.rar rebuilt.a.rar	False
+outer4 (inner at 5102)	bytes 5 to 104	5	0	found	Sector 0 (offsets 0...1400) damaged - cannot recover data	fixed.a.rar rebuilt.a.rar	False
+outer4 (inner at 5102)	inside the first member	2000	0	not found	-	rebuilt.a.rar	-
+outer4 (inner at 5102)	the outer header of the inner archive's member	5059	0	not found	-	rebuilt.a.rar	-
+outer4 (inner at 5102)	the inner archive's signature	5102	0	not found	-	rebuilt.a.rar	-
+outer4 (inner at 5102)	a sector inside the inner archive	8102	0	not found	-	rebuilt.a.rar	-
+outer4 (inner at 5102)	inside the last member	76739	0	not found	-	rebuilt.a.rar	-
+outer4rr (inner at 5102, own record mark at 80313)	bytes 0 to 99 (signature, main header, first file header)	0	0	found	Sector 0 (offsets 0...1400) damaged - cannot recover data	fixed.a.rar rebuilt.a.rar	False
+outer4rr (inner at 5102, own record mark at 80313)	bytes 5 to 104	5	0	found	Sector 0 (offsets 0...1400) damaged - cannot recover data	fixed.a.rar rebuilt.a.rar	False
+outer4rr (inner at 5102, own record mark at 80313)	inside the first member	2000	0	found	Sector 3 (offsets 600...800) damaged - data recovered	fixed.a.rar	True
+outer4rr (inner at 5102, own record mark at 80313)	the outer header of the inner archive's member	5059	3	found	Sector 0 (offsets 0...1400) damaged - cannot recover data	fixed.a.rar rebuilt.a.rar	False
+outer4rr (inner at 5102, own record mark at 80313)	the inner archive's signature	5102	0	found	Sector 9 (offsets 1200...1400) damaged - data recovered	fixed.a.rar	True
+outer4rr (inner at 5102, own record mark at 80313)	a sector inside the inner archive	8102	0	found	Sector 15 (offsets 1E00...2000) damaged - data recovered	fixed.a.rar	True
+outer4rr (inner at 5102, own record mark at 80313)	inside the last member	76739	0	found	Sector 149 (offsets 12A00...12C00) damaged - data recovered	fixed.a.rar	True

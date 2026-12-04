@@ -49,7 +49,7 @@
 //! `specs/SPEC-H2-rarkit-rar5-lz.md` and this repository's own measurements
 //! alone.
 
-use super::filters::Filters;
+use super::filters::{Filters, RawRecord};
 use super::output::{LzSink, Window, STRIDE, STRIDE_MAX};
 use super::tape::{self, tape_kind, BlockTape};
 use super::MatchState;
@@ -72,9 +72,30 @@ pub(crate) const SHIPPED: bool = true;
 const MIN_GATHER: usize = 1024;
 
 /// The longest block the lane symbolises, in output bytes: four bytes of
-/// symbol a byte, so a lane holds at most 16 MiB of symbols per block in
-/// flight (two blocks a lane). Past it the block is walked.
+/// symbol a byte, so one block's symbols are at most 16 MiB. Past it the
+/// block is walked. It binds on EVERY operation of both forms, a repeat of
+/// the last length included (that arm once grew the buffer with no bound,
+/// to gigabytes from a 4,594 byte archive), and it keeps every operation
+/// end inside the `u32` it is stored in.
 const MAX_GATHER: usize = 4 << 20;
+
+/// The most one decode lane may hold in symbol buffers at once, in bytes:
+/// every block of the units it has decoded, queued and handed over, and the
+/// spares that came back. SPEC-H2 4.2: what is held for a block read ahead
+/// is capped by a constant, and a block that would exceed it is read in
+/// order instead, which moves no byte. A lane past it hands its block over
+/// with no symbols and the apply stage walks it. PRICED with the lane's
+/// tape buffers ([`super::tape::lanes_within_budget_gathering`]) wherever the
+/// pass can run, so the width a stated `working_limit` allows pays for it
+/// (SPEC-API 8.4.1 item 6: lane buffers are priced, not reported).
+pub(crate) const SYMBOL_BYTES_PER_LANE: u64 = 8 << 20;
+
+/// The largest dictionary the pass takes: a name is how far back of its
+/// part a byte sits, at most the declared dictionary, and it must stay under
+/// [`Window::SYMBOL_LITERAL`], the bit that marks a literal. A ring a solid
+/// chain grew for an earlier member can be twice a dictionary of 2 GiB, and
+/// a name of 2 GiB would read back as a literal byte.
+const MAX_NAMED: usize = (Window::SYMBOL_LITERAL - 1) as usize;
 
 #[cfg(feature = "test-support")]
 thread_local! {
@@ -97,6 +118,14 @@ thread_local! {
     /// Blocks this thread gathered, so a test can show the pass RAN.
     pub(crate) static GATHERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+/// The most any decode lane has held in symbol buffers at once, so a test
+/// can show the lane budget binds (every lane of every test in the process
+/// must stay under [`SYMBOL_BYTES_PER_LANE`], so a shared maximum is the
+/// assertion).
+#[cfg(test)]
+pub(crate) static LANE_PEAK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether the pass is on for this thread's decode.
 pub(crate) fn enabled() -> bool {
@@ -125,7 +154,7 @@ pub(crate) fn enabled() -> bool {
 /// dictionary the names reach megabytes back and each is a miss, which the
 /// walk (and the far-copy prefetch) already handles better.
 pub(crate) fn fits(declared: usize, ring_len: usize) -> bool {
-    declared.saturating_mul(2) <= ring_len
+    declared <= MAX_NAMED && declared.saturating_mul(2) <= ring_len
 }
 
 /// A repeat slot, or the last length, after the split: a value the lane
@@ -172,13 +201,27 @@ impl Symbols {
     /// what it has not set the live state's at the new split. Those
     /// operations sit at a block's front, so the restart costs a few
     /// operations and saves a second walk over every block.
+    // The lanes build within their budget (`build_within`); the unbounded
+    // forms are the tests' and the probes'.
+    #[cfg_attr(not(any(test, feature = "h2-stage-probe")), allow(dead_code))]
     pub(crate) fn build(&mut self, tape: &BlockTape, declared: usize) {
+        self.build_most(tape, declared, MAX_GATHER);
+    }
+
+    /// [`Symbols::build`] with a suffix of at most `most` symbols (never
+    /// more than [`MAX_GATHER`]): a block whose suffix would pass it is
+    /// refused, and the buffer never grows past `most` and a stride.
+    pub(crate) fn build_most(&mut self, tape: &BlockTape, declared: usize, most: usize) {
         self.ready = false;
         self.len = 0;
         self.ends.clear();
+        let most = most.min(MAX_GATHER);
         let ops = &tape.steps[..];
         if ops.is_empty() {
             return;
+        }
+        if self.ends.capacity() < ops.len() {
+            self.ends.reserve_exact(ops.len());
         }
         let mut buf = std::mem::take(&mut self.symbols);
         let mut split = 0usize;
@@ -192,13 +235,14 @@ impl Symbols {
         for (i, op) in ops.iter().enumerate() {
             let length = op.length();
             let prefix = op.prefix();
-            if buf.len() < p + prefix + length + STRIDE {
-                if p + prefix + length > MAX_GATHER {
-                    refused = true;
-                    break;
-                }
-                buf.resize((p + prefix + length + STRIDE).max(2 * buf.len()), 0);
+            // Checked on every operation, not only where the buffer grows:
+            // a buffer kept from an earlier, larger bound must not let a
+            // suffix pass this one.
+            if p + prefix + length > most {
+                refused = true;
+                break;
             }
+            grow(&mut buf, p + prefix + length + STRIDE, most + STRIDE);
             // THE PREFIX (the literal run before the operation, the whole
             // of a `LITS`), in whole strides of 16 as the copies below: the
             // tape's literal buffer is padded past its last run
@@ -263,9 +307,14 @@ impl Symbols {
                         self.ends.push(p as u32);
                         continue;
                     }
-                    if buf.len() < p + length + STRIDE {
-                        buf.resize((p + length + STRIDE).max(2 * buf.len()), 0);
+                    // The bound the operation's own length did not carry
+                    // above (a repeat of the last length has none of its
+                    // own).
+                    if p + length > most {
+                        refused = true;
+                        break;
                     }
+                    grow(&mut buf, p + length + STRIDE, most + STRIDE);
                     (slots[0], length)
                 }
                 _ => {
@@ -314,18 +363,7 @@ impl Symbols {
                 _ => {}
             }
         }
-        let prefix = &mut self.prefix;
-        prefix.steps.clear();
-        prefix.steps.extend_from_slice(&ops[..split]);
-        prefix.verbatim.clear();
-        prefix
-            .verbatim
-            .extend_from_slice(&tape.verbatim[..prefix_literals]);
-        prefix.verbatim.resize(prefix_literals + STRIDE_MAX, 0);
-        prefix.records.clear();
-        prefix.records.extend_from_slice(&tape.records);
-        prefix.parked_at = None;
-        prefix.failure = None;
+        self.prefix.copy_prefix(tape, split, prefix_literals);
         self.prefix_known = prefix_known;
         self.prefix_carried = prefix_carried;
         self.len = p;
@@ -334,6 +372,94 @@ impl Symbols {
         self.slots = slots;
         self.last = last_slot;
         self.ready = true;
+    }
+
+    /// The bytes this holds, by capacity: what a lane counts against
+    /// [`SYMBOL_BYTES_PER_LANE`].
+    pub(crate) fn footprint(&self) -> usize {
+        self.symbols.capacity() * std::mem::size_of::<u32>()
+            + self.ends.capacity() * std::mem::size_of::<u32>()
+            + self.prefix.steps.capacity() * std::mem::size_of::<tape::TapeOp>()
+            + self.prefix.verbatim.capacity()
+            + self.prefix.records.capacity() * std::mem::size_of::<RawRecord>()
+    }
+
+    /// Build the symbols of `tape` in at most `room` bytes of buffers, by
+    /// the lean form or the first, with a suffix no longer than `ring` (the
+    /// live ring's length: [`apply`] refuses a longer one, so building it
+    /// would be lost work). The suffix is cut to what is left once what
+    /// this already holds, the block's operation ends and the largest
+    /// prefix it can have (every operation and literal of the block) are
+    /// paid for; buffers kept from earlier blocks that leave no such room
+    /// are freed first. A block that does not fit comes to nothing
+    /// (`ready` false), and the apply stage walks it. What this holds after
+    /// is never more than `room`.
+    pub(crate) fn build_within(
+        &mut self,
+        tape: &BlockTape,
+        declared: usize,
+        lean: bool,
+        room: usize,
+        ring: usize,
+    ) {
+        self.ready = false;
+        self.len = 0;
+        let ops = tape.steps.len();
+        let rest = ops * (std::mem::size_of::<u32>() + std::mem::size_of::<tape::TapeOp>())
+            + tape.verbatim.len()
+            + STRIDE_MAX
+            + std::mem::size_of_val(tape.records.as_slice());
+        let least = rest + (MIN_GATHER + STRIDE) * std::mem::size_of::<u32>();
+        if self.footprint() + least > room {
+            // What earlier blocks left leaves no room: let it go, so the
+            // lane's count falls back under its budget.
+            *self = Symbols::default();
+        }
+        let most = (room.saturating_sub(rest + self.footprint()) / std::mem::size_of::<u32>())
+            .saturating_sub(STRIDE)
+            .min(MAX_GATHER)
+            .min(ring);
+        if most < MIN_GATHER {
+            return;
+        }
+        if lean {
+            self.build_lean_most(tape, declared, most);
+        } else {
+            self.build_most(tape, declared, most);
+        }
+    }
+}
+
+/// Grow `buf` to at least `need` symbols, doubling, but never past `cap`
+/// (the caller has checked `need <= cap`), and by an exact reservation, so
+/// what a lane counts is what it holds.
+#[inline]
+fn grow(buf: &mut Vec<u32>, need: usize, cap: usize) {
+    if buf.len() < need {
+        let to = need.max(2 * buf.len()).min(cap);
+        buf.reserve_exact(to - buf.len());
+        buf.resize(to, 0);
+    }
+}
+
+impl BlockTape {
+    /// This tape as a prefix of `tape`: its first `split` operations, their
+    /// `literals` padded as `decode_block_tape` pads them, and every filter
+    /// record of the block (they all sit in the prefix). Reserved exactly,
+    /// so a lane's count of its buffers is what it holds.
+    fn copy_prefix(&mut self, tape: &BlockTape, split: usize, literals: usize) {
+        self.steps.clear();
+        self.steps.reserve_exact(split);
+        self.steps.extend_from_slice(&tape.steps[..split]);
+        self.verbatim.clear();
+        self.verbatim.reserve_exact(literals + STRIDE_MAX);
+        self.verbatim.extend_from_slice(&tape.verbatim[..literals]);
+        self.verbatim.resize(literals + STRIDE_MAX, 0);
+        self.records.clear();
+        self.records.reserve_exact(tape.records.len());
+        self.records.extend_from_slice(&tape.records);
+        self.parked_at = None;
+        self.failure = None;
     }
 }
 

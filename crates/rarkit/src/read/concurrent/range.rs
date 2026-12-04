@@ -27,6 +27,9 @@ pub(super) struct RangeRead<'a> {
     pub(super) mismatches: Vec<u32>,
     /// A split member's LAST fragment header, once the walk has sent it.
     pub(super) last: Option<Box<FileHdr>>,
+    /// The packed range of the fragment received last, which for a split
+    /// member read to its end is its last fragment's.
+    pub(super) last_data: Option<std::ops::Range<u64>>,
     /// The walk stopped before sending the member's last fragment.
     pub(super) yielded: bool,
     /// For a split member, the volume of the fragment being read: its read
@@ -232,6 +235,7 @@ impl RangeRead<'_> {
                 held,
             })) => {
                 self.held = Some(held);
+                self.last_data = Some(data.clone());
                 self.src = src;
                 self.volume = Some(volume);
                 self.at = data.start;
@@ -367,10 +371,11 @@ impl RangeRead<'_> {
             self.buf.resize(READ_BUF, 0);
         }
         let want = left.min(self.buf.len() as u64) as usize;
-        let got = match self.src.read_at(self.at, &mut self.buf[..want]) {
-            Ok(got) => got,
-            Err(e) => return Err(Error::new(ErrorKind::Source(e)).with_offset(self.at)),
-        };
+        let got =
+            match crate::read::cursor::read_some_at(&*self.src, self.at, &mut self.buf[..want]) {
+                Ok(got) => got,
+                Err(e) => return Err(Error::new(ErrorKind::Source(e)).with_offset(self.at)),
+            };
         if got == 0 {
             return Err(Error::new(ErrorKind::Truncated)
                 .with_member(self.name)
@@ -392,16 +397,50 @@ impl RangeRead<'_> {
 pub(super) struct Polled<'a> {
     pub(super) cancel: Option<&'a AtomicBool>,
     pub(super) since: u64,
+    /// The flag a grower raises to preempt this member, where the member
+    /// decodes under the ledger of SPEC-API 8.4.1 item 8 (g); its
+    /// preemption points are every hand-off to the writer and every
+    /// output the decode reports, and at each the cancel flag is read
+    /// too.
+    pub(super) stop: Option<&'a AtomicBool>,
+    /// The member decodes again after preemption and has handed its
+    /// writer nothing yet (a test signal).
+    pub(super) silent: bool,
+}
+
+impl Polled<'_> {
+    #[inline]
+    fn point(&self) -> Result<()> {
+        if let Some(stop) = self.stop {
+            if stop.load(Ordering::Acquire)
+                || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                return Err(Error::new(ErrorKind::Cancelled));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Tally for Polled<'_> {
     fn output(&mut self, n: usize) -> Result<()> {
+        self.point()?;
         self.since += n as u64;
         if self.since >= TICK {
             self.since = 0;
             if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(Error::new(ErrorKind::Cancelled));
             }
+        }
+        Ok(())
+    }
+
+    fn before_hand_off(&mut self) -> Result<()> {
+        self.point()?;
+        if self.silent {
+            self.silent = false;
+            #[cfg(feature = "test-support")]
+            crate::probe::note_silent(-1);
         }
         Ok(())
     }

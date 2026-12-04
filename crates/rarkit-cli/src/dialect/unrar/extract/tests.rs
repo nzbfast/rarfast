@@ -1276,6 +1276,35 @@ fn the_next_volume_follows_both_naming_schemes() {
     assert_eq!(next_volume_name("arc.r00").as_deref(), Some("arc.r01"));
 }
 
+/// Past `.r99` the old scheme moves its LETTER on (SPEC-F 3.5.2): a set
+/// of the older container goes to `.s00` and never to `.r100`; a RAR 5
+/// set named the old way is looked for at `.r100` first and at `.s00`
+/// after. Until 19 Nov 2026 every set went to `.r100`, so a 127 volume
+/// set named `.s00` to `.s25` stopped at its 102nd volume (the 18 Nov
+/// sweep, item 6).
+#[test]
+fn the_old_names_move_their_letter_on_past_r99() {
+    let names = |path: &str, rar5: bool| next_volume_names(path, rar5);
+    assert_eq!(names("arc.r98", false), ["arc.r99"]);
+    assert_eq!(names("arc.r99", false), ["arc.s00"]);
+    assert_eq!(names("arc.r99", true), ["arc.r100", "arc.s00"]);
+    assert_eq!(names("arc.R99", false), ["arc.s00"]);
+    assert_eq!(names("arc.s00", false), ["arc.s01"]);
+    assert_eq!(names("arc.s25", true), ["arc.s26"]);
+    assert_eq!(names("arc.s99", false), ["arc.t00"]);
+    assert_eq!(names("arc.r100", true), ["arc.r101"]);
+    // After `.z99` the reference's next name is not settled: none is given.
+    assert!(names("arc.z99", false).is_empty());
+    assert!(names("arc.z99", true).is_empty());
+    // Not of the scheme: a later letter takes two digits only.
+    assert!(names("arc.s100", false).is_empty());
+    assert!(names("arc.q05", false).is_empty());
+    assert_eq!(first_volume_name("arc.s25").as_deref(), Some("arc.rar"));
+    assert_eq!(first_volume_name("arc.Z99").as_deref(), Some("arc.rar"));
+    assert_eq!(first_volume_name("arc.r100").as_deref(), Some("arc.rar"));
+    assert_eq!(first_volume_name("arc.s5"), None);
+}
+
 #[test]
 fn a_file_line_and_a_directory_line_end_in_the_columns_the_capture_recorded() {
     // The reference's own two shapes: `Creating    out` runs to
@@ -1608,6 +1637,7 @@ fn a_lone_stored_member_in_memory_is_read_wide() {
         one_plain_volume: true,
         in_memory: true,
         stated: false,
+        large: false,
     };
     let is = |ask: LoneWideAsk, members: &[Fact]| lone_wide_stored(ask, members.iter().copied());
     let lone: Fact = (false, 0, false, true, false, LONE_WIDE_FROM);
@@ -1693,6 +1723,100 @@ fn a_lone_stored_member_in_memory_is_read_wide() {
     assert_eq!(lone_wide_of(Some("Any")), LoneWide::Any);
     assert_eq!(lone_wide_of(Some("wide")), shipped);
     assert_eq!(LONE_WIDE_READ_AHEAD, 4 << 20);
+}
+
+/// THE LARGE RANGE of `lone_wide_stored` (18 Nov 2026): a lone stored
+/// member from a gibibyte to under 2 GiB is taken where the run's `large`
+/// term is open and nowhere else, every other condition of the rule still
+/// binding; it is read at 8 MiB, the range below at 4. Per system: macOS
+/// opens it on the rule's own terms (warm, by the cache term the rule
+/// already asks), Linux where the archive is cold, Windows and any other
+/// system never. Pure: no width, no memory.
+#[cfg(feature = "parallel")]
+#[test]
+fn a_large_lone_stored_member_is_read_wide_where_the_range_is_open() {
+    const M: u64 = 1 << 20;
+    const G: u64 = 1 << 30;
+    let ask = LoneWideAsk {
+        extract: true,
+        on: true,
+        one_plain_volume: true,
+        in_memory: true,
+        stated: false,
+        large: true,
+    };
+    let is = |ask: LoneWideAsk, size: u64| {
+        lone_wide_stored(ask, [(false, 0u8, false, true, false, size)].into_iter())
+    };
+    assert_eq!(LONE_WIDE_LARGE_UNDER, 2 * G);
+    for (size, taken) in [
+        (G - 1, LONE_WIDE_UNDER == G),
+        (G, true),
+        (1_137_604_758, true),
+        (2 * G - 1, true),
+        (2 * G, false),
+        (4 * G, false),
+    ] {
+        assert_eq!(is(ask, size), taken, "{size} bytes");
+        assert_eq!(
+            is(
+                LoneWideAsk {
+                    large: false,
+                    ..ask
+                },
+                size
+            ),
+            (LONE_WIDE_FROM..LONE_WIDE_UNDER).contains(&size),
+            "{size} bytes, the range shut"
+        );
+    }
+    // The rule's own conditions still bind a large member.
+    for refused in [
+        LoneWideAsk {
+            extract: false,
+            ..ask
+        },
+        LoneWideAsk { on: false, ..ask },
+        LoneWideAsk {
+            one_plain_volume: false,
+            ..ask
+        },
+        LoneWideAsk {
+            in_memory: false,
+            ..ask
+        },
+        LoneWideAsk {
+            stated: true,
+            ..ask
+        },
+    ] {
+        assert!(!is(refused, G));
+    }
+    for member in [
+        (false, 3, false, true, false, G),
+        (false, 0, true, true, false, G),
+        (false, 0, false, false, false, G),
+        (false, 0, false, true, true, G),
+    ] {
+        assert!(!lone_wide_stored(ask, [member].into_iter()));
+    }
+    // Eight readers from a gibibyte, four under it.
+    assert_eq!(lone_wide_read_ahead(64 * M), 4 * M);
+    assert_eq!(lone_wide_read_ahead(G - 1), 4 * M);
+    assert_eq!(lone_wide_read_ahead(G), 8 * M);
+    // Per system, and this build's own; the knob's words.
+    assert_eq!(lone_wide_large_on(true, false), LoneWideLarge::Open);
+    assert_eq!(lone_wide_large_on(false, true), LoneWideLarge::Cold);
+    assert_eq!(lone_wide_large_on(false, false), LoneWideLarge::Shut);
+    assert_eq!(
+        LONE_WIDE_LARGE,
+        lone_wide_large_on(cfg!(target_os = "macos"), cfg!(target_os = "linux"))
+    );
+    assert_eq!(lone_wide_large_of(None), LONE_WIDE_LARGE);
+    assert_eq!(lone_wide_large_of(Some(" On ")), LoneWideLarge::Open);
+    assert_eq!(lone_wide_large_of(Some("cold")), LoneWideLarge::Cold);
+    assert_eq!(lone_wide_large_of(Some("0")), LoneWideLarge::Shut);
+    assert_eq!(lone_wide_large_of(Some("wide")), LONE_WIDE_LARGE);
 }
 
 /// THE WINDOWS AND LINUX ARMS of `lone_wide_stored`: shipped on macOS,
@@ -1792,6 +1916,7 @@ fn the_windows_lone_write_rule() {
         one_plain_volume: true,
         in_memory: true,
         stated: false,
+        large: false,
     };
     let is = |ask: LoneWideAsk, members: &[Fact]| lone_written_stored(ask, members.iter().copied());
     let lone: Fact = (false, 0, false, true, false, 16 * M);

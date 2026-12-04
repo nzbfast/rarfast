@@ -39,6 +39,7 @@ use std::io::{BufRead as _, Write as _};
 use super::super::unrar::{self, Exit, Out};
 use super::args::Options;
 use super::lines::counter;
+use super::question::Question;
 
 /// The fresh end block the reference closes every fixed volume with: a
 /// RAR 5 end of archive whose flags say no volume follows (spec F).
@@ -70,6 +71,15 @@ pub(crate) fn repair(
     extract_path: Option<&str>,
     opts: &Options,
 ) -> Exit {
+    // The worker pool the library's recovery code runs on is sized from
+    // `-mt` before anything else, as a create sizes it, and a system that
+    // refuses its threads is answered here (until 11 Nov 2026 the pool was
+    // built at its first use, at the box's width, whatever `-mt` said).
+    if let Err(why) = crate::workers::configure(opts.shared.threads, crate::workers::Work::Read) {
+        out.complain(&why);
+        out.abort();
+        return Exit::OutOfMemory;
+    }
     let source = match std::fs::File::open(archive) {
         Ok(file) => file,
         Err(err) => {
@@ -166,15 +176,14 @@ pub(crate) fn repair(
         return rebuild(out, archive, &place("rebuilt."), walked.ok(), size, opts);
     };
 
-    let fixed = place("fixed.");
-    match may_write(out, &fixed, opts) {
-        Go::Write => {}
+    let fixed = match may_write(out, &place("fixed."), opts) {
+        Go::Write(name) => name,
         Go::Skip => {
             out.say("Done\n");
             return Exit::Clean;
         }
         Go::Abort(exit) => return exit,
-    }
+    };
 
     out.say(&format!("Analyzing file data{COUNTER_GAP}"));
     out.say(&analysis_ticks(&check));
@@ -307,15 +316,14 @@ pub(crate) fn repair(
             None => return stdin_failed(out),
         }
     }
-    let rebuilt = place("rebuilt.");
-    match may_write(out, &rebuilt, opts) {
-        Go::Write => {}
+    let rebuilt = match may_write(out, &place("rebuilt."), opts) {
+        Go::Write(name) => name,
         Go::Skip => {
             out.say("Done\n");
             return done;
         }
         Go::Abort(exit) => return exit,
-    }
+    };
     match rebuild_into(out, archive, &rebuilt, walked.ok(), size) {
         Exit::Clean => done,
         exit => exit,
@@ -597,7 +605,9 @@ fn destination(
 
 /// What to do about an output file.
 pub(super) enum Go {
-    Write,
+    /// Write, under this name: the one asked about, or the one typed to
+    /// the question's `r`.
+    Write(String),
     Skip,
     Abort(Exit),
 }
@@ -640,28 +650,30 @@ pub(super) fn free_name(output: &str, taken: impl Fn(&str) -> bool) -> Option<St
 /// Measured: `-o+` and `-y` overwrite; `-o-` skips, and the whole rest of
 /// the run is `Done`; with neither, the question goes to stderr and the
 /// answer is read from standard input, so `echo y |` overwrites.
+///
+/// The question is the tool's one ([`Question`]), with its answers: `q`
+/// ends the run, exit 255; `r` writes under a name read next; a line that
+/// is no answer asks again (measured on rar 7.23, 11 Nov 2026; until then
+/// all three were `n`, exit 0). Anything at the name is taken, a link
+/// that leads nowhere among them: it is asked about, and replaced as the
+/// link it is when the answer is yes (until then such a link counted as
+/// nothing there and was replaced unasked).
 pub(super) fn may_write(out: &Out, path: &str, opts: &Options) -> Go {
-    if !std::path::Path::new(path).exists() {
-        return Go::Write;
+    if !taken(path) {
+        return Go::Write(path.to_owned());
     }
-    match opts.shared.overwrite {
-        unrar::args::Overwrite::Always => return Go::Write,
-        unrar::args::Overwrite::Never => return Go::Skip,
+    let mut question = Question::new(out, opts);
+    let answered = match opts.shared.overwrite {
         // Under `-or` the path is a free one already (`free_name`); a
         // taken one here means every numbered name is taken too, and the
         // default rule answers.
-        unrar::args::Overwrite::Ask | unrar::args::Overwrite::Rename if opts.shared.assume_yes => {
-            return Go::Write
-        }
-        unrar::args::Overwrite::Ask | unrar::args::Overwrite::Rename => {}
-    }
-    out.warn(&format!(
-        "\n\nOverwrite {path}?\n[Y]es, [N]o, [A]ll, n[E]ver, [R]ename, [Q]uit "
-    ));
-    match answer() {
-        Some(reply) if reply.starts_with(['y', 'Y', 'a', 'A']) => Go::Write,
-        Some(_) => Go::Skip,
-        None => Go::Abort(stdin_failed(out)),
+        unrar::args::Overwrite::Rename => question.ask_unless_yes(path),
+        _ => question.answer(path),
+    };
+    match answered {
+        Ok(Some(name)) => Go::Write(name),
+        Ok(None) => Go::Skip,
+        Err(exit) => Go::Abort(exit),
     }
 }
 
@@ -902,15 +914,15 @@ fn rebuild(
     size: u64,
     opts: &Options,
 ) -> Exit {
-    match may_write(out, path, opts) {
-        Go::Write => {}
+    let path = match may_write(out, path, opts) {
+        Go::Write(name) => name,
         Go::Skip => {
             out.say("Done\n");
             return Exit::Clean;
         }
         Go::Abort(exit) => return exit,
-    }
-    rebuild_into(out, archive, path, walked, size)
+    };
+    rebuild_into(out, archive, &path, walked, size)
 }
 
 /// `rebuilt.<name>`: the volume up to its end block, one `Found` line per

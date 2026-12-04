@@ -989,6 +989,7 @@ impl Ahead {
         let handle = std::thread::Builder::new()
             .name("rarkit-h2-ahead".to_string())
             .spawn(move || {
+                super::tables::enter_tape_lane();
                 // THE CARRIED SET, lane local. A run's head replaces
                 // it from its own first block; a member behind the
                 // head reads it and may replace it; nothing else can

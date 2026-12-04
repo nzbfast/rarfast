@@ -189,6 +189,9 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             return Ok(());
         };
         match self.options.format {
+            WriteFormat::Rar5 if self.header_key.is_some() => {
+                return self.write_comment_enciphered(&comment);
+            }
             WriteFormat::Rar5 => {
                 let header = rar5::service_header(
                     SERVICE_COMMENT,
@@ -201,12 +204,74 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                 );
                 self.write_header(&header)?;
             }
+            WriteFormat::Rar4(_) if self.header_key.is_some() => {
+                return self.write_comment_enciphered_rar4(&comment);
+            }
             WriteFormat::Rar4(_) => {
                 let header = rar4::comment_sub_block(&comment, self.rar4_service_host());
                 self.write_header(&header)?;
             }
         }
         self.out.write(&comment)?;
+        Ok(())
+    }
+
+    /// A RAR 5 comment under header encryption, as reference rar 7.23
+    /// writes one under `-hp`: nothing after the archive encryption header
+    /// is readable without the password (spec G 3.12), the comment's DATA
+    /// included. Its block carries an encryption record with the check
+    /// flag alone, its data is the text zero padded to whole cipher
+    /// blocks, enciphered as a member's, and the unpacked size and the
+    /// CRC32 are the padded plaintext's: a reader shows the text up to
+    /// its first zero byte. The comment's vector is drawn before its
+    /// header's, as a member's is (spec G 3.13).
+    fn write_comment_enciphered(&mut self, comment: &[u8]) -> Result<()> {
+        let mut plain = comment.to_vec();
+        plain.resize(padded_len(plain.len() as u64) as usize, 0);
+        let Some(mut crypt) = MemberCrypt::new(&self.key, &mut self.draw)? else {
+            return Err(crate::write::options::refuse(
+                "header encryption without a password",
+            ));
+        };
+        let header = rar5::service_header_with(
+            SERVICE_COMMENT,
+            plain.len() as u64,
+            Some(crate::checksum::crc32(&plain)),
+            self.service_host(),
+            false,
+            None,
+            self.options.reserve,
+            crypt.fragment_record.as_deref(),
+        );
+        self.write_header(&header)?;
+        let mut sealed = Vec::with_capacity(plain.len());
+        crypt.push(&plain, &mut sealed)?;
+        self.out.write(&sealed)?;
+        Ok(())
+    }
+
+    /// The RAR 4 family's comment under header encryption: its sub block
+    /// enciphered as every block after the main header is, and its data
+    /// as an encrypted stored member's, under the archive's one salt and
+    /// key (spec K 3.6.5), so it draws nothing.
+    fn write_comment_enciphered_rar4(&mut self, comment: &[u8]) -> Result<()> {
+        let Some(mut crypt) = MemberCrypt::new(&self.key, &mut self.draw)? else {
+            return Err(crate::write::options::refuse(
+                "header encryption without a password",
+            ));
+        };
+        let Some(salt) = crypt.salt else {
+            return Err(crate::write::options::refuse(
+                "a RAR 4 comment without the archive's salt",
+            ));
+        };
+        let header = rar4::comment_sub_block_enciphered(comment, self.rar4_service_host(), salt);
+        self.write_header(&header)?;
+        let mut sealed = Vec::with_capacity(comment.len() + CIPHER_BLOCK);
+        crypt.push(comment, &mut sealed)?;
+        self.out.write(&sealed)?;
+        crypt.finish(&mut sealed)?;
+        self.out.write(&sealed)?;
         Ok(())
     }
 
@@ -264,22 +329,25 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         digest: Option<Digest>,
         scratch: &mut HeaderScratch,
     ) {
-        self.member_header_with(index, fragment, packed, digest, None, scratch)
+        self.member_header_with(index, fragment, packed, digest, false, scratch)
     }
 
-    /// The same, with a placeholder encryption record: the reference
-    /// layout works a header's LENGTH out before the member's
-    /// initialisation vector has been drawn, and the record is fixed
-    /// width, so a placeholder of the right length answers it.
+    /// The same, with placeholders for what the member's cipher will put
+    /// in its header when `planned_cipher` says it will have one and none
+    /// has been drawn yet: the reference layout and the volume budget
+    /// both work a header's LENGTH out before the member's initialisation
+    /// vector is drawn, and the RAR 5 record and the RAR 4 salt are fixed
+    /// width, so placeholders of the right length answer it.
     pub(super) fn member_header_with(
         &self,
         index: usize,
         fragment: Fragment,
         packed: u64,
         digest: Option<Digest>,
-        placeholder_record: Option<&[u8]>,
+        planned_cipher: bool,
         scratch: &mut HeaderScratch,
     ) {
+        let planned_cipher = planned_cipher && self.crypt.is_none();
         let member = &self.members[index];
         match self.options.format {
             WriteFormat::Rar5 => {
@@ -322,7 +390,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                             Fragment::First | Fragment::Middle => crypt.fragment_record.as_deref(),
                             Fragment::Whole | Fragment::Last => crypt.record.as_deref(),
                         })
-                        .or(placeholder_record),
+                        .or(planned_cipher.then_some(&RECORD_PLACEHOLDER[..])),
                     service_data: None,
                     service: false,
                 };
@@ -343,7 +411,11 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                     dictionary: rar4::dictionary_value(self.dictionary),
                     solid: self.member_solid,
                     fragment,
-                    salt: self.crypt.as_ref().and_then(|crypt| crypt.salt),
+                    salt: self
+                        .crypt
+                        .as_ref()
+                        .and_then(|crypt| crypt.salt)
+                        .or(planned_cipher.then_some([0; 8])),
                     sub_block: false,
                     skip_if_unknown: false,
                     after_name: &[],
@@ -371,14 +443,12 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
     /// asks for one and the member's data earns it (spec G 3.6.6).
     /// The copy this makes is the one allocation the quick-open block
     /// needs and it is per CACHED header, not per header: a member has
-    /// to carry more than `QUICK_OPEN_MIN_DATA` to earn one, and the
-    /// run's own header buffer is about to be overwritten by the next
-    /// member (spec G 3.6.6).
+    /// to carry more than `QUICK_OPEN_MIN_DATA` to earn one, unless
+    /// `-qo+` gives every member one, directories included, and the run's
+    /// own header buffer is about to be overwritten by the next member
+    /// (spec G 3.6.6).
     pub(super) fn cache_header(&mut self, _index: usize, at: u64, header: &[u8], data: u64) {
-        if !self.options.quick_open() {
-            return;
-        }
-        if data > QUICK_OPEN_MIN_DATA {
+        if self.options.quick_open_entry(data, QUICK_OPEN_MIN_DATA) {
             self.cached.push((at, header.to_vec()));
         }
     }
@@ -413,16 +483,25 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
 
         let mut at = main.len() as u64;
         if let Some(comment) = &self.options.comment {
-            let header = rar5::service_header(
+            // Under header encryption the comment is padded and carries a
+            // record (`write_comment_enciphered`).
+            let enciphered = self.header_key.is_some();
+            let len = if enciphered {
+                padded_len(comment.len() as u64)
+            } else {
+                comment.len() as u64
+            };
+            let header = rar5::service_header_with(
                 SERVICE_COMMENT,
-                comment.len() as u64,
+                len,
                 Some(0),
                 self.service_host(),
                 false,
                 None,
                 self.options.reserve,
+                enciphered.then_some(&RECORD_PLACEHOLDER[..]),
             );
-            at += header.len() as u64 + comment.len() as u64;
+            at += header.len() as u64 + len;
         }
 
         // Each cached header's entry length depends on its own length and
@@ -432,7 +511,8 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         let mut cached: Vec<(u64, usize)> = Vec::new();
         let mut scratch = HeaderScratch::default();
         for index in 0..self.members.len() {
-            let size = if self.members[index].is_directory {
+            let directory = self.members[index].is_directory;
+            let size = if directory {
                 0
             } else {
                 self.members[index].size
@@ -442,15 +522,19 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             } else {
                 size
             };
+            // A directory is given no cipher and so no encryption record
+            // (`Run::write_member`), so its planned header carries none
+            // either: counting one moved every offset after it (spec G
+            // 3.6.6 with 3.12).
             self.member_header_with(
                 index,
                 Fragment::Whole,
                 packed,
                 self.placeholder_digest(index),
-                self.key.encrypting().then_some(&RECORD_PLACEHOLDER[..]),
+                self.key.encrypting() && !directory,
                 &mut scratch,
             );
-            if quick_open && size > QUICK_OPEN_MIN_DATA {
+            if self.options.quick_open_entry(size, QUICK_OPEN_MIN_DATA) {
                 cached.push((at, scratch.bytes.len()));
             }
             at += scratch.bytes.len() as u64 + packed;
@@ -490,6 +574,21 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
 /// member earned an entry; the recovery record's offset whenever there is
 /// a record; both at the one reserved width; and no locator at all when
 /// neither is on (`-qo-` without `-rr`).
+///
+/// **An offset the reserved width cannot hold is written as 0**, which
+/// spec F 3.2.8 reads as "no such block here": a reader then finds the
+/// block by the header chain. The main header was measured at the
+/// reserved width and every later block planned behind it, so an offset
+/// laid down WIDER moved every one of those blocks a byte or two past
+/// where the locator, the quick-open entries and the recovery record had
+/// put them (the sweep of 19 Nov 2026, WRITE-2: `rar t` and `unrar t`
+/// both refused the archive). The width rule (spec G 3.6.3) counts the
+/// members and not the comment, so only a comment far longer than the
+/// members gets here; rar 7.23 keeps at most 262,144 bytes of a comment
+/// (measured 19 Nov 2026, macOS arm64) and never does, while the library
+/// takes a comment of what memory admits (spec G 4). The default
+/// layout's locator answers the same case the same way
+/// (`Run::write_default_locator`).
 pub(super) fn reference_locator(
     reserve: usize,
     quick_open: bool,
@@ -497,9 +596,14 @@ pub(super) fn reference_locator(
     quick_open_offset: Option<u64>,
     recovery_offset: Option<u64>,
 ) -> Option<rar5::Locator> {
+    let fits = |offset: Option<u64>| {
+        offset
+            .filter(|&offset| rar5::vint_width_of(offset) <= reserve)
+            .unwrap_or(0)
+    };
     (quick_open || recovery).then(|| rar5::Locator {
-        quick_open: quick_open.then(|| (quick_open_offset.unwrap_or(0), reserve)),
-        recovery: recovery.then(|| (recovery_offset.unwrap_or(0), reserve)),
+        quick_open: quick_open.then(|| (fits(quick_open_offset), reserve)),
+        recovery: recovery.then(|| (fits(recovery_offset), reserve)),
     })
 }
 

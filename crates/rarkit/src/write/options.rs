@@ -121,6 +121,8 @@ pub(crate) const COPY_CHUNK: usize = 1 << 20;
 pub(crate) struct Resolved {
     pub(crate) format: WriteFormat,
     pub(crate) layout: Layout,
+    /// [`WriteOptions::quick_open_every_member`].
+    pub(crate) quick_open_every_member: bool,
     /// The widths the layout asks for.
     pub(crate) reserve: Reserve,
     /// 0 stored, 1 to 5 the levels of the same number.
@@ -222,6 +224,13 @@ impl Resolved {
         matches!(self.layout, Layout::Reference { quick_open: true })
     }
 
+    /// Whether a member whose data area is `data` bytes earns a
+    /// quick-open entry: over 4,096 bytes, or any member at all under
+    /// [`WriteOptions::quick_open_every_member`] (spec G 3.6.6).
+    pub(crate) fn quick_open_entry(&self, data: u64, min_data: u64) -> bool {
+        self.quick_open() && (self.quick_open_every_member || data > min_data)
+    }
+
     /// Whether the layout is the reference one at all.
     pub(crate) fn reference_layout(&self) -> bool {
         matches!(self.layout, Layout::Reference { .. })
@@ -301,6 +310,7 @@ pub(crate) fn resolve(options: WriteOptions) -> Result<Resolved> {
         comment,
         lock,
         layout,
+        quick_open_every_member,
         entropy,
         memory,
         refuse_over_ceiling,
@@ -525,6 +535,7 @@ pub(crate) fn resolve(options: WriteOptions) -> Result<Resolved> {
     Ok(Resolved {
         format,
         layout,
+        quick_open_every_member,
         reserve,
         method: level,
         dictionary,

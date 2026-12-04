@@ -197,8 +197,16 @@ impl Run<'_> {
         let there = found.as_ref().map_or(0, fs::Metadata::len);
         let since = found
             .and_then(|meta| meta.modified().ok())
-            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map(|d| super::time::short(i64::try_from(d.as_secs()).unwrap_or(i64::MAX), false));
+            .map(|at| match at.duration_since(SystemTime::UNIX_EPOCH) {
+                Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                // Before 1970: the second it falls in, counted down.
+                Err(before) => {
+                    let d = before.duration();
+                    let whole = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+                    -whole - i64::from(d.subsec_nanos() != 0)
+                }
+            })
+            .map(|seconds| super::time::short(seconds, false));
         let blank = || " ".repeat(16);
         let stored = member
             .mtime

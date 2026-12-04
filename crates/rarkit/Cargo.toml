@@ -1,6 +1,6 @@
 [package]
 name = "rarkit"
-version = "0.9.0"
+version = "1.0.0"
 description = "Reading, extracting, writing and repairing RAR archives."
 # 2021, not the workspace default: the carried code is 2021 code, and an
 # edition change would reject some of it for reasons that are not its own.
@@ -107,8 +107,10 @@ h2-locality-census = []
 # 2026 that cost 24 percent of `rar5_text_64m_m5_md128k`'s wall and 17
 # percent of `rar5_code_32m_m3`'s, while the three `_serial` rows,
 # which never enter that loop, did not move. Behind its own feature
-# the gate binary compiles the shipped walk and nothing else.
-h2-apply-arms = []
+# the gate binary compiles the shipped walk and nothing else. The arms
+# read their dials from `probe`, which `test-support` carries, so the
+# feature turns it on: alone it did not build.
+h2-apply-arms = ["test-support"]
 # THE NARROW LANE'S INSTRUMENT (`lz20::lane_ref`), a wide reference for the
 # RAR 2.0 multimedia predictor beside the shipped model. It is a feature OF
 # ITS OWN, and not part of `test-support` or `bench-internals`, for the
@@ -314,9 +316,14 @@ read-depth-knob = []
 # under the measured-arm rule; no shipped build and no gate binary turns
 # it on, and it reads no environment.
 lane-census = []
+# THE SIXTEEN-CODE PACKET'S CONTROL ARM (aarch64): `RARKIT_NEON_LITERALS=0`
+# turns the literal batch's packet off (`rar5_lz::tape::packet`), so one
+# binary is both arms of a count. A feature of its own, like the other count
+# knobs; no shipped build, gate binary or `make ci` target enables it.
+neon-literals-knob = []
 
 # THE x86 WIDE-VECTOR KERNELS' FORM KNOB:
-# `RARKIT_X86_CRC` (and the
+# `RARKIT_X86_CRC`, `RARKIT_X86_LITERALS` (and the
 # other kernels' variables as they land) choose a kernel FORM inside one
 # binary for a count, in place of run-time detection. A feature OF ITS
 # OWN under the measured-arm rule: no shipped build and no gate binary

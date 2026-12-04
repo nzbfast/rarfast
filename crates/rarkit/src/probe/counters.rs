@@ -129,25 +129,90 @@ pub(super) static LANES_NOW: std::sync::atomic::AtomicUsize =
 pub(super) static LANES_PEAK: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// A tape lane is alive for as long as this lives.
+/// A tape lane is alive for as long as this lives. It counts in the
+/// process-wide mark and in the [`lanes_of`] scope of the thread that
+/// started its decode, when there is one.
 #[cfg(all(feature = "parallel", feature = "h2-probes"))]
-pub(crate) struct LaneGuard;
+pub(crate) struct LaneGuard(Option<std::sync::Arc<LaneScope>>);
 
 #[cfg(all(feature = "parallel", feature = "h2-probes"))]
 impl LaneGuard {
-    pub(crate) fn enter() -> LaneGuard {
+    /// `scope` is [`lane_scope`] as the SPAWNING thread read it: a lane
+    /// runs on a thread of its own, which has no scope.
+    pub(crate) fn enter(scope: Option<std::sync::Arc<LaneScope>>) -> LaneGuard {
         use std::sync::atomic::Ordering;
         let now = LANES_NOW.fetch_add(1, Ordering::Relaxed) + 1;
         LANES_PEAK.fetch_max(now, Ordering::Relaxed);
-        LaneGuard
+        if let Some(scope) = &scope {
+            let now = scope.now.fetch_add(1, Ordering::Relaxed) + 1;
+            scope.peak.fetch_max(now, Ordering::Relaxed);
+        }
+        LaneGuard(scope)
     }
 }
 
 #[cfg(all(feature = "parallel", feature = "h2-probes"))]
 impl Drop for LaneGuard {
     fn drop(&mut self) {
-        LANES_NOW.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering;
+        LANES_NOW.fetch_sub(1, Ordering::Relaxed);
+        if let Some(scope) = &self.0 {
+            scope.now.fetch_sub(1, Ordering::Relaxed);
+        }
     }
+}
+
+/// The lanes of the decodes ONE thread started, alive now and at most.
+#[cfg(all(feature = "parallel", feature = "h2-probes"))]
+#[derive(Default)]
+pub(crate) struct LaneScope {
+    now: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(all(feature = "parallel", feature = "h2-probes"))]
+thread_local! {
+    static LANE_SCOPE: std::cell::RefCell<Option<std::sync::Arc<LaneScope>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// This thread's [`lanes_of`] scope, for a decode to hand its lanes.
+#[cfg(all(feature = "parallel", feature = "h2-probes"))]
+pub(crate) fn lane_scope() -> Option<std::sync::Arc<LaneScope>> {
+    LANE_SCOPE
+        .try_with(|scope| scope.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+/// Run `work` on this thread and answer, beside its result, the most tape
+/// lanes the decodes IT started had alive at once.
+///
+/// Unlike [`peak_lanes`], another thread's decodes never land in this
+/// reading, so a test needs no lock to take it: the lib tests run on
+/// several threads, and a neighbour spreading a decode over lanes moved
+/// the process-wide mark in every window a reading was taken in. Zero
+/// without `h2-probes`, which is what counts lanes at all.
+#[cfg(all(feature = "parallel", feature = "h2-probes"))]
+pub fn lanes_of<R>(work: impl FnOnce() -> R) -> (R, usize) {
+    struct Restore(Option<std::sync::Arc<LaneScope>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            let _ = LANE_SCOPE.try_with(|scope| *scope.borrow_mut() = previous);
+        }
+    }
+    let scope = std::sync::Arc::new(LaneScope::default());
+    let previous = LANE_SCOPE.with(|slot| slot.replace(Some(scope.clone())));
+    let _restore = Restore(previous);
+    let out = work();
+    (out, scope.peak.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`lanes_of`] where nothing counts lanes: zero.
+#[cfg(all(feature = "parallel", not(feature = "h2-probes")))]
+pub fn lanes_of<R>(work: impl FnOnce() -> R) -> (R, usize) {
+    (work(), 0)
 }
 
 /// The most tape lanes alive at once since [`reset_peak_lanes`].
@@ -425,4 +490,160 @@ pub fn reset_peak_members() {
         MEMBERS_NOW.load(std::sync::atomic::Ordering::Relaxed),
         std::sync::atomic::Ordering::Relaxed,
     );
+}
+
+/// A growing text model in a pool, under SPEC-API 8.4.1 item 8 (g):
+/// what the operation's ledger did since [`reset_growth`]. PROCESS-wide,
+/// as [`peak_members`] is; members are named by their place in archive
+/// order among the members the pool dispatched.
+struct Growth {
+    /// The members that took a growth, in the order they took it.
+    grew: Vec<u64>,
+    /// The members preempted, once for each time.
+    preempted: Vec<u64>,
+    /// Whether the pool dropped to the floor.
+    floor: bool,
+}
+
+static GROWTH: std::sync::Mutex<Growth> = std::sync::Mutex::new(Growth {
+    grew: Vec::new(),
+    preempted: Vec::new(),
+    floor: false,
+});
+
+/// Growers waiting for room, members parked and members in their silent
+/// stretch (decoding again, short of what their sink was handed), this
+/// instant.
+static GROWERS_WAITING: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static PARKED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Growers waiting for an idle worker to drop what it keeps, this instant.
+static DROPS_AWAITED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static SILENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn growth() -> std::sync::MutexGuard<'static, Growth> {
+    GROWTH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Forget what the ledger did.
+pub fn reset_growth() {
+    let mut growth = growth();
+    growth.grew.clear();
+    growth.preempted.clear();
+    growth.floor = false;
+    RETURNS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How many growths members have taken.
+pub fn growths() -> usize {
+    growth().grew.len()
+}
+
+/// Whether the member at `order` has taken a growth.
+pub fn grew(order: u64) -> bool {
+    growth().grew.contains(&order)
+}
+
+/// How many times a member was preempted.
+pub fn preemptions() -> usize {
+    growth().preempted.len()
+}
+
+/// Whether any member was preempted more than once.
+pub fn preempted_twice() -> bool {
+    let growth = growth();
+    let mut seen = growth.preempted.clone();
+    seen.sort_unstable();
+    seen.windows(2).any(|w| w[0] == w[1])
+}
+
+/// Whether the pool dropped to the floor.
+pub fn dropped_to_floor() -> bool {
+    growth().floor
+}
+
+/// How many growers wait for room this instant.
+pub fn growers_waiting() -> usize {
+    GROWERS_WAITING
+        .load(std::sync::atomic::Ordering::SeqCst)
+        .max(0) as usize
+}
+
+/// How many growers wait, this instant, for an idle worker to drop what
+/// it keeps for a later member (SPEC-API 8.4.1 item 8 (g) step 2).
+pub fn drops_awaited() -> usize {
+    DROPS_AWAITED
+        .load(std::sync::atomic::Ordering::SeqCst)
+        .max(0) as usize
+}
+
+/// How many preempted members are parked this instant.
+pub fn parked_now() -> usize {
+    PARKED.load(std::sync::atomic::Ordering::SeqCst).max(0) as usize
+}
+
+/// How many returned members are in their silent stretch this instant.
+pub fn silent_now() -> usize {
+    SILENT.load(std::sync::atomic::Ordering::SeqCst).max(0) as usize
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn note_growth(order: u64) {
+    growth().grew.push(order);
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn note_floor() {
+    growth().floor = true;
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn note_preempted(order: u64) {
+    growth().preempted.push(order);
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn note_grower_waiting(delta: isize) {
+    GROWERS_WAITING.fetch_add(delta, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn note_drop_awaited(delta: isize) {
+    DROPS_AWAITED.fetch_add(delta, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn note_parked(delta: isize) {
+    PARKED.fetch_add(delta, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn note_silent(delta: isize) {
+    SILENT.fetch_add(delta, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Parked members that returned to decode again.
+static RETURNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Hold a returned member at the start of its silent stretch while set.
+static HOLD_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How many parked members have returned since [`reset_growth`].
+pub fn returns() -> usize {
+    RETURNS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// While `hold`, a member that returns from preemption waits at the start
+/// of its silent stretch (or until the operation is cancelled).
+pub fn set_hold_silent(hold: bool) {
+    HOLD_SILENT.store(hold, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn note_returned() {
+    RETURNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn holding_silent() -> bool {
+    HOLD_SILENT.load(std::sync::atomic::Ordering::SeqCst)
 }

@@ -658,22 +658,24 @@ impl RingOut<'_> {
 
     /// Hand the buffer being filled over, if it holds anything.
     fn hand_over(&mut self) -> io::Result<()> {
-        let Some(slab) = self.current.take() else {
+        let Some(slab) = self.current.as_ref() else {
             return Ok(());
         };
-        let mut slab = slab;
         let held = slab.buf.len() - slab.at;
         if held == 0 {
-            self.current = Some(slab);
             return Ok(());
         }
+        // Refused while the buffer is still in hand, so it travels back to
+        // the operation's scratch with the rest (`leftovers`) and is not
+        // dropped: an error path flushes too.
+        if self.stop.raised() {
+            return Err(stopped());
+        }
+        let mut slab = self.current.take().expect("checked above");
         // A coalescing deliver unit records no boundaries as it fills, so
         // the whole buffer is one write on the other side.
         if slab.marks.is_empty() {
             slab.marks.push(held as u64);
-        }
-        if self.stop.raised() {
-            return Err(stopped());
         }
         if self.full.send(slab).is_err() {
             return Err(stopped());
@@ -994,10 +996,22 @@ pub(crate) fn overlapped<V: Volumes, W: Write, P: Progress>(
                 // that owns them, and the member travels back with no
                 // output at all - `retarget` gives it the caller's own
                 // writer on the other side.
-                let ran = ran.and_then(|()| match &mut member.out {
-                    Some(Out::Write(w)) => Ok(w.flush()?),
+                //
+                // FLUSHED ON AN ERROR TOO (1 Dec 2026). The bytes in that
+                // buffer were decoded before the fault and were counted
+                // as written; holding them back made what a failed member
+                // delivered depend on the ring's size, so on the width
+                // and the read-ahead, where the sequential path delivers
+                // every one of them (spec F 3.7.7 B2: a source that ends
+                // inside a clear member delivers every byte it gave,
+                // whatever the means). The member's own error still wins
+                // over the flush's; a buffer the deliver unit has refused
+                // is not offered again (`hand_over` reads the stop flag).
+                let flushed = match &mut member.out {
+                    Some(Out::Write(w)) => w.flush(),
                     _ => Ok(()),
-                });
+                };
+                let ran = ran.and(flushed.map_err(Error::from));
                 // The ring's SENDER goes here, which is what ends the
                 // deliver loop; its RECEIVER and the buffer in hand travel
                 // back through the join, so every slab the deliver unit
@@ -1106,6 +1120,14 @@ pub(crate) fn overlapped<V: Volumes, W: Write, P: Progress>(
                 Some(e) => {
                     member.written = delivered;
                     Err(e)
+                }
+                // A member that failed on its own reports what reached the
+                // writer too, and never what the source unit decoded
+                // (SPEC-API 4.4, `MemberOutcome::bytes`; 8.4.1: the bytes
+                // delivered before a failure are counted).
+                None if ran.is_err() => {
+                    member.written = delivered;
+                    ran
                 }
                 None => ran,
             };

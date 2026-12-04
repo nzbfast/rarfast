@@ -46,7 +46,10 @@ pub(crate) const K_512: [u64; 2] = [0x1_5444_2bd4, 0x1_c6e4_1596];
 pub(crate) const K_1024: [u64; 2] = [0x1_e88e_f372, 0x1_4a7f_e880];
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn supported() -> bool {
+    // Every feature the kernels enable: `aes` as well as `pmull`, which
+    // are reported separately (NEON is baseline on aarch64).
     std::arch::is_aarch64_feature_detected!("pmull")
+        && std::arch::is_aarch64_feature_detected!("aes")
         && std::arch::is_aarch64_feature_detected!("crc")
         && std::arch::is_aarch64_feature_detected!("sha3")
 }

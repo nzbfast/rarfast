@@ -2,6 +2,7 @@
 //! run has one, and the read ahead of the writing thread.
 
 use super::*;
+use crate::write::store::pull;
 
 impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
     // ---- the worker team (a non-solid set of many members) --------------
@@ -56,12 +57,131 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             return Ok(());
         };
         let mut over = [0u8; 1];
-        match reader.read(&mut over) {
+        match pull(reader, &mut over) {
             Ok(0) => Ok(()),
             Ok(_) => Err(Error::new(ErrorKind::Corrupt(Corruption::PayloadLength))
                 .with_member(self.members[index].name)),
             Err(error) => Err(Error::from(error)),
         }
+    }
+
+    /// Whether member `index`, about to be copied, is READ TWICE (spec G
+    /// 3.7.2): a stored member from a reader, whose
+    /// checksum the caller did not state and is not known before its
+    /// bytes pass, written where its header cannot be patched. Held, it
+    /// was held whole: the bytes after a placeholder header waited in
+    /// memory for the correction (`Out::begin_hold`). Its checksum is now
+    /// taken from the bytes first, and the bytes copied second.
+    ///
+    /// Not a chain's member: chains run only over an output that patches
+    /// (`Run::choose_chains`).
+    pub(super) fn reads_twice(&self, index: usize) -> bool {
+        !self.out.can_patch()
+            && self.packed.is_empty()
+            && self.declared_crc32(index).is_none()
+            && matches!(self.members[index].payload, Payload::Reader { .. })
+            && self.chain_now.is_none()
+            && !self
+                .chains
+                .front()
+                .is_some_and(|chain| chain.index == index)
+    }
+
+    /// Makes member `index`'s source one that can seek, for a member read
+    /// twice ([`Run::reads_twice`]): a source the caller gave that seeks
+    /// is kept; any other is copied whole, `size` bytes, to a temporary
+    /// file ([`Spill`]), its end checked as the copy would have checked
+    /// it, and read from there. Never to memory: what passes is one copy
+    /// buffer at a time, and the file's length is the report's
+    /// `spilled_bytes`.
+    pub(super) fn spill_unless_seekable(&mut self, index: usize, size: u64) -> Result<()> {
+        let Payload::Reader { reader, .. } = &self.members[index].payload else {
+            return Ok(());
+        };
+        if reader.seeks() {
+            return Ok(());
+        }
+        let mut spill = Spill::create()?;
+        let name = self.members[index].name;
+        let Run {
+            members,
+            buffer,
+            prefix,
+            ..
+        } = self;
+        let Payload::Reader { reader, .. } = &mut members[index].payload else {
+            unreachable!("matched above")
+        };
+        let mut left = size;
+        while left > 0 {
+            let want = left.min(buffer.len() as u64) as usize;
+            let read = prefix
+                .read(index, &mut **reader, &mut buffer[..want])
+                .map_err(|error| Error::from(error).with_member(name))?;
+            if read == 0 {
+                return Err(Error::new(ErrorKind::Truncated).with_member(name));
+            }
+            spill.write(&buffer[..read])?;
+            left -= read as u64;
+        }
+        // The caller's reader ends where it declared (spec G 3.7.2),
+        // asked here because the file stands in for it from now on.
+        let mut over = [0u8; 1];
+        match pull(&mut **reader, &mut over) {
+            Ok(0) => {}
+            Ok(_) => {
+                return Err(
+                    Error::new(ErrorKind::Corrupt(Corruption::PayloadLength)).with_member(name)
+                )
+            }
+            Err(error) => return Err(Error::from(error).with_member(name)),
+        }
+        spill.rewind()?;
+        *reader = Source::Spill(spill);
+        self.spilled = self.spilled.max(size);
+        Ok(())
+    }
+
+    /// Feeds `running`, and `also` where given, the next `len` bytes of
+    /// member `index` and gives them back: the held head's without
+    /// serving them (`Prefix::peek`), the source's by reading and then
+    /// seeking back, so the copy after it reads the same bytes again. For
+    /// a member read twice ([`Run::reads_twice`]), whose source seeks.
+    pub(super) fn peek_digest(
+        &mut self,
+        index: usize,
+        len: u64,
+        running: &mut Running,
+        mut also: Option<&mut Running>,
+    ) -> Result<()> {
+        let name = self.members[index].name;
+        let from_head = self.prefix.peek(index, len, |bytes| {
+            running.update(bytes);
+            if let Some(also) = also.as_deref_mut() {
+                also.update(bytes);
+            }
+        });
+        let Run {
+            members, buffer, ..
+        } = self;
+        let Payload::Reader { reader, .. } = &mut members[index].payload else {
+            unreachable!("a member read twice is a reader's")
+        };
+        let mut read = 0u64;
+        while from_head + read < len {
+            let want = (len - from_head - read).min(buffer.len() as u64) as usize;
+            let got = pull(&mut **reader, &mut buffer[..want])
+                .map_err(|error| Error::from(error).with_member(name))?;
+            if got == 0 {
+                return Err(Error::new(ErrorKind::Truncated).with_member(name));
+            }
+            running.update(&buffer[..got]);
+            if let Some(also) = also.as_deref_mut() {
+                also.update(&buffer[..got]);
+            }
+            read += got as u64;
+        }
+        reader.back(read).map_err(|error| error.with_member(name))
     }
 
     /// The CRC32 of a small STORED reader member, taken before its header
@@ -85,8 +205,8 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
     /// seek (it holds its bytes instead, which `WriteReport` states), a
     /// volume set (where a member may be cut into fragments), a caller's
     /// stated CRC32 (checked against the bytes as they pass), a member a
-    /// chain enciphers ahead, and BLAKE2sp (whose digest is built for the
-    /// helper budget, not counted here).
+    /// chain enciphers ahead. A BLAKE2sp member is hashed one-shot, at the
+    /// threads `Run::copy_digest_threads` leaves.
     pub(super) fn digest_before_header(
         &mut self,
         index: usize,
@@ -97,7 +217,6 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             || !self.packed.is_empty()
             || !self.out.can_patch()
             || self.options.volume_set()
-            || self.options.checksum != ChecksumKind::Crc32
             || self.declared_crc32(index).is_some()
             || self.chain_now.is_some()
             || self
@@ -129,10 +248,18 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
             }
             filled += read;
         }
-        let mut digest = self.copy_digest();
-        digest.update(&self.buffer[..size as usize]);
+        let span = &self.buffer[..size as usize];
+        // One shot over bytes in hand: a BLAKE2sp member never builds a
+        // streaming state (and its heap stage) for a span this small.
+        let digest = if self.options.checksum == ChecksumKind::Crc32 {
+            let mut digest = self.copy_digest();
+            digest.update(span);
+            digest.finish()
+        } else {
+            slice_digest(span, self.options.checksum, self.copy_digest_threads())
+        };
         self.buffered = Some(index);
-        Ok(Some(digest.finish()))
+        Ok(Some(digest))
     }
 
     /// Copies `len` bytes of member `index` from offset `at`, through the
@@ -146,7 +273,6 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
         index: usize,
         at: u64,
         len: u64,
-        total: u64,
         fragment: Option<&mut Running>,
         whole: Option<&mut Running>,
     ) -> Result<()> {
@@ -268,16 +394,29 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                     std::thread::scope(|scope| -> Result<()> {
                         #[cfg(test)]
                         let census = HELPERS.with(std::sync::Arc::clone);
-                        let hasher = scope.spawn(move || {
-                            #[cfg(test)]
-                            let _live = Live::enter(&census);
+                        let hash = move |(fragment, whole): (
+                            Option<&mut Running>,
+                            Option<&mut Running>,
+                        )| {
                             if let Some(fragment) = fragment {
                                 fragment.update(span);
                             }
                             if let Some(whole) = whole {
                                 whole.update(span);
                             }
-                        });
+                        };
+                        // A host that will not start the thread has the
+                        // digest taken here, before the copy: the same
+                        // bytes in the same order (SPEC-API 7.2: a helper
+                        // is a ceiling, never a demand).
+                        let hasher =
+                            crate::threads::scoped_with(scope, (fragment, whole), move |state| {
+                                #[cfg(test)]
+                                let _live = Live::enter(&census);
+                                hash(state)
+                            })
+                            .map_err(hash)
+                            .ok();
                         let mut written: Result<()> = Ok(());
                         for chunk in span.chunks(COPY_CHUNK) {
                             written = match crypt {
@@ -297,7 +436,7 @@ impl<'a, 'p, V: VolumeSource, P: Progress> Run<'a, 'p, V, P> {
                         // Joined on every path, the error one included: the
                         // digest's state is the caller's and must not be
                         // left half fed by a thread still running.
-                        if let Err(panic) = hasher.join() {
+                        if let Some(Err(panic)) = hasher.map(|h| h.join()) {
                             std::panic::resume_unwind(panic);
                         }
                         written
@@ -499,7 +638,7 @@ pub(super) type Filled = Result<Chunk>;
 pub(super) fn fill(reader: &mut (dyn Read + Send), buffer: &mut [u8]) -> Result<()> {
     let mut filled = 0;
     while filled < buffer.len() {
-        match reader.read(&mut buffer[filled..]) {
+        match pull(reader, &mut buffer[filled..]) {
             Ok(0) => return Err(Error::new(ErrorKind::Truncated)),
             Ok(read) => filled += read,
             Err(error) => return Err(Error::from(error)),
@@ -582,7 +721,19 @@ pub(super) fn read_ahead(
     }
     let mut buffers = pool.drain(..);
     let (empty_tx, empty_rx) = mpsc::channel::<Vec<u8>>();
-    for buffer in buffers.by_ref().take(plain_depth) {
+    for mut buffer in buffers.by_ref().take(plain_depth) {
+        // **Every plaintext buffer starts the span a whole chunk long.**
+        // The reading sizes each read by the buffer's LENGTH, and the
+        // pool comes back from the last span in no fixed order: a buffer
+        // that was a ciphertext buffer there was cut by the cipher to the
+        // whole blocks of its last chunk (`MemberCrypt::push`), which is
+        // no bytes at all after a tail of 1 to 15. Read into as it came,
+        // such a buffer read nothing, the cipher stage cut the next one to
+        // nothing as well, and the copy spun at full speed for ever with
+        // one helper (the sweep of 19 Nov 2026, WRITE-1). Full-length
+        // buffers cost nothing here: `resize` to the length a buffer
+        // already has does no work.
+        buffer.resize(READ_AHEAD_CHUNK, 0);
         // The receiver is alive until every stage has ended.
         let _ = empty_tx.send(buffer);
     }
@@ -598,18 +749,23 @@ pub(super) fn read_ahead(
         // the sender of the stage after it.
         let (full_tx, full_rx) = mpsc::sync_channel::<Filled>(plain_depth);
 
-        // The cipher stage, last before this thread.
+        // The cipher stage, last before this thread. A host that will not
+        // start its thread has this thread encipher each chunk as it
+        // takes it (`inline_cipher`): the same chain over the same bytes
+        // in the same order (SPEC-API 7.2: a helper is a ceiling).
         let mut cipher_input = None;
-        let cipher_thread = cipher.map(|mut work| {
+        let mut inline_cipher = None;
+        let cipher_thread = cipher.and_then(|work| {
             let (in_tx, in_rx) = mpsc::sync_channel::<Filled>(plain_depth);
-            cipher_input = Some(in_tx);
             let out = full_tx.clone();
             let back = empty_tx.clone();
             #[cfg(test)]
             let census = std::sync::Arc::clone(&census);
-            scope.spawn(move || {
+            let state = (work, in_rx, out, back, cipher_empty_rx);
+            let started = crate::threads::scoped_with(scope, state, move |state| {
                 #[cfg(test)]
                 let _live = Live::enter(&census);
+                let (mut work, in_rx, out, back, cipher_empty_rx) = state;
                 for item in in_rx {
                     let chunk = match item {
                         Ok(chunk) => chunk,
@@ -639,7 +795,17 @@ pub(super) fn read_ahead(
                     }
                 }
                 cipher_empty_rx
-            })
+            });
+            match started {
+                Ok(thread) => {
+                    cipher_input = Some(in_tx);
+                    Some(thread)
+                }
+                Err((work, _, _, _, free)) => {
+                    inline_cipher = Some((work, free));
+                    None
+                }
+            }
         });
         // Where plaintext goes once it is read and hashed.
         let after_plain = cipher_input.unwrap_or_else(|| full_tx.clone());
@@ -651,9 +817,10 @@ pub(super) fn read_ahead(
             let out = after_plain.clone();
             #[cfg(test)]
             let census = std::sync::Arc::clone(&census);
-            let thread = scope.spawn(move || {
+            let started = crate::threads::scoped_with(scope, (mid_rx, second, out), move |state| {
                 #[cfg(test)]
                 let _live = Live::enter(&census);
+                let (mid_rx, second, out) = state;
                 for item in mid_rx {
                     if let Ok(chunk) = &item {
                         second.update(&chunk.buffer[..chunk.len]);
@@ -663,7 +830,12 @@ pub(super) fn read_ahead(
                     }
                 }
             });
-            (mid_tx, Some(thread), None)
+            match started {
+                Ok(thread) => (mid_tx, Some(thread), None),
+                // Refused: the digest is the reading's, as it is when the
+                // plan gives it no stage.
+                Err((_, second, _)) => (after_plain.clone(), None, Some(second)),
+            }
         } else {
             (after_plain.clone(), None, second)
         };
@@ -672,13 +844,13 @@ pub(super) fn read_ahead(
         // The reading stage, or nothing when this thread reads.
         let mut local = None;
         let reader_thread = if stages.reader {
-            let forward = to_digest;
             #[cfg(test)]
             let census = std::sync::Arc::clone(&census);
-            Some(scope.spawn(move || {
+            let state = (to_digest, empty_rx, reader, first, reader_second);
+            let started = crate::threads::scoped_with(scope, state, move |state| {
                 #[cfg(test)]
                 let _live = Live::enter(&census);
-                let (mut first, mut second) = (first, reader_second);
+                let (forward, empty_rx, reader, mut first, mut second) = state;
                 let mut left = len;
                 while left > 0 {
                     let Ok(mut buffer) = empty_rx.recv() else {
@@ -706,7 +878,15 @@ pub(super) fn read_ahead(
                     }
                 }
                 empty_rx
-            }))
+            });
+            match started {
+                Ok(thread) => Some(thread),
+                // Refused: this thread reads, as it does at one helper.
+                Err(state) => {
+                    local = Some(state);
+                    None
+                }
+            }
         } else {
             local = Some((to_digest, empty_rx, reader, first, reader_second));
             None
@@ -750,10 +930,24 @@ pub(super) fn read_ahead(
                 }
             }
             match full_rx.recv() {
+                Ok(Ok(chunk)) if inline_cipher.is_some() => {
+                    // The cipher stage was refused: the chunk is
+                    // plaintext, enciphered here.
+                    let (work, free) = inline_cipher.as_mut().expect("checked");
+                    let mut into = free.try_recv().unwrap_or_default();
+                    outcome = encipher(work, &chunk.buffer[..chunk.len], &mut into)
+                        .and_then(|()| sink(&into, chunk.plain));
+                    done += chunk.plain as u64;
+                    let _ = cipher_empty_tx.send(into);
+                    let _ = empty_tx.send(chunk.buffer);
+                    if outcome.is_err() {
+                        break;
+                    }
+                }
                 Ok(Ok(chunk)) => {
                     outcome = sink(&chunk.buffer[..chunk.len], chunk.plain);
                     done += chunk.plain as u64;
-                    let _ = if stages.cipher {
+                    let _ = if cipher_thread.is_some() {
                         cipher_empty_tx.send(chunk.buffer)
                     } else {
                         empty_tx.send(chunk.buffer)
@@ -805,6 +999,9 @@ pub(super) fn read_ahead(
             }
         }
         if let Some(free) = local_free {
+            keep(free, pool);
+        }
+        if let Some((_, free)) = inline_cipher {
             keep(free, pool);
         }
         if let Some(caught) = panic {

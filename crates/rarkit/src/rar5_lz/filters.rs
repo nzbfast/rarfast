@@ -273,7 +273,8 @@ pub(crate) struct Filters {
     /// member: a later record starts at or past the declared size.
     reach: u64,
     /// `W`: a KEPT span this long or longer is `FilterRange`. A property of
-    /// the decoder's window, so a member boundary does not touch it.
+    /// the decoder's DECLARED dictionary, not of the window its reach may
+    /// cap, so neither a member boundary nor a reach touches it.
     bound: SpanBound,
     scratch: Vec<u8>,
     /// Records read for this member, for the tests and the vector reports.
@@ -307,6 +308,13 @@ pub(crate) struct Filters {
     /// place it is ever set, and cleared with the queue at every member, so
     /// the serial decode never takes it.
     pub(crate) offload: bool,
+    /// Set at a decode width of ONE: no transform leaves the caller's
+    /// thread (SPEC-API 8.4.2, "`workers = 1` is ONE core": the one
+    /// decode lane is the caller's own thread, which decodes, applies and
+    /// writes). Kept across members, unlike `offload`; the decoder sets it
+    /// with its width ([`Filters::offload_allowed`]).
+    #[cfg(feature = "parallel")]
+    pub(crate) offload_barred: bool,
     /// The spans handed away and not yet put, when `offload` is set.
     #[cfg(feature = "parallel")]
     handed: Offload,
@@ -320,6 +328,14 @@ impl Filters {
             bound: SpanBound(dictionary.max(MIN_SPAN_BOUND)),
             ..Filters::default()
         }
+    }
+
+    /// Bound kept spans by a dictionary of `dictionary` bytes from here on,
+    /// as [`Filters::for_dictionary`] does at construction: a solid member
+    /// that declares another dictionary than the chain began with
+    /// (`Rar5Lz::redeclare`).
+    pub(crate) fn rebound(&mut self, dictionary: u64) {
+        self.bound = SpanBound(dictionary.max(MIN_SPAN_BOUND));
     }
 
     /// Start a member that declares `unpacked` bytes: forget the queue and
@@ -678,6 +694,17 @@ pub(crate) fn transform_for_seam(kind: u8, channels: u8, start: u64, data: &mut 
     transform(Record { span, kind }, data, &mut Vec::new());
 }
 
+#[cfg(feature = "parallel")]
+impl Filters {
+    /// Whether this member's drain may hand its transforms to a pool task:
+    /// never at a decode width of one, and otherwise as
+    /// [`offload_wanted`] says. Asked where a walk arms `offload`.
+    #[inline(always)]
+    pub(crate) fn offload_allowed(&self) -> bool {
+        !self.offload_barred && offload_wanted()
+    }
+}
+
 /// Whether the tape path hands its transforms to a pool task.
 ///
 /// On, unless a harness under `h2-filter-arms` sets `RARKIT_FILTER_OFFLOAD`
@@ -823,6 +850,17 @@ impl Batch {
     /// the pool's width irrelevant to progress: a batch no pool thread has
     /// reached costs this thread the transform it would have paid anyway,
     /// and never a wait on a queue.
+    /// Take the batch back for good, its transform UNRUN if no pool thread
+    /// has started it, and waited for if one has: after this no pool task
+    /// touches it.
+    fn withdraw(&self) {
+        let mut stage = self.stage();
+        while matches!(*stage, Stage::Running) {
+            stage = self.finished.wait(stage).unwrap_or_else(|p| p.into_inner());
+        }
+        *stage = Stage::Taken;
+    }
+
     fn collect(&self) -> (Sheet, bool) {
         let mut stage = self.stage();
         loop {
@@ -883,13 +921,29 @@ struct Offload {
     stolen_count: u64,
 }
 
+/// A decoder dropped mid-member (the member failed, or the caller's sink
+/// or progress stopped it) leaves no batch for the pool to run after the
+/// call that sealed it has returned (SPEC-API 8.3).
+#[cfg(feature = "parallel")]
+impl Drop for Offload {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
 #[cfg(feature = "parallel")]
 impl Offload {
-    /// Forget everything: a batch still running finishes on its own and
-    /// drops its buffers there.
+    /// Forget everything, and leave NO batch behind to run after it: a
+    /// batch no pool thread has started is taken back unrun, and one that
+    /// is running is waited for. A member that ends early (a sink's error,
+    /// a cancel, a corrupt block) reaches here, or [`Offload`]'s drop, with
+    /// batches still sealed, and the pool would otherwise run their
+    /// transforms after the call that handed them away had returned. On a
+    /// member that ended whole every batch was collected, and this walks
+    /// an empty queue.
     fn clear(&mut self) {
         self.open.reset(&mut self.own);
-        self.sealed.clear();
+        self.settle();
         self.current.reset(&mut self.own);
         self.next = 0;
         self.partial = None;
@@ -928,6 +982,14 @@ impl Offload {
         data.extend_from_slice(first);
         data.extend_from_slice(second);
         self.partial = Some(data);
+    }
+
+    /// Take back every sealed batch: unrun if no pool thread has started
+    /// it, after it finishes if one has.
+    fn settle(&mut self) {
+        for batch in self.sealed.drain(..) {
+            batch.withdraw();
+        }
     }
 
     fn seal(&mut self) {
@@ -1326,6 +1388,65 @@ mod tests {
                     "step {step}, tail {tail}: the last span was not served from the hold"
                 );
             }
+        }
+    }
+
+    /// A BATCH LEFT SEALED when the offload is cleared or dropped is never
+    /// run afterwards (SPEC-API 8.3: no work of an extract outlives it).
+    /// The batch is sealed on the ONLY thread of a pool, so its task waits
+    /// behind the sealing thread; the offload is cleared or dropped there,
+    /// and only then is the thread let go. The task must find the batch
+    /// taken back, not queued.
+    ///
+    /// FAILS on the build before 11 Nov 2026, whose `clear` forgot the
+    /// queue and whose drop did nothing: the task then ran the transform
+    /// after its member was gone.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn a_batch_sealed_and_then_forgotten_is_never_run() {
+        for dropped in [false, true] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let (sent, got) = std::sync::mpsc::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            pool.spawn(move || {
+                let mut offload = Offload::default();
+                let record = Record {
+                    span: Span {
+                        start: 0,
+                        length: 4,
+                    },
+                    kind: FilterKind::Delta(1),
+                };
+                offload.add(Some(record), &[1, 2, 3, 4], &[]);
+                offload.seal();
+                let batch = std::sync::Arc::clone(offload.sealed.back().expect("sealed"));
+                if dropped {
+                    drop(offload);
+                } else {
+                    offload.clear();
+                }
+                sent.send(batch).unwrap();
+                // Keep the pool's one thread until the test has looked.
+                let _ = held.recv();
+            });
+            let batch = got.recv().unwrap();
+            release.send(()).unwrap();
+            // The task holds the other reference until it has run.
+            let start = std::time::Instant::now();
+            while std::sync::Arc::strong_count(&batch) > 1 {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(30),
+                    "the task never ran"
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                matches!(*batch.stage(), Stage::Taken),
+                "dropped {dropped}: the pool ran a batch its offload had let go"
+            );
         }
     }
 

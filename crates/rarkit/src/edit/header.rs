@@ -226,12 +226,13 @@ pub(crate) fn rar5_renamed(header: &[u8], name: &[u8]) -> Option<Vec<u8>> {
 
 /// Where a RAR 4 family file header's name sits (spec G 3.14.3).
 ///
-/// The body runs from the byte after the header's own size field, or
-/// after the 4 byte data size when the flags carry one.
+/// The body runs from the byte after the 4 byte packed size, which a file
+/// header and a service header carry at offset 7 WHETHER OR NOT flag
+/// 0x8000 is set (spec F 3.3.2 G1).
 struct Rar4Parts {
     kind: u8,
     flags: u16,
-    data_size: Option<u32>,
+    data_size: u32,
     body: usize,
     name_size_at: usize,
     name_at: usize,
@@ -249,15 +250,18 @@ fn rar4_parts(header: &[u8]) -> Option<Rar4Parts> {
     if head_size > header.len() || head_size < 7 {
         return None;
     }
-    let (data_size, body): (Option<u32>, usize) = if flags & R4_HAS_DATA != 0 {
-        let raw = header.get(7..11)?;
-        (
-            Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
-            11,
-        )
-    } else {
-        (None, 7)
-    };
+    // Only a file or a service header has the layout below; any other
+    // block is not spliced into.
+    if kind != R4_TYPE_FILE && kind != R4_TYPE_SUB {
+        return None;
+    }
+    // Spec F 3.3.2 G1: the packed size sits at offset 7 in both, and is
+    // the data length, whatever flag 0x8000 says. Taking the flag as the
+    // field's presence read every later field 4 bytes early and re-sealed
+    // the result under a fresh checksum.
+    let raw = header.get(7..11)?;
+    let data_size = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let body: usize = 11;
     // unpacked size 4, host 1, crc32 4, dos time 4, version 1, method 1.
     let name_size_at = body.checked_add(15)?;
     let name_len = usize::from(u16::from_le_bytes([
@@ -303,7 +307,19 @@ pub(crate) fn rar4_renamed(header: &[u8], name: &[u8]) -> Option<Vec<u8>> {
     if parts.body + body.len() > usize::from(u16::MAX) {
         return None;
     }
-    Some(rar4::frame(parts.kind, parts.flags, parts.data_size, &body))
+    // The flags are the original's, 0x8000 set or clear, and the packed
+    // size goes back where it was read from.
+    let mut out = rar4::frame(parts.kind, parts.flags, Some(parts.data_size), &body);
+    // A header that embeds an old comment block is checksummed only up to
+    // where the block begins (spec F 3.3.1 F3), and the frame took the
+    // whole header: the reader's own span, over the header as renamed.
+    let common = crate::read::rar4::parse_common(&out).ok()?;
+    let end = crate::read::rar4::checksum_end(&out, &common);
+    if end != out.len() {
+        let crc = crate::checksum::crc32(out.get(2..end)?) as u16;
+        out[..2].copy_from_slice(&crc.to_le_bytes());
+    }
+    Some(out)
 }
 
 /// The name a RAR 4 family file header carries, as stored.

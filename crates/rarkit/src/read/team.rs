@@ -321,6 +321,17 @@ impl Drop for Ends {
     }
 }
 
+/// A panic caught on a helper of a range, carried to the range's own
+/// thread and raised there unchanged: a caller's panic inside its source
+/// reaches the caller as it was raised (API 2.1).
+pub(crate) type Payload = Box<dyn std::any::Any + Send>;
+
+/// Run `read` on a helper, catching a panic: the caller's source is read
+/// inside, and its panic goes back to the range as its [`Payload`].
+pub(crate) fn caught<R>(read: impl FnOnce() -> R) -> std::result::Result<R, Payload> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+}
+
 /// Tells a range that one of its jobs fell (panicked) before it answered:
 /// `fell` is sent as the job unwinds, unless [`Fell::answered`] was called
 /// first. The range then panics on its own thread, as a scope whose thread

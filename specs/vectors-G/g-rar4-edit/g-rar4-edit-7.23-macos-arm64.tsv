@@ -1,0 +1,15 @@
+group	arm	rar arguments	exit	last line	files: bytes, main flags before->after
+control	k	k r420_m0.rar	0	Done	r420_m0.rar CHANGED 0x0000->0x0004
+damaged	k	k r420_m0.rar	3	@UDIO.RAW - the file header is corruptCorrupt archive - use 'Repair' command	r420_m0.rar same 0x0000->0x0000
+control	c	c -zcmt.txt r420_m0.rar	0	Done	r420_m0.rar CHANGED 0x0000->0x0000
+damaged	c	c -zcmt.txt r420_m0.rar	3	@UDIO.RAW - the file header is corruptCorrupt archive - use 'Repair' command	r420_m0.rar same 0x0000->0x0000
+control	d	d r420_m0.rar BIG.TXT	0	Done	r420_m0.rar CHANGED 0x0000->0x0000
+damaged	d	d r420_m0.rar BIG.TXT	3	@UDIO.RAW - the file header is corruptCorrupt archive - use 'Repair' command	r420_m0.rar same 0x0000->0x0000
+control	rn	rn r420_m0.rar BIG.TXT BIG.TXT.2	0	Done	r420_m0.rar CHANGED 0x0000->0x0000
+damaged	rn	rn r420_m0.rar BIG.TXT BIG.TXT.2	3	@UDIO.RAW - the file header is corruptCorrupt archive - use 'Repair' command	r420_m0.rar same 0x0000->0x0000
+control	a	a r420_m0.rar third.bin	0	Done	r420_m0.rar CHANGED 0x0000->0x0000
+damaged	a	a r420_m0.rar third.bin	3	@UDIO.RAW - the file header is corruptCorrupt archive - use 'Repair' command	r420_m0.rar same 0x0000->0x0000
+volumes	new numbering k	k r420_vol.part1.rar	0	Done	r420_vol.part1.rar CHANGED 0x0111->0x0115; r420_vol.part2.rar same 0x0011->0x0011; r420_vol.part3.rar same 0x0011->0x0011
+volumes	new numbering c	c -zcmt.txt r420_vol.part1.rar	0	Done	r420_vol.part1.rar CHANGED 0x0111->0x0111; r420_vol.part2.rar same 0x0011->0x0011; r420_vol.part3.rar same 0x0011->0x0011
+volumes	old numbering k	k r420_voln.rar	0	Done	r420_voln.r00 same 0x0001->0x0001; r420_voln.r01 same 0x0001->0x0001; r420_voln.rar CHANGED 0x0101->0x0105
+volumes	old numbering c	c -zcmt.txt r420_voln.rar	0	Done	r420_voln.r00 same 0x0001->0x0001; r420_voln.r01 same 0x0001->0x0001; r420_voln.rar CHANGED 0x0101->0x0101

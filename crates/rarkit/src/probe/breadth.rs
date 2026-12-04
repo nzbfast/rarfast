@@ -438,6 +438,11 @@ pub fn reset_peak_batch() {
 /// engine sizes from this count, so the test can say which machine it is
 /// on instead of assuming one: the small batches' default is off below
 /// two cores, and a hosted runner of two hardware threads may be one core.
+/// Without `parallel` the engine runs on the calling thread alone, and
+/// this is one.
 pub fn physical_cores() -> usize {
-    crate::cores::physical()
+    #[cfg(feature = "parallel")]
+    return crate::cores::physical();
+    #[cfg(not(feature = "parallel"))]
+    return 1;
 }

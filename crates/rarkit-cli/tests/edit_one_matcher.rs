@@ -294,10 +294,12 @@ fn a_new_name_that_is_a_path_is_refused() {
         );
         assert!(std::fs::read(work.0.join("arc.rar")).unwrap() == before);
     }
-    // The last argument, ending in a separator: no pair is left, nothing
-    // is renamed, exit 0, which is the reference's exit too.
+    // The last argument, ending in a separator, is refused as any other
+    // argument that is no name is (SPEC-CLI 11.4 point 5, which refuses
+    // such an argument wherever it stands). The reference takes it out
+    // and exits 0 having renamed nothing; until 11 Nov 2026 so did this.
     let ran = work.run(&["rn", "arc.rar", "s/d", "q/"]);
-    assert_eq!(ran.status.code(), Some(0));
+    assert_eq!(ran.status.code(), Some(2));
     assert!(std::fs::read(work.0.join("arc.rar")).unwrap() == before);
 }
 

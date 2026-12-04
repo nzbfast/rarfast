@@ -8,6 +8,12 @@ impl<'scope, 'env, 'k, K: Sink> Driver for Inner<'scope, 'env, 'k, K> {
     #[inline(always)]
     fn open(&mut self, member: &MemberInfo<'_>) -> Result<Disposition<SeqOut<K::Out>>> {
         self.skipped_here = false;
+        if self.past_source {
+            // `route` keeps it on the walk; the flag lasts one member.
+            let opened = self.open_routed(member);
+            self.past_source = false;
+            return opened;
+        }
         // THE IDLE PATH. With nothing in the look-ahead a member goes ahead
         // only if it takes a worker and is not stored (`route`), so a
         // stored member, or a compressed one under the floor, is the
@@ -66,6 +72,9 @@ impl<'scope, 'env, 'k, K: Sink> Driver for Inner<'scope, 'env, 'k, K> {
         self.solid_archive = solid;
     }
 
+    fn note_past_source(&mut self) {
+        self.past_source = true;
+    }
     fn note_refused(&mut self) {
         if self.current == Current::Slot {
             if let Some(entry) = self.flight.back_mut() {
@@ -219,6 +228,7 @@ impl<'scope, 'env, 'k, K: Sink> Driver for Inner<'scope, 'env, 'k, K> {
             volume,
             in_set,
             split,
+            ticket: _,
         } = job;
         let Out::Write(SeqOut::Ahead(mut boxed)) = out else {
             unreachable!("checked above");
@@ -249,6 +259,8 @@ impl<'scope, 'env, 'k, K: Sink> Driver for Inner<'scope, 'env, 'k, K> {
                 // Never a split member: this driver does not take one
                 // (`Driver::takes_split`).
                 split,
+                // This pool prices every RAR 3 member at item 8's floor.
+                ticket: None,
             },
             width,
             read,
@@ -278,8 +290,19 @@ impl<'scope, 'env, 'k, K: Sink> Driver for Inner<'scope, 'env, 'k, K> {
                 // The member the walk failed on had its `open` on the
                 // sequential path before it failed, and the caller sees
                 // the same here; nothing more, as there.
+                //
+                // And if the caller REFUSES that open, the refusal is the
+                // operation's error: on the sequential path it came before
+                // any byte of the member was read, so it is earlier in
+                // archive order than whatever the walk then met inside the
+                // member (SPEC-API 4.4 and 8.3). `f_extract_any` found it
+                // thrown away here (10 Nov 2026): a sink refusing the
+                // second open of a damaged `f04_solid.rar` heard `Caller`
+                // without decode-ahead and `Truncated` with it.
                 if !self.failed && matches!(entry.state, State::Opened) && entry.pre.is_none() {
-                    let _ = self.sink.open(&entry.info.view());
+                    if let Err(e) = self.sink.open(&entry.info.view()) {
+                        first.get_or_insert(e);
+                    }
                 }
                 self.fail();
                 self.abandon(&self.slots[entry.slot]);
@@ -379,6 +402,10 @@ impl<'scope, 'env, 'k, K: Sink> Driver for Ahead<'scope, 'env, 'k, K> {
 
     fn note_refused(&mut self) {
         self.0.borrow_mut().note_refused();
+    }
+
+    fn note_past_source(&mut self) {
+        self.0.borrow_mut().note_past_source();
     }
 
     #[inline(always)]

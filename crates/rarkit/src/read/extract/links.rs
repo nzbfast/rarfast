@@ -2,6 +2,7 @@
 //! into what the sink is told.
 
 use super::*;
+use std::sync::atomic::AtomicBool;
 
 /// One redirection member (spec F 3.8.1): never delivered as bytes.
 ///
@@ -27,6 +28,7 @@ pub(super) fn redirected<V: Volumes, D: Driver, P: Progress>(
     redirect: Redirect,
     chain_started: &mut bool,
     decoders: &mut Decoders,
+    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     // Held apart from the arena, which the member's stream borrows, in a
     // buffer the operation keeps: nothing is allocated per member.
@@ -44,6 +46,7 @@ pub(super) fn redirected<V: Volumes, D: Driver, P: Progress>(
             &mut target,
             chain_started,
             decoders,
+            cancel,
         )
     } else {
         target.extend_from_slice(walk.arena().get(redirect.target()).unwrap_or(&[]));
@@ -156,6 +159,7 @@ pub(super) fn rar4_link<V: Volumes, D: Driver, P: Progress>(
     target: &mut Vec<u8>,
     chain_started: &mut bool,
     decoders: &mut Decoders,
+    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     let format = walk.format;
     let solid_archive = walk.solid_archive;
@@ -167,7 +171,14 @@ pub(super) fn rar4_link<V: Volumes, D: Driver, P: Progress>(
         _ => file.solid,
     };
     let solid_member = solid_member && !(walk.at_set_start && !*chain_started);
-    let solid_chain = solid_archive && solid_member;
+    // THE MEMBER BIT DECIDES, and the archive flag is not consulted (spec
+    // F 3.6.2 D1, 3.6.3 item 1): for RAR 5 and unpack versions 20 and up
+    // `solid_member` is the bit, and for version 15 and RAR 1.3, which
+    // carry no bit the reference reads, it is already the archive flag
+    // (D2). Until 9 Nov 2026 this also asked the archive flag, so a chain
+    // in an archive whose main header says it is not solid was decoded
+    // from a fresh state at every member.
+    let solid_chain = solid_member;
     let refused = if redirect.fault {
         Some(Error::new(ErrorKind::Corrupt(Corruption::Redirection)))
     } else if solid_chain && !*chain_started {
@@ -175,6 +186,19 @@ pub(super) fn rar4_link<V: Volumes, D: Driver, P: Progress>(
     } else {
         None
     };
+    // A link is a member of its chain under a cleared flag as well (3.6.2
+    // D1): one continuing a head the walk did not decode has that head
+    // decoded first (3.6.3 item 5), and one decoded here ends whatever head
+    // was held, as `member` does. Until 12 Nov 2026 a link did neither: it
+    // was decoded on whatever window the decoders had, and a member after
+    // a link that headed its chain had the older head replayed under it.
+    let refused = match refused {
+        None if solid_chain => reading::replay_head(run, walk, decoders, cancel)?.err(),
+        refused => refused,
+    };
+    if refused.is_none() && !solid_archive {
+        reading::reached(run, walk, gate, file, decoders, cancel)?;
+    }
     if refused.is_none() && !solid_member {
         *chain_started = true;
     }
@@ -186,7 +210,10 @@ pub(super) fn rar4_link<V: Volumes, D: Driver, P: Progress>(
         *chain_started = false;
     }
     let continues = solid_chain || (solid_archive && file.unpacked_size == Some(0));
-    let prepared = match (refused, codec_of(file, format, solid_archive)) {
+    let prepared = match (
+        refused,
+        codec_of(file, format, solid_archive || solid_chain),
+    ) {
         (Some(err), _) => Err(err),
         (None, Codec::Missing(kind)) => {
             // The chain breaks here, as in `member`.
@@ -211,6 +238,12 @@ pub(super) fn rar4_link<V: Volumes, D: Driver, P: Progress>(
     let (codec, (cipher, keys)) = match prepared {
         Ok(ready) => ready,
         Err(err) => {
+            // Never decoded: under a cleared flag no member continues a
+            // chain through it, as after a member `member` refuses.
+            if !solid_archive {
+                *chain_started = false;
+                reading::broken_here(walk, gate, decoders)?;
+            }
             let mut info = info_of(name, file, &block.data);
             info.redirection = Some(Redirection {
                 kind: redirect.kind(),
@@ -255,10 +288,24 @@ pub(super) fn rar4_link<V: Volumes, D: Driver, P: Progress>(
     let last = landed.later.as_deref().unwrap_or(file);
     let checksum_ok = verdict(&member, &mut run.blake, last, false);
     drop(member);
+    // What ends the operation ends it BEFORE the sink is asked about the
+    // link, whatever it would answer: until 12 Nov 2026 it was asked
+    // first, so a `Verify` was left without its `close` and a `Skip` let
+    // the operation go on past a failed source (API 4.2).
+    let outcome = match landed.outcome {
+        Err(e) if landed.broken || ends_operation(&e) => return Err(e),
+        outcome => outcome,
+    };
+    // A target whose decode faulted is no target: the sink is given none.
+    let told: &[u8] = if outcome.is_ok() {
+        target.as_slice()
+    } else {
+        &[]
+    };
     let mut info = info_of(name, file, &block.data);
     info.redirection = Some(Redirection {
         kind: redirect.kind(),
-        target: Some(target.as_slice()),
+        target: Some(told),
         target_is_directory: false,
     });
     let value = match run.driver.open(&info)? {
@@ -267,11 +314,12 @@ pub(super) fn rar4_link<V: Volumes, D: Driver, P: Progress>(
         // Its data area is already read: the target was decoded first.
         Disposition::Skip => return run.driver.skipped(&info, &SKIPPED, None),
     };
-    let err = match landed.outcome {
-        Err(e) if landed.broken || ends_operation(&e) => return Err(e),
+    let err = match outcome {
         Err(e) => Some(e),
-        // No host takes a NUL inside a link's target (3.8.2).
-        Ok(()) if target.contains(&0) => {
+        // No host takes a NUL inside a link's target (3.8.2), and an
+        // empty target names nothing (spec F 2.3, 3.8.1), as a RAR 5
+        // record's is refused (`read::rar5`).
+        Ok(()) if target.is_empty() || target.contains(&0) => {
             Some(Error::new(ErrorKind::Corrupt(Corruption::Redirection)))
         }
         Ok(()) => None,
